@@ -245,6 +245,9 @@ scan:
   maxFileBytes: 2000000
 graph:
   exportJson: false
+mcp:
+  maxResultChars: 8000
+  refreshSeconds: 10
 docs:
   extraGlobs:
     - "docs/**/*.md"
@@ -368,7 +371,7 @@ terms from paths and symbol names. `graph.db` is gitignored, so the first
 After that the graph follows the working tree. Each `route`, `graph query`
 and MCP call compares file sizes and mtimes, which parses nothing, and
 re-parses only the files that changed. A running MCP server checks at most
-every ten seconds.
+every `mcp.refreshSeconds` (ten by default).
 
 `route` does not need a committed `map.json`. A repo can keep it out of git,
 and Skyhook then uses a static map it generates when it builds the graph and
@@ -444,8 +447,9 @@ first tool call in a fresh worktree waits for that build.
 Every result is compact JSON sized to fit the client's tool-result limit. A
 client that caps results (Claude Code's `MAX_MCP_OUTPUT_TOKENS`) does not
 deliver an oversized one. It spills it to a file the agent has to read back.
-The default budget is 8,000 characters. It follows `MAX_MCP_OUTPUT_TOKENS`
-when that is smaller, and `SKYHOOK_MCP_MAX_CHARS` overrides it. A result that
+The budget is `mcp.maxResultChars` in the config, 8,000 characters by default.
+It follows `MAX_MCP_OUTPUT_TOKENS` when that is smaller, and
+`SKYHOOK_MCP_MAX_CHARS` overrides both. A result that
 left rows out says `"truncated": true`, reports the full `total`, and gives
 the `nextOffset` to continue from. `route` always keeps every likely edit
 target and trims the supporting lists first.

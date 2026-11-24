@@ -31,6 +31,10 @@ DEFAULT_EXCLUDES = [
 # A source file larger than this is indexed as a file, without symbols.
 DEFAULT_MAX_FILE_BYTES = 2_000_000
 
+# Largest MCP tool result, in characters. Small on purpose: a tool result is
+# context the agent pays for on every later turn.
+DEFAULT_MCP_MAX_CHARS = 8000
+
 DEFAULT_DOC_GLOBS = [
     "README*",
     "AGENTS.md",
@@ -81,6 +85,15 @@ class GraphConfig:
 
 
 @dataclass
+class McpConfig:
+    # Never exceeds the client's own cap when the server can see one.
+    max_result_chars: int = DEFAULT_MCP_MAX_CHARS
+    # How often a running server re-checks the working tree for changed files.
+    # 0 checks on every call.
+    refresh_seconds: float = 10.0
+
+
+@dataclass
 class DocsConfig:
     extra_globs: List[str] = field(default_factory=lambda: list(DEFAULT_DOC_GLOBS))
 
@@ -92,6 +105,7 @@ class SkyhookConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     scan: ScanConfig = field(default_factory=ScanConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
     docs: DocsConfig = field(default_factory=DocsConfig)
 
 
@@ -140,6 +154,14 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
     graph = data.get("graph", {})
     if isinstance(graph, dict):
         cfg.graph.export_json = bool(graph.get("exportJson", graph.get("export_json", cfg.graph.export_json)))
+    mcp = data.get("mcp", {})
+    if isinstance(mcp, dict):
+        cfg.mcp.max_result_chars = int(
+            mcp.get("maxResultChars", mcp.get("max_result_chars", cfg.mcp.max_result_chars))
+        )
+        cfg.mcp.refresh_seconds = float(
+            mcp.get("refreshSeconds", mcp.get("refresh_seconds", cfg.mcp.refresh_seconds))
+        )
     docs = data.get("docs", {})
     if isinstance(docs, dict):
         cfg.docs.extra_globs = _string_list(docs.get("extraGlobs", docs.get("extra_globs")), cfg.docs.extra_globs)

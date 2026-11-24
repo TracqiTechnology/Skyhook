@@ -30,6 +30,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from .config import DEFAULT_MCP_MAX_CHARS
+
 
 class McpUnavailable(RuntimeError):
     pass
@@ -137,10 +139,11 @@ class LazyGraphStore:
 # (a blast radius can exceed a megabyte), so every result is shaped and trimmed to a
 # character budget, and says so when it was trimmed.
 
-_DEFAULT_MAX_CHARS = 8000
-# Claude Code estimates tokens from characters. Measured with the cap at 5,000 tokens,
-# a 6,822-character result was accepted and a 10,798-character one rejected, so the
-# boundary lies between 1.4 and 2.2 characters per token.
+# ``mcp.maxResultChars`` from the repo's config, set by :func:`serve`.
+_configured_max_chars: Optional[int] = None
+# Claude Code estimates tokens from characters. In a calibration run with a
+# 5,000-token cap, a 6,822-character result was accepted and a 10,798-character one
+# rejected, so the boundary lies between 1.4 and 2.2 characters per token.
 _CHARS_PER_TOKEN = 1.6
 _MATCH_SCAN_CAP = 1000
 
@@ -153,20 +156,28 @@ def _positive_int(raw: Optional[str]) -> Optional[int]:
     return value if value > 0 else None
 
 
+def set_result_budget(max_chars: Optional[int]) -> None:
+    """Use ``max_chars`` (``mcp.maxResultChars``) as this server's budget; None restores the default."""
+    global _configured_max_chars
+    _configured_max_chars = max_chars if max_chars and max_chars > 0 else None
+
+
 def result_budget() -> int:
     """Largest tool result, in characters, this server will return.
 
-    ``SKYHOOK_MCP_MAX_CHARS`` sets it outright. Otherwise it follows the client's
-    ``MAX_MCP_OUTPUT_TOKENS`` when the server inherits one, and never exceeds the
-    default: a bigger client cap is not a reason to spend more of the context.
+    ``SKYHOOK_MCP_MAX_CHARS`` sets it outright. Otherwise it is
+    ``mcp.maxResultChars`` from the config (8,000 by default), lowered to the
+    client's ``MAX_MCP_OUTPUT_TOKENS`` when the server inherits one: a result
+    over the client's cap is not delivered at all.
     """
     explicit = _positive_int(os.environ.get("SKYHOOK_MCP_MAX_CHARS"))
     if explicit:
         return explicit
+    budget = _configured_max_chars or DEFAULT_MCP_MAX_CHARS
     tokens = _positive_int(os.environ.get("MAX_MCP_OUTPUT_TOKENS"))
     if tokens:
-        return min(_DEFAULT_MAX_CHARS, int(tokens * _CHARS_PER_TOKEN))
-    return _DEFAULT_MAX_CHARS
+        return min(budget, int(tokens * _CHARS_PER_TOKEN))
+    return budget
 
 
 def _dumps(payload: Any) -> str:
@@ -487,6 +498,7 @@ def serve(
     out_dir: Path | None = None,
     refresh_interval: Optional[float] = None,
     repo_root: Path | None = None,
+    max_result_chars: Optional[int] = None,
 ) -> None:
     """Run a stdio MCP server over the graph. Blocks until closed.
 
@@ -497,7 +509,10 @@ def serve(
 
     ``out_dir`` (the ``.skyhook`` directory) is used to load ``map.json`` for the
     ``route`` tool; without one, ``route`` uses the map generated with the graph.
+
+    ``max_result_chars`` is the result budget (``mcp.maxResultChars``).
     """
+    set_result_budget(max_result_chars)
     store = LazyGraphStore(
         graph if callable(graph) else (lambda: Path(graph)), refresh_interval=refresh_interval
     )

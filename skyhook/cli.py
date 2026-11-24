@@ -326,10 +326,6 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
-# How often a running MCP server re-checks the working tree for changed files.
-_MCP_REFRESH_SECONDS = 10.0
-
-
 def cmd_mcp(args: argparse.Namespace) -> int:
     if args.repo is None:
         # The committed registration names no path (it is shared by every clone
@@ -354,8 +350,9 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         mcp_server.serve(
             lambda: _ensure_served_graph(repo_root, cfg, out_dir),
             out_dir=out_dir,
-            refresh_interval=_MCP_REFRESH_SECONDS,
+            refresh_interval=cfg.mcp.refresh_seconds,
             repo_root=repo_root,
+            max_result_chars=cfg.mcp.max_result_chars,
         )
     except mcp_server.McpUnavailable as exc:
         print(f"skyhook: {exc}", file=sys.stderr)
