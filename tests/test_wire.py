@@ -66,7 +66,7 @@ class WirePlanTests(unittest.TestCase):
             mcp = json.loads((repo / ".mcp.json").read_text())
             self.assertEqual(mcp["mcpServers"]["skyhook"]["command"], "skyhook")
             self.assertIs(mcp["mcpServers"]["skyhook"]["alwaysLoad"], True)
-            self.assertIn(str(repo.resolve()), mcp["mcpServers"]["skyhook"]["args"])
+            self.assertEqual(mcp["mcpServers"]["skyhook"]["args"], ["mcp"])
             self.assertIn("skyhook:start", (repo / "CLAUDE.md").read_text())
 
             # Cursor (plain server, no alwaysLoad; owns a rule file)
@@ -80,6 +80,24 @@ class WirePlanTests(unittest.TestCase):
             self.assertIn("mcp_servers.skyhook-myrepo", ctxt)
             self.assertIn("skyhook:start:myrepo", ctxt)
             self.assertIn("skyhook:start", (repo / "AGENTS.md").read_text())
+
+    def test_claude_registration_is_the_same_in_every_checkout(self):
+        # .mcp.json is committed, so every clone and worktree of the repo reads the
+        # same file. It must not name the checkout it happened to be generated in.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            written = []
+            for checkout in ("Projects/tracklite", "worktrees/tracklite/workflow-0050d279"):
+                repo = root / checkout
+                repo.mkdir(parents=True)
+                for action in wire.build_plan(repo, ["claude"], home=home):
+                    action.run()
+                text = (repo / ".mcp.json").read_text()
+                self.assertNotIn(str(repo.resolve()), text)
+                written.append(text)
+            self.assertEqual(written[0], written[1])
 
     def test_codex_per_repo_servers_coexist(self):
         with tempfile.TemporaryDirectory() as tmp:

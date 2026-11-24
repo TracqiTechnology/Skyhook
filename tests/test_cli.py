@@ -1,9 +1,10 @@
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -72,8 +73,8 @@ class CliTests(unittest.TestCase):
             sk = json.loads(mcp_json.read_text())["mcpServers"]["skyhook"]
             self.assertIs(sk["alwaysLoad"], True)
             self.assertEqual(sk["command"], "skyhook")
-            self.assertEqual(sk["args"][:2], ["mcp", "--repo"])
-            self.assertEqual(Path(sk["args"][2]).resolve(), root.resolve())
+            # No checkout path: the file is read from every clone and worktree.
+            self.assertEqual(sk["args"], ["mcp"])
             self.assertEqual(main(["check", "--repo", str(root)]), 0)
 
     def test_check_fails_when_map_is_stale(self):
@@ -247,6 +248,122 @@ class CliTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(main(["graph", "build", "--repo", str(root), "--full"]), 0)
             self.assertEqual(calls, [True])
+
+
+def _commit_repo(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (root / "src" / "billing").mkdir(parents=True)
+    (root / "src" / "billing" / "invoice.py").write_text("def total(amount):\n    return amount\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init"],
+        cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+class _Cwd:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def __enter__(self):
+        self.previous = os.getcwd()
+        os.chdir(self.path)
+
+    def __exit__(self, *exc):
+        os.chdir(self.previous)
+
+
+class McpRepoResolutionTests(unittest.TestCase):
+    """`skyhook mcp` with no --repo: the registration agents commit names no path."""
+
+    def _serve_target(self, cwd: Path, env=None):
+        """Run `skyhook mcp` from ``cwd``; return (exit code, .skyhook dir it would serve)."""
+        served = []
+
+        def fake_serve(graph, out_dir=None):
+            served.append(Path(out_dir))
+
+        environ = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+        environ.update(env or {})
+        with _Cwd(cwd), patch.dict(os.environ, environ, clear=True), patch("skyhook.mcp_server.serve", fake_serve):
+            with redirect_stderr(io.StringIO()):
+                rc = main(["mcp"])
+        return rc, (served[0] if served else None)
+
+    def test_serves_the_worktree_root_when_started_in_a_subdirectory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            _commit_repo(repo)
+
+            rc, out_dir = self._serve_target(repo / "src" / "billing")
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(out_dir, repo / ".skyhook")
+            self.assertFalse((repo / "src" / "billing" / ".skyhook").exists())
+
+    def test_serves_the_linked_worktree_not_the_main_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            _commit_repo(repo)
+            worktree = Path(tmp).resolve() / "worktrees" / "workflow-0050d279"
+            subprocess.run(
+                ["git", "worktree", "add", "--detach", str(worktree)],
+                cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+            rc, out_dir = self._serve_target(worktree / "src")
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(out_dir, worktree / ".skyhook")
+
+    def test_uses_the_project_directory_the_client_names(self):
+        # Claude Code sets CLAUDE_PROJECT_DIR for the servers it starts and does not
+        # document their working directory.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            _commit_repo(repo)
+            elsewhere = Path(tmp).resolve() / "elsewhere"
+            elsewhere.mkdir()
+
+            rc, out_dir = self._serve_target(elsewhere, env={"CLAUDE_PROJECT_DIR": str(repo / "src")})
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(out_dir, repo / ".skyhook")
+
+    def test_refuses_to_scan_a_directory_that_is_not_a_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp).resolve() / "not-a-repo"
+            scratch.mkdir()
+            (scratch / "notes.py").write_text("x = 1\n", encoding="utf-8")
+
+            rc, out_dir = self._serve_target(scratch)
+
+            self.assertEqual(rc, 2)
+            self.assertIsNone(out_dir)
+            self.assertFalse((scratch / ".skyhook").exists())
+
+    def test_starts_serving_before_a_first_graph_build(self):
+        # A fresh worktree has no graph.db. Building it takes seconds on a large
+        # repo; MCP clients give a stdio server only a few seconds to connect.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            _commit_repo(repo)
+            events = []
+
+            def fake_ensure(repo_root, cfg, out_dir):
+                events.append("graph built")
+                return out_dir / "graph.db"
+
+            def fake_serve(graph, out_dir=None):
+                events.append("serving")
+                self.assertTrue(callable(graph), "serve must receive a deferred graph build")
+                graph()
+
+            with patch("skyhook.cli._ensure_graph", fake_ensure), patch("skyhook.mcp_server.serve", fake_serve):
+                self.assertEqual(main(["mcp", "--repo", str(repo)]), 0)
+
+            self.assertEqual(events, ["serving", "graph built"])
 
 
 if __name__ == "__main__":

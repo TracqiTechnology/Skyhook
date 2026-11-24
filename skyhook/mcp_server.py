@@ -12,22 +12,77 @@ Then reach for the graph tools before further grep-exploring. Trust precise edge
 ``resolution`` is a heuristic guess, and an empty result means verify by hand,
 not that nothing is there.
 
-Run via ``skyhook mcp --repo <path>``. Requires the optional ``mcp`` extra
+Run via ``skyhook mcp`` (serves the git worktree the client started it for) or
+``skyhook mcp --repo <path>``. Requires the optional ``mcp`` extra
 (``pip install 'skyhook[mcp]'``, Python >= 3.10); without it, query the graph
 with ``skyhook graph query`` instead.
 
 Register with any client:
-    {"mcpServers": {"skyhook": {"command": "skyhook", "args": ["mcp", "--repo", "/path"]}}}
+    {"mcpServers": {"skyhook": {"command": "skyhook", "args": ["mcp"]}}}
 """
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
-from typing import List
+from typing import Callable, List, Optional, Union
 
 
 class McpUnavailable(RuntimeError):
     pass
+
+
+class LazyGraphStore:
+    """A read-only ``GraphStore`` whose database may still be building.
+
+    The MCP handshake must not wait for a first-time graph build: that takes
+    seconds on a large repo, and a client only waits a few seconds for a stdio
+    server to connect. ``ensure`` (which returns the graph.db path, building it
+    if needed) runs on a background thread once :meth:`start` is called; the
+    first tool call that touches the graph waits for it.
+    """
+
+    read_only = True
+
+    def __init__(self, ensure: Callable[[], Path]):
+        self._ensure = ensure
+        self._db_path: Optional[Path] = None
+        self._error: Optional[BaseException] = None
+        self._store = None
+        self._started = False
+        # Not a daemon: if the client disconnects mid-build, the interpreter waits
+        # for the build to finish instead of abandoning a half-written graph.db.
+        self._thread = threading.Thread(target=self._build, name="skyhook-graph")
+
+    def start(self) -> None:
+        """Begin building in the background. Safe to call more than once."""
+        if not self._started:
+            self._started = True
+            self._thread.start()
+
+    def _build(self) -> None:
+        try:
+            self._db_path = Path(self._ensure())
+        except BaseException as exc:  # surfaced to the tool call that needs the graph
+            self._error = exc
+
+    def _resolve(self):
+        if self._store is None:
+            self.start()
+            self._thread.join()
+            if self._error is not None:
+                raise RuntimeError(f"skyhook graph build failed: {self._error}") from self._error
+            from .graphstore import GraphStore
+
+            # Opened here, on the thread that serves tool calls: sqlite connections
+            # are bound to the thread that created them.
+            self._store = GraphStore(str(self._db_path), read_only=True)
+        return self._store
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._resolve(), name)
 
 
 def build_server(store, map_data=None):
@@ -112,15 +167,17 @@ def build_server(store, map_data=None):
     return server
 
 
-def serve(db_path: Path, out_dir: Path | None = None) -> None:
-    """Open the graph read-only and run a stdio MCP server. Blocks until closed.
+def serve(graph: Union[Path, str, Callable[[], Path]], out_dir: Path | None = None) -> None:
+    """Run a stdio MCP server over the graph. Blocks until closed.
+
+    ``graph`` is the graph.db path, or a callable that returns it once the graph
+    is ready (building it if needed); the callable runs in the background so the
+    server can answer the client's handshake immediately.
 
     ``out_dir`` (the ``.skyhook`` directory) is used to load ``map.json`` so the
     ``route`` tool works; if it is missing, ``route`` reports a clear error.
     """
-    from .graphstore import GraphStore
-
-    store = GraphStore(str(db_path), read_only=True)
+    store = LazyGraphStore(graph if callable(graph) else (lambda: Path(graph)))
     map_data = None
     if out_dir is not None:
         try:
@@ -129,4 +186,6 @@ def serve(db_path: Path, out_dir: Path | None = None) -> None:
             map_data = load_existing_map(out_dir)
         except Exception:
             map_data = None
-    build_server(store, map_data=map_data).run()
+    server = build_server(store, map_data=map_data)  # raises McpUnavailable before any build work
+    store.start()
+    server.run()

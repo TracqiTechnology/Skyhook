@@ -44,6 +44,18 @@ def _server_obj(repo_root: Path, always_load: bool = True) -> dict:
     return obj
 
 
+def portable_server(always_load: bool = True) -> dict:
+    """Registration for a file committed to the repo (``.mcp.json``).
+
+    Every clone and worktree reads the same file, so it names no checkout path:
+    ``skyhook mcp`` resolves the repository it was started for.
+    """
+    obj: dict = {"command": "skyhook", "args": ["mcp"]}
+    if always_load:
+        obj["alwaysLoad"] = True
+    return obj
+
+
 # --- idempotent write helpers -------------------------------------------------------------
 
 def _markers(style: str, tag: str = ""):
@@ -152,7 +164,7 @@ def build_plan(
     codex_config = codex_config or (home / ".codex" / "config.toml")
     repo_root = Path(repo_root).resolve()
     slug = _slug(repo_root.name)
-    srv = _server_obj(repo_root, always_load=True)
+    srv = portable_server(always_load=True)
     srv_plain = _server_obj(repo_root, always_load=False)
     actions: List[Action] = []
 

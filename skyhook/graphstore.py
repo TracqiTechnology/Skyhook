@@ -108,6 +108,7 @@ class GraphStore:
 
     def __init__(self, db_path: str = ":memory:", read_only: bool = False):
         self.db_path = db_path
+        self.read_only = read_only
         if read_only and db_path != ":memory:":
             uri = f"file:{Path(db_path).as_posix()}?mode=ro"
             self.conn = sqlite3.connect(uri, uri=True)
@@ -268,6 +269,22 @@ class GraphStore:
             (path,),
         ).fetchall()
         return [self._symbol_row(r) for r in rows]
+
+    def file_symbols(self) -> List[tuple]:
+        """``(path, is_test, [symbol names])`` for every indexed file, in path order.
+
+        The whole-repo index `skyhook route` ranks over. Unlike map.json's symbol
+        list it is not capped, so every indexed file is a candidate.
+        """
+        files: Dict[str, tuple] = {}
+        for r in self.conn.execute(
+            "SELECT f.path AS path, f.is_test AS is_test, s.name AS name "
+            "FROM files f LEFT JOIN symbols s ON s.file_id=f.id ORDER BY f.path, s.start_line"
+        ):
+            entry = files.setdefault(r["path"], (bool(r["is_test"]), []))
+            if r["name"]:
+                entry[1].append(r["name"])
+        return [(path, is_test, names) for path, (is_test, names) in files.items()]
 
     def find_symbol(self, name: str, limit: int = 50) -> List[Dict]:
         rows = self.conn.execute(
