@@ -28,6 +28,9 @@ DEFAULT_EXCLUDES = [
     "vendor",
 ]
 
+# A source file larger than this is indexed as a file, without symbols.
+DEFAULT_MAX_FILE_BYTES = 2_000_000
+
 DEFAULT_DOC_GLOBS = [
     "README*",
     "AGENTS.md",
@@ -60,7 +63,13 @@ class ModelConfig:
 class ScanConfig:
     include: List[str] = field(default_factory=lambda: ["."])
     exclude: List[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
-    max_files: int = 5000
+    # Names or paths to scan even though an exclude entry matches them. A name
+    # (`coverage`) is kept wherever it appears; a path (`vendor/mylib`) keeps
+    # that directory, and the excludes still apply below it.
+    keep: List[str] = field(default_factory=list)
+    # Enough for a large monorepo. The scan reports what it drops past this.
+    max_files: int = 20000
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_doc_bytes: int = 12000
     max_source_samples: int = 300
 
@@ -112,7 +121,11 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
     if isinstance(scan, dict):
         cfg.scan.include = _string_list(scan.get("include"), cfg.scan.include)
         cfg.scan.exclude = _string_list(scan.get("exclude"), cfg.scan.exclude)
+        cfg.scan.keep = _string_list(scan.get("keep"), cfg.scan.keep)
         cfg.scan.max_files = int(scan.get("maxFiles", scan.get("max_files", cfg.scan.max_files)))
+        cfg.scan.max_file_bytes = int(
+            scan.get("maxFileBytes", scan.get("max_file_bytes", cfg.scan.max_file_bytes))
+        )
         cfg.scan.max_doc_bytes = int(scan.get("maxDocBytes", scan.get("max_doc_bytes", cfg.scan.max_doc_bytes)))
         cfg.scan.max_source_samples = int(
             scan.get("maxSourceSamples", scan.get("max_source_samples", cfg.scan.max_source_samples))

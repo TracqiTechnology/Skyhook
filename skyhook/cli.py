@@ -571,6 +571,13 @@ def print_report(command: str, scan, out_dir: Path, wrote: bool, would_change: O
     action = "wrote" if wrote else "dry-run"
     print(f"skyhook {command}: {action} {out_dir}")
     print(f"- files scanned: {len(scan.files)}")
+    if getattr(scan, "dropped", 0):
+        print(f"- files left out by scan.maxFiles: {scan.dropped}")
+    hidden = getattr(scan, "excluded_source", None) or {}
+    if hidden:
+        shown = ", ".join(f"{path} ({count})" for path, count in list(hidden.items())[:5])
+        more = f" and {len(hidden) - 5} more" if len(hidden) > 5 else ""
+        print(f"- excluded directories holding source: {shown}{more}. List one under scan.keep to scan it.")
     print(f"- primary languages: {', '.join(list(scan.language_counts.keys())[:5]) or 'none detected'}")
     print(f"- frameworks: {', '.join(scan.frameworks) or 'none detected'}")
     print(f"- docs: {len(scan.docs)}")

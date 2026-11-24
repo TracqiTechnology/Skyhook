@@ -5,13 +5,14 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import astextract
-from .config import SkyhookConfig
+from .config import DEFAULT_MAX_FILE_BYTES, SkyhookConfig
 from .schema import digest_records
 
 
@@ -48,8 +49,9 @@ SOURCE_EXTENSIONS = {
     ".tsx": "TypeScript",
 }
 
-# Bytes of each source file that are read, hashed and parsed.
-_SOURCE_READ_BYTES = 50000
+# Generated one-line bundles: over this size with lines this long on average.
+_MINIFIED_MIN_BYTES = 100_000
+_MINIFIED_AVG_LINE = 1000
 
 DOC_EXTENSIONS = {".md", ".mdx", ".rst", ".adoc", ".txt"}
 MANIFEST_NAMES = {
@@ -113,6 +115,10 @@ class RepoScan:
     frameworks: List[str] = field(default_factory=list)
     top_dirs: Dict[str, int] = field(default_factory=dict)
     digest: str = ""
+    dropped: int = 0  # files left out because the repo exceeds scan.maxFiles
+    #: ``{directory: source files}`` an exclude entry hid, most first. A name like
+    #: ``build`` or ``coverage`` can be a module; ``scan.keep`` scans one.
+    excluded_source: Dict[str, int] = field(default_factory=dict)
 
     @property
     def docs(self) -> List[FileRecord]:
@@ -129,12 +135,14 @@ class RepoScan:
 
 def scan_repo(repo_root: Path, config: SkyhookConfig) -> RepoScan:
     root = repo_root.resolve()
-    paths = _discover_paths(root, config)
+    paths, dropped, excluded_source = _scan_paths(root, config)
+    if dropped:
+        _report_dropped(root, config, dropped)
     records: List[FileRecord] = []
     language_counts: Dict[str, int] = {}
     top_dirs: Dict[str, int] = {}
 
-    for rel in paths[: config.scan.max_files]:
+    for rel in paths:
         record = scan_file(root, rel, config)
         if record is None:
             continue
@@ -155,6 +163,8 @@ def scan_repo(repo_root: Path, config: SkyhookConfig) -> RepoScan:
         language_counts=dict(sorted(language_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         frameworks=frameworks,
         top_dirs=dict(sorted(top_dirs.items(), key=lambda kv: (-kv[1], kv[0]))),
+        dropped=dropped,
+        excluded_source=excluded_source,
     )
     scan.digest = digest_records(r.digest_view() for r in records)
     return scan
@@ -175,7 +185,7 @@ def scan_file(root: Path, rel: str, config: SkyhookConfig) -> Optional[FileRecor
     record = FileRecord(path=rel, kind=kind, language=language, size=size)
     record.is_test = is_test_path(rel)
     if kind == "source" and language:
-        _enrich_source(abs_path, record)
+        _enrich_source(abs_path, record, config.scan.max_file_bytes)
     if kind == "doc":
         _enrich_doc(abs_path, record, config.scan.max_doc_bytes)
     return record
@@ -188,7 +198,7 @@ def source_file_stats(root: Path, config: SkyhookConfig) -> Dict[str, Tuple[int,
     fraction of a second, against several seconds for a scan.
     """
     stats: Dict[str, Tuple[int, int]] = {}
-    for rel in _discover_paths(root, config)[: config.scan.max_files]:
+    for rel in _scan_paths(root, config)[0]:
         if classify_path(rel) != "source":
             continue
         try:
@@ -200,10 +210,10 @@ def source_file_stats(root: Path, config: SkyhookConfig) -> Dict[str, Tuple[int,
     return stats
 
 
-def source_hash(abs_path: Path) -> str:
-    """The content hash a scan records for a source file (over the bytes it parses)."""
+def source_hash(abs_path: Path, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str:
+    """The content hash a scan records for a source file (over the bytes it reads)."""
     try:
-        raw = abs_path.read_bytes()[:_SOURCE_READ_BYTES]
+        raw = abs_path.read_bytes()[:max_bytes]
     except OSError:
         raw = b""
     return hashlib.sha1(raw).hexdigest()
@@ -323,18 +333,65 @@ def detect_frameworks(paths: Iterable[str]) -> List[str]:
     return sorted(set(frameworks))
 
 
-def _discover_paths(root: Path, config: SkyhookConfig) -> List[str]:
-    git_paths = _git_paths(root)
-    if git_paths is not None:
-        paths = git_paths
+def _scan_paths(root: Path, config: SkyhookConfig) -> Tuple[List[str], int, Dict[str, int]]:
+    """The paths a scan covers, in path order; how many the file cap dropped; and
+    the source files each excluded directory hid.
+
+    Over the cap, source, docs and manifests are kept ahead of everything else:
+    cutting in path order drops whichever directories sort last, code included.
+    """
+    paths, excluded_source = _discover_paths(root, config)
+    cap = config.scan.max_files
+    if len(paths) <= cap:
+        return paths, 0, excluded_source
+    wanted = [p for p in paths if classify_path(p) in ("source", "doc", "manifest")]
+    if len(wanted) < cap:
+        chosen = set(wanted)
+        for path in paths:
+            if len(chosen) >= cap:
+                break
+            chosen.add(path)
     else:
-        paths = _walk_paths(root, config.scan.exclude)
-    filtered = [
-        p
-        for p in paths
-        if _is_included(p, config.scan.include) and not _is_excluded(p, config.scan.exclude)
-    ]
-    return sorted(set(filtered))
+        chosen = set(wanted[:cap])
+    return [p for p in paths if p in chosen], len(paths) - len(chosen), excluded_source
+
+
+_REPORTED_DROPS: set = set()
+
+
+def _report_dropped(root: Path, config: SkyhookConfig, dropped: int) -> None:
+    key = (str(root), config.scan.max_files, dropped)
+    if key in _REPORTED_DROPS:
+        return
+    _REPORTED_DROPS.add(key)
+    print(
+        f"skyhook: {root.name} has more files than scan.maxFiles ({config.scan.max_files}); "
+        f"{dropped} were left out of the map and graph. Raise maxFiles or add excludes in "
+        ".skyhook/config.yaml.",
+        file=sys.stderr,
+    )
+
+
+def _discover_paths(root: Path, config: SkyhookConfig) -> Tuple[List[str], Dict[str, int]]:
+    """The included, non-excluded paths, and ``{excluded directory: source files}``.
+
+    The count comes from the paths that were listed. Git lists every file; a
+    walk prunes excluded directories, so outside git it counts nothing in them.
+    """
+    rules = _Excludes(config.scan.exclude, config.scan.keep)
+    git_paths = _git_paths(root)
+    paths = git_paths if git_paths is not None else _walk_paths(root, rules)
+    kept: set = set()
+    hidden: Dict[str, int] = {}
+    for path in set(paths):
+        if not _is_included(path, config.scan.include):
+            continue
+        at = rules.excluded_at(path)
+        if at is None:
+            kept.add(path)
+        elif classify_path(path) == "source":
+            hidden[at] = hidden.get(at, 0) + 1
+    return sorted(kept), dict(sorted(hidden.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _git_paths(root: Path) -> Optional[List[str]]:
@@ -354,26 +411,55 @@ def _git_paths(root: Path) -> Optional[List[str]]:
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
-def _walk_paths(root: Path, excludes: Sequence[str]) -> List[str]:
+def _walk_paths(root: Path, rules: "_Excludes") -> List[str]:
     paths: List[str] = []
     for current, dirs, files in os.walk(root):
         rel_dir = Path(current).relative_to(root).as_posix()
-        dirs[:] = [d for d in dirs if not _is_excluded(d if rel_dir == "." else f"{rel_dir}/{d}", excludes)]
+        dirs[:] = [d for d in dirs if not rules.prunes(d if rel_dir == "." else f"{rel_dir}/{d}")]
         for file_name in files:
             rel = file_name if rel_dir == "." else f"{rel_dir}/{file_name}"
             paths.append(rel)
     return paths
 
 
-def _is_excluded(path: str, excludes: Sequence[str]) -> bool:
-    parts = path.split("/")
-    for excluded in excludes:
-        excluded = excluded.strip("/")
-        if not excluded:
-            continue
-        if excluded in parts or path == excluded or path.startswith(excluded + "/"):
-            return True
-    return False
+class _Excludes:
+    """The ``scan.exclude`` and ``scan.keep`` entries, compiled once for a scan.
+
+    An exclude entry is a name, matched against every path component, or a path
+    prefix. A keep entry cancels a match: a name cancels the exclude of that
+    name; a path cancels every match at or above it, so the excludes still
+    apply to what lies below a kept directory.
+    """
+
+    def __init__(self, excludes: Sequence[str], keep: Sequence[str] = ()) -> None:
+        kept = [entry.strip("/") for entry in keep if entry.strip("/")]
+        entries = [entry.strip("/") for entry in excludes if entry.strip("/")]
+        self._kept_paths = [entry for entry in kept if "/" in entry]
+        self._names = frozenset(e for e in entries if "/" not in e) - {e for e in kept if "/" not in e}
+        self._paths = [entry for entry in entries if "/" in entry]
+
+    def excluded_at(self, path: str) -> Optional[str]:
+        """The shallowest prefix of ``path`` an exclude entry rejects, or None."""
+        parts = path.split("/")
+        kept_to = -1  # deepest component index covered by a kept path
+        for entry in self._kept_paths:
+            if path == entry or path.startswith(entry + "/"):
+                kept_to = max(kept_to, entry.count("/"))
+        shallowest: Optional[int] = None
+        if not self._names.isdisjoint(parts):
+            shallowest = next((i for i, part in enumerate(parts) if i > kept_to and part in self._names), None)
+        for entry in self._paths:
+            if path == entry or path.startswith(entry + "/"):
+                hit = entry.count("/")
+                if hit > kept_to and (shallowest is None or hit < shallowest):
+                    shallowest = hit
+        return None if shallowest is None else "/".join(parts[: shallowest + 1])
+
+    def prunes(self, rel_dir: str) -> bool:
+        """Whether a walk can skip ``rel_dir``: excluded, with no kept path inside it."""
+        if self.excluded_at(rel_dir) is None:
+            return False
+        return not any(entry.startswith(rel_dir + "/") for entry in self._kept_paths)
 
 
 def _is_included(path: str, includes: Sequence[str]) -> bool:
@@ -413,13 +499,24 @@ _CANONICAL_EXT = {
 }
 
 
-def _enrich_source(abs_path: Path, record: FileRecord) -> None:
+def _is_generated(raw: bytes, size: int, max_bytes: int) -> bool:
+    """A file over the size limit, or a minified one-line bundle."""
+    if size > max_bytes:
+        return True
+    return size > _MINIFIED_MIN_BYTES and size / (raw.count(b"\n") + 1) > _MINIFIED_AVG_LINE
+
+
+def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> None:
     try:
-        raw = abs_path.read_bytes()[:_SOURCE_READ_BYTES]
+        raw = abs_path.read_bytes()[:max_bytes]
     except OSError:
         raw = b""
     record.content_hash = hashlib.sha1(raw).hexdigest()
-    file_ast = astextract.extract_file(record.path, record.language, raw)
+    if _is_generated(raw, record.size, max_bytes):
+        # Indexed as a file, with no symbols: a bundle is not something to route to.
+        file_ast = astextract.FileAST(language=record.language)
+    else:
+        file_ast = astextract.extract_file(record.path, record.language, raw)
     record.file_ast = file_ast
 
     symbols: List[Dict[str, object]] = []

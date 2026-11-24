@@ -127,7 +127,7 @@ def refresh_graph(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> bool:
         if path in hashes and recorded.get(path) == stat:
             continue
         seen[path] = stat
-        if hashes.get(path) != source_hash(root / path):
+        if hashes.get(path) != source_hash(root / path, cfg.scan.max_file_bytes):
             record = scan_file(root, path, cfg)
             if record is not None and record.file_ast is not None:
                 changed.append(record)
