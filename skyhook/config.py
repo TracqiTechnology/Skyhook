@@ -75,6 +75,12 @@ class ScanConfig:
 
 
 @dataclass
+class GraphConfig:
+    # Also write graph.json, a diffable export of the graph, beside graph.db.
+    export_json: bool = False
+
+
+@dataclass
 class DocsConfig:
     extra_globs: List[str] = field(default_factory=lambda: list(DEFAULT_DOC_GLOBS))
 
@@ -85,6 +91,7 @@ class SkyhookConfig:
     output_dir: str = ".skyhook"
     model: ModelConfig = field(default_factory=ModelConfig)
     scan: ScanConfig = field(default_factory=ScanConfig)
+    graph: GraphConfig = field(default_factory=GraphConfig)
     docs: DocsConfig = field(default_factory=DocsConfig)
 
 
@@ -130,6 +137,9 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
         cfg.scan.max_source_samples = int(
             scan.get("maxSourceSamples", scan.get("max_source_samples", cfg.scan.max_source_samples))
         )
+    graph = data.get("graph", {})
+    if isinstance(graph, dict):
+        cfg.graph.export_json = bool(graph.get("exportJson", graph.get("export_json", cfg.graph.export_json)))
     docs = data.get("docs", {})
     if isinstance(docs, dict):
         cfg.docs.extra_globs = _string_list(docs.get("extraGlobs", docs.get("extra_globs")), cfg.docs.extra_globs)
