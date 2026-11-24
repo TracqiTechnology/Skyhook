@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -88,6 +89,58 @@ class McpServerTests(unittest.TestCase):
                 self.assertIn("profileGuidance", pack)
 
             asyncio.run(run())
+
+
+    def _db(self, tmp) -> Path:
+        from skyhook.graphstore import build_graph
+
+        root = Path(tmp)
+        subprocess.run(["git", "init"], cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (root / "a.py").write_text("def helper(x):\n    return x\n\ndef foo(x):\n    return helper(x)\n", encoding="utf-8")
+        db = root / ".skyhook" / "graph.db"
+        build_graph(scan_repo(root, default_config()), db, full=True, export_json=False)
+        return db
+
+    def test_lists_tools_while_the_graph_is_still_building(self):
+        from skyhook.mcp_server import LazyGraphStore, build_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._db(tmp)
+            release = threading.Event()
+            built = []
+
+            def ensure():
+                release.wait(timeout=30)
+                built.append(True)
+                return db
+
+            lazy = LazyGraphStore(ensure)
+            server = build_server(lazy)
+            lazy.start()
+
+            async def run():
+                try:
+                    tools = {t.name for t in await server.list_tools()}
+                    self.assertIn("route", tools)
+                    self.assertEqual(built, [], "listing tools must not wait for the graph build")
+                finally:
+                    release.set()
+                res = await server.call_tool("callers_of", {"name": "helper"})
+                structured = res[1] if isinstance(res, tuple) else res
+                self.assertIn("foo", {c["name"] for c in structured["result"]})
+                self.assertEqual(built, [True])
+
+            asyncio.run(run())
+
+    def test_failed_graph_build_is_reported_by_the_tool_call(self):
+        from skyhook.mcp_server import LazyGraphStore
+
+        def ensure():
+            raise OSError("disk full")
+
+        lazy = LazyGraphStore(ensure)
+        with self.assertRaisesRegex(RuntimeError, "graph build failed: disk full"):
+            lazy.callers_of("helper")
 
 
 if __name__ == "__main__":

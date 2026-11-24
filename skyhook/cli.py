@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -88,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     gstats.add_argument("--json", action="store_true", help="emit JSON")
 
     mcp = sub.add_parser("mcp", help="run the read-only MCP server over the graph")
-    add_common_args(mcp, provider=False)
+    add_common_args(mcp, provider=False, repo_default=None)
 
     bench = sub.add_parser("bench", help="estimate the token reduction of a graph route pack")
     add_common_args(bench, provider=False)
@@ -104,8 +106,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def add_common_args(parser: argparse.ArgumentParser, provider: bool = True) -> None:
-    parser.add_argument("--repo", default=".", help="repository root, default: current directory")
+def add_common_args(
+    parser: argparse.ArgumentParser, provider: bool = True, repo_default: Optional[str] = "."
+) -> None:
+    repo_help = (
+        "repository root, default: current directory"
+        if repo_default is not None
+        else "repository root, default: the git worktree the client started the server for"
+    )
+    parser.add_argument("--repo", default=repo_default, help=repo_help)
     parser.add_argument("--config", default=None, help="path to .skyhook/config.yaml")
     parser.add_argument("--output-dir", default=None, help="override output directory")
     if provider:
@@ -130,7 +139,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 0
     write_outputs(out_dir, data)
     _build_graph_artifacts(scan, out_dir)
-    _write_integration_config(repo_root, out_dir)
+    _write_integration_config(out_dir)
     print_report("init", scan, out_dir, wrote=True)
     print(
         f"skyhook: wrote {out_dir}/mcp.json. Run `skyhook wire` to register Skyhook with your "
@@ -187,7 +196,7 @@ def cmd_wire(args: argparse.Namespace) -> int:
     return 0
 
 
-def _write_integration_config(repo_root: Path, out_dir: Path) -> None:
+def _write_integration_config(out_dir: Path) -> None:
     """Write ``.skyhook/mcp.json``: a ready-to-use MCP registration for coding agents.
 
     ``alwaysLoad`` is REQUIRED, not cosmetic: without it, clients (e.g. Claude Code)
@@ -196,18 +205,10 @@ def _write_integration_config(repo_root: Path, out_dir: Path) -> None:
     falls back to grep). With ``alwaysLoad`` the client waits for the connection and all
     tools (``route`` + the graph queries) are present from the first turn.
     """
-    import json as _json
+    from .wire import _format_json, portable_server
 
-    cfg = {
-        "mcpServers": {
-            "skyhook": {
-                "command": "skyhook",
-                "args": ["mcp", "--repo", str(repo_root)],
-                "alwaysLoad": True,
-            }
-        }
-    }
-    (out_dir / "mcp.json").write_text(_json.dumps(cfg, indent=2) + "\n")
+    cfg = {"mcpServers": {"skyhook": portable_server(always_load=True)}}
+    (out_dir / "mcp.json").write_text(_format_json(cfg))
 
 
 def _build_graph_artifacts(scan, out_dir: Path, full: bool = False) -> None:
@@ -326,18 +327,72 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
+    if args.repo is None:
+        # The committed registration names no path (it is shared by every clone
+        # and worktree), so work out which repository this server was started for.
+        session_root = _session_repo_root()
+        if session_root is None:
+            print(
+                "skyhook mcp: not inside a git repository. Pass --repo <path> to serve a "
+                "directory explicitly.",
+                file=sys.stderr,
+            )
+            return 2
+        args.repo = str(session_root)
     repo_root, cfg, out_dir = load_runtime(args)
-    # Self-bootstrap (transient, tree-clean) so the server works in a fresh
-    # worktree without a prior `skyhook init`/`graph build`.
-    db_path = _ensure_graph(repo_root, cfg, out_dir)
-    from .mcp_server import McpUnavailable, serve
+    from . import mcp_server
 
+    # Self-bootstrap (transient, tree-clean) so the server works in a fresh
+    # worktree without a prior `skyhook init`/`graph build`. The build is handed
+    # to the server rather than run here: a first build takes seconds on a large
+    # repo, and a client only waits a few seconds for a stdio server to connect.
     try:
-        serve(db_path, out_dir=out_dir)
-    except McpUnavailable as exc:
+        mcp_server.serve(lambda: _ensure_graph(repo_root, cfg, out_dir), out_dir=out_dir)
+    except mcp_server.McpUnavailable as exc:
         print(f"skyhook: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def _git_toplevel(path: Path) -> Optional[Path]:
+    """Root of the git worktree containing ``path`` (a linked worktree's own root), or None."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(path),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return None
+    top = result.stdout.strip()
+    if result.returncode != 0 or not top:
+        return None
+    return Path(top).resolve()
+
+
+def _session_repo_root() -> Optional[Path]:
+    """Repository an MCP client started this server for, or None outside git.
+
+    Claude Code names the project in ``CLAUDE_PROJECT_DIR`` and does not document
+    the server's working directory, so that wins; other clients and manual runs
+    fall back to the working directory. Either may be a subdirectory. Only a git
+    worktree qualifies: an unbounded walk of an arbitrary directory (a home
+    directory, say) is never what a client meant.
+    """
+    candidates = []
+    project_dir = os.environ.get("CLAUDE_PROJECT_DIR")
+    if project_dir:
+        candidates.append(Path(project_dir))
+    candidates.append(Path.cwd())
+    for candidate in candidates:
+        if candidate.is_dir():
+            root = _git_toplevel(candidate)
+            if root is not None:
+                return root
+    return None
 
 
 def _open_graph(out_dir: Path):
@@ -444,13 +499,19 @@ def _check_graph(scan, out_dir: Path) -> list:
 
 
 def cmd_route(args: argparse.Namespace) -> int:
-    _repo_root, _cfg, out_dir = load_runtime(args)
+    repo_root, cfg, out_dir = load_runtime(args)
     data = load_existing_map(out_dir)
     if data is None:
         raise ModelError(f"missing map artifact: {out_dir / 'map.json'}. Run `skyhook init` first.")
     errors = validate_map(data)
     if errors:
         raise ModelError("map failed validation: " + "; ".join(errors))
+    # graph.db is gitignored, so a fresh clone or worktree has the map but no
+    # graph. Build it on demand: route ranks edit targets over the graph.
+    try:
+        _ensure_graph(repo_root, cfg, out_dir)
+    except Exception as exc:
+        print(f"skyhook route: graph unavailable ({exc}); using the map only", file=sys.stderr)
     graph = _open_graph(out_dir)
     try:
         route = build_route(data, _read_task(args), profile=args.profile, graph=graph)

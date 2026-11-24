@@ -44,6 +44,18 @@ def _server_obj(repo_root: Path, always_load: bool = True) -> dict:
     return obj
 
 
+def portable_server(always_load: bool = True) -> dict:
+    """Registration for a file committed to the repo (``.mcp.json``).
+
+    Every clone and worktree reads the same file, so it names no checkout path:
+    ``skyhook mcp`` resolves the repository it was started for.
+    """
+    obj: dict = {"command": "skyhook", "args": ["mcp"]}
+    if always_load:
+        obj["alwaysLoad"] = True
+    return obj
+
+
 # --- idempotent write helpers -------------------------------------------------------------
 
 def _markers(style: str, tag: str = ""):
@@ -57,7 +69,10 @@ def upsert_marked_block(path: Path, body: str, style: str = "md", tag: str = "")
     """Insert or replace the skyhook-marked block in ``path``, leaving all other content
     untouched. Returns ``created`` | ``updated`` | ``unchanged``."""
     start, end = _markers(style, tag)
-    block = f"{start}\n{body.strip()}\n{end}\n"
+    # Markdown gets blank lines inside the markers: Prettier adds them, and repos
+    # that run `prettier --check` in CI would otherwise fail on this block.
+    pad = "\n" if style == "md" else ""
+    block = f"{start}\n{pad}{body.strip()}\n{pad}{end}\n"
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
     pat = re.compile(re.escape(start) + r".*?" + re.escape(end) + r"\n?", re.S)
     if pat.search(existing):
@@ -90,10 +105,25 @@ def merge_json_mcp(path: Path, server_obj: dict, key: str = "skyhook") -> str:
     if servers.get(key) == server_obj:
         return "unchanged"
     servers[key] = server_obj
-    new = json.dumps(data, indent=2) + "\n"
+    new = _format_json(data)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(new, encoding="utf-8")
     return "created" if not existing_text else "updated"
+
+
+_SCALAR_ARRAY = re.compile(r'^( *)("[^"\n]*": )?\[\n((?: *(?:"(?:[^"\\\n]|\\.)*"|-?[0-9.eE+-]+|true|false|null),?\n)+) *\]', re.M)
+
+
+def _format_json(data: dict) -> str:
+    """``json.dumps(indent=2)`` with short scalar arrays on one line, as Prettier writes them."""
+    text = json.dumps(data, indent=2)
+
+    def inline(match: "re.Match[str]") -> str:
+        items = [line.strip().rstrip(",") for line in match.group(3).splitlines()]
+        one_line = f"{match.group(1)}{match.group(2) or ''}[{', '.join(items)}]"
+        return one_line if len(one_line) + 1 <= 80 else match.group(0)
+
+    return _SCALAR_ARRAY.sub(inline, text) + "\n"
 
 
 def _write_own_file(path: Path, content: str) -> str:
@@ -152,7 +182,7 @@ def build_plan(
     codex_config = codex_config or (home / ".codex" / "config.toml")
     repo_root = Path(repo_root).resolve()
     slug = _slug(repo_root.name)
-    srv = _server_obj(repo_root, always_load=True)
+    srv = portable_server(always_load=True)
     srv_plain = _server_obj(repo_root, always_load=False)
     actions: List[Action] = []
 

@@ -205,7 +205,7 @@ skyhook wire --agent cursor --yes   # one agent, no prompt
 
 Writes are idempotent (re-run to update) and never touch content outside their own markers:
 
-- **Claude Code**: `skyhook` in the repo's `.mcp.json` (with `alwaysLoad`) + a marked block in `CLAUDE.md`.
+- **Claude Code**: `skyhook` in the repo's `.mcp.json` (with `alwaysLoad`) + a marked block in `CLAUDE.md`. The entry names no checkout path, so commit it and every clone and worktree shares it.
 - **Cursor**: `skyhook` in `.cursor/mcp.json` + a `.cursor/rules/skyhook.mdc` rule.
 - **Codex**: a per-repo `[mcp_servers.skyhook-<repo>]` in the global `~/.codex/config.toml` (the one global write, flagged before it happens) + a marked block in the repo's `AGENTS.md`.
 
@@ -324,6 +324,10 @@ Persist the route under `.skyhook/routes/`:
 skyhook route --task-file issue.md --save
 ```
 
+Likely edit targets are ranked over every file in the graph, matching whole
+terms from paths and symbol names. `graph.db` is gitignored, so the first
+`skyhook route` in a fresh clone or worktree builds it.
+
 ### `skyhook graph`
 
 Build and query the AST symbol + call graph. `skyhook init` builds it
@@ -359,15 +363,24 @@ extra (`pip install 'skyhook-graph[mcp]'`, Python >= 3.10).
 - `file_exists`, `graph_stats`: coverage checks.
 
 ```sh
-skyhook mcp --repo .
+skyhook mcp
 ```
 
 `skyhook init` writes a ready-to-use registration to `.skyhook/mcp.json`. Point
 your client at it (Claude Code: `claude --mcp-config .skyhook/mcp.json`):
 
 ```json
-{ "mcpServers": { "skyhook": { "command": "skyhook", "args": ["mcp", "--repo", "/abs/path/to/repo"], "alwaysLoad": true } } }
+{ "mcpServers": { "skyhook": { "command": "skyhook", "args": ["mcp"], "alwaysLoad": true } } }
 ```
+
+With no `--repo`, the server serves the git worktree it was started for. It
+reads `CLAUDE_PROJECT_DIR` when the client sets it and falls back to the
+working directory, so one committed registration works in every clone and
+worktree. Outside a git repository it exits instead of scanning. Pass
+`--repo <path>` to serve a specific directory.
+
+The server answers the client before a first-time graph build finishes. The
+first tool call in a fresh worktree waits for that build.
 
 **Keep `alwaysLoad: true`.** It is not cosmetic: without it, clients start the
 session before the stdio server finishes connecting, so Skyhook's tools never

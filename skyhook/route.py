@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Sequence
+import weakref
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 
 STOP_WORDS = {
@@ -176,7 +178,15 @@ def build_route(
     top_area_ids = {str(area.get("id") or area.get("name") or "") for area in top_areas}
 
     read_first = _read_first(data, top_areas, docs, arch, route_profile)
-    likely_edits = _likely_edit_targets(top_areas, symbols, top_area_ids) if profile_cfg["includeEdits"] else []
+    # With a graph, rank every indexed file. map.json keeps only the first 1,000
+    # symbols in path order, so the map alone cannot see most of a large repo.
+    ranked_files = _rank_graph_files(graph, cleaned_task) if graph is not None else None
+    if not profile_cfg["includeEdits"]:
+        likely_edits = []
+    elif ranked_files is not None:
+        likely_edits = [path for path, _names in ranked_files]
+    else:
+        likely_edits = _likely_edit_targets(top_areas, symbols, top_area_ids)
     relevant_tests = _relevant_tests(top_areas, tests, top_area_ids) if profile_cfg["includeTests"] else []
     architecture = _architecture_paths(top_areas, arch)
     constraints = _constraints(data, top_areas)
@@ -213,7 +223,8 @@ def build_route(
             }
         except Exception:
             pass
-        enrichment = _graph_enrichment(graph, symbols, likely_edits)
+        matched_names = [name for _path, names in ranked_files or [] for name in names]
+        enrichment = _graph_enrichment(graph, symbols, likely_edits, matched_names)
         if enrichment.get("callChains"):
             route["callChains"] = enrichment["callChains"]
         if enrichment.get("blastRadius"):
@@ -221,11 +232,123 @@ def build_route(
     return route
 
 
-def _graph_enrichment(graph: Any, symbols, likely_edits) -> Dict[str, Any]:
+_IDENT_PART = re.compile(r"[A-Za-z][a-z0-9]+|[A-Z]+(?![a-z])|[0-9]+")
+_PATH_SPLIT = re.compile(r"[/._-]+")
+_WORD = re.compile(r"[A-Za-z0-9_]+")
+_MAX_RANKED_FILES = 20
+
+
+def _ident_parts(value: str) -> List[str]:
+    """Lowercased camelCase / snake_case pieces: ``VehicleSpecService`` -> vehicle, spec, service."""
+    return [part.lower() for part in _IDENT_PART.findall(value) if len(part) >= 2]
+
+
+def _query_terms(task: str) -> Set[str]:
+    terms: Set[str] = set()
+    for word in _WORD.findall(task):
+        if len(word) < 2:
+            continue
+        terms.add(word.lower())
+        terms.update(_ident_parts(word))
+    return {term for term in terms if len(term) >= 3 and term not in STOP_WORDS}
+
+
+class _FileIndex:
+    """Inverted index of whole terms from each non-test file's path and symbol names.
+
+    Path components weigh most, then full symbol names, then identifier pieces.
+    Terms are matched whole, never as substrings, and scored by inverse document
+    frequency so a rare identifier outranks a word half the repo contains.
+    """
+
+    def __init__(self, files: Iterable[Tuple[str, bool, Sequence[str]]]):
+        self.paths: List[str] = []
+        self.names: List[Sequence[str]] = []
+        self.postings: Dict[str, List[Tuple[int, int]]] = {}
+        for path, is_test, names in files:
+            if is_test:
+                continue
+            weights: Dict[str, int] = {}
+            for component in _PATH_SPLIT.split(path):
+                if len(component) >= 3:
+                    weights[component.lower()] = weights.get(component.lower(), 0) + 3
+                for part in _ident_parts(component):
+                    weights[part] = weights.get(part, 0) + 3
+            for name in names:
+                weights[name.lower()] = weights.get(name.lower(), 0) + 2
+                for part in _ident_parts(name):
+                    weights[part] = weights.get(part, 0) + 1
+            index = len(self.paths)
+            self.paths.append(path)
+            self.names.append(names)
+            for term, weight in weights.items():
+                self.postings.setdefault(term, []).append((index, weight))
+
+    def rank(self, task: str, limit: int = _MAX_RANKED_FILES) -> List[Tuple[str, List[str]]]:
+        """Best-matching files for ``task`` as ``(path, [symbol names the task matched])``."""
+        terms = _query_terms(task)
+        total = len(self.paths)
+        scores: Dict[int, float] = {}
+        for term in terms:
+            posting = self.postings.get(term)
+            if not posting:
+                continue
+            idf = math.log(1 + total / len(posting))
+            for index, weight in posting:
+                scores[index] = scores.get(index, 0.0) + idf * weight / (weight + 2.0)
+        best = sorted(scores, key=lambda index: (-scores[index], self.paths[index]))[:limit]
+        return [(self.paths[index], _matched_names(self.names[index], terms)) for index in best]
+
+
+def _matched_names(names: Sequence[str], terms: Set[str]) -> List[str]:
+    """Symbols the task names outright first, then symbols sharing a piece with it."""
+    exact = [name for name in names if name.lower() in terms]
+    partial = [name for name in names if name.lower() not in terms and terms.intersection(_ident_parts(name))]
+    return _unique(exact + partial)
+
+
+_FILE_INDEX_CACHE: "weakref.WeakKeyDictionary[Any, _FileIndex]" = weakref.WeakKeyDictionary()
+
+
+def _file_index(graph: Any) -> Optional[_FileIndex]:
+    loader = getattr(graph, "file_symbols", None)
+    if loader is None:
+        return None
+    # A read-only store cannot change under us (the MCP server holds one for its
+    # whole life), so build its index once. A writable store is rebuilt per call.
+    cacheable = bool(getattr(graph, "read_only", False))
+    if cacheable:
+        try:
+            cached = _FILE_INDEX_CACHE.get(graph)
+        except TypeError:
+            cached, cacheable = None, False
+        if cached is not None:
+            return cached
+    index = _FileIndex(loader())
+    if cacheable:
+        _FILE_INDEX_CACHE[graph] = index
+    return index
+
+
+def _rank_graph_files(graph: Any, task: str) -> Optional[List[Tuple[str, List[str]]]]:
+    """Graph-ranked edit targets, or None when the graph has no files to rank
+    (callers then fall back to the map-derived list)."""
+    try:
+        index = _file_index(graph)
+    except Exception:
+        return None
+    if index is None or not index.paths:
+        return None
+    return index.rank(task)
+
+
+def _graph_enrichment(graph: Any, symbols, likely_edits, matched_names: Sequence[str] = ()) -> Dict[str, Any]:
     """Use the AST graph to embed precise call chains + blast radius in the route,
     so the agent gets structural context without grep-exploring. Best-effort."""
-    seeds: List[str] = []
+    seeds: List[str] = list(_unique(matched_names))[:5]
     for score, symbol in symbols:
+        if len(seeds) >= 5:
+            break
         if score <= 0:
             continue
         name = symbol.get("name")
