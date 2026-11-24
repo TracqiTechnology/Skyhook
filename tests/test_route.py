@@ -31,15 +31,15 @@ def _large_single_area_repo(root: Path) -> None:
     for index in range(60):
         body = "".join(f"def compute_invoice_total_{index}_{n}(amount):\n    return amount\n\n" for n in range(20))
         (billing / f"invoice_handler_{index:02d}.py").write_text(body, encoding="utf-8")
-    vehicle = root / "src" / "vehicle"
-    vehicle.mkdir(parents=True)
-    (vehicle / "vehicle_spec_service.py").write_text(
-        "class VehicleSpecService:\n    def lookup_trim(self, vin):\n        return vin\n", encoding="utf-8"
+    product = root / "src" / "product"
+    product.mkdir(parents=True)
+    (product / "product_spec_service.py").write_text(
+        "class ProductSpecService:\n    def lookup_size(self, vin):\n        return vin\n", encoding="utf-8"
     )
     tests = root / "tests"
     tests.mkdir()
-    (tests / "test_vehicle_spec_service.py").write_text(
-        "class VehicleSpecServiceTest:\n    def test_lookup_trim(self):\n        pass\n", encoding="utf-8"
+    (tests / "test_product_spec_service.py").write_text(
+        "class ProductSpecServiceTest:\n    def test_lookup_size(self):\n        pass\n", encoding="utf-8"
     )
 
 
@@ -53,8 +53,8 @@ def _route(root: Path, task: str) -> dict:
 
 @unittest.skipUnless(_has_python(), "python grammar not installed")
 class RouteTargetTests(unittest.TestCase):
-    TASK = "Fix VehicleSpecService trim lookup returning stale specs"
-    TARGET = "src/vehicle/vehicle_spec_service.py"
+    TASK = "Fix ProductSpecService size lookup returning stale specs"
+    TARGET = "src/product/product_spec_service.py"
 
     def test_route_finds_file_beyond_the_map_symbol_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -69,7 +69,7 @@ class RouteTargetTests(unittest.TestCase):
 
             self.assertTrue(targets, "route returned no edit targets")
             self.assertEqual(targets[0], self.TARGET)
-            self.assertNotIn("tests/test_vehicle_spec_service.py", targets)
+            self.assertNotIn("tests/test_product_spec_service.py", targets)
 
     def test_route_rebuilds_the_graph_in_a_fresh_worktree(self):
         # graph.db is gitignored, so a fresh clone or worktree has the committed map

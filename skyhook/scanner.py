@@ -472,9 +472,23 @@ def extract_imports(language: str, text: str) -> List[str]:
     return out
 
 
+_NAME_PART = re.compile(r"[A-Za-z][a-z0-9]*|[A-Z]+(?![a-z])|[0-9]+")
+_TEST_WORDS = {"test", "tests", "spec", "specs"}
+
+
+def _is_test_name(name: str) -> bool:
+    """Whether a symbol is named as a test: `test_lookup`, `FooTest`, `FooSpec`.
+
+    Matched on whole words, at the start or end of the name. `ProductSpecService`,
+    `inspector` and `latest` contain the letters but are not tests.
+    """
+    parts = [part.lower() for part in _NAME_PART.findall(name)]
+    return bool(parts) and (parts[0] in _TEST_WORDS or parts[-1] in _TEST_WORDS)
+
+
 def _symbol_kind(path: str, name: str, fallback: str) -> str:
     lowered = f"{path}/{name}".lower()
-    if is_test_path(path) or "test" in lowered or "spec" in lowered:
+    if is_test_path(path) or _is_test_name(name):
         return "test"
     if "route" in lowered or "controller" in lowered or "endpoint" in lowered:
         return "route"

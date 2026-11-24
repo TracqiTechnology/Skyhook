@@ -240,7 +240,7 @@ _MAX_RANKED_FILES = 20
 
 
 def _ident_parts(value: str) -> List[str]:
-    """Lowercased camelCase / snake_case pieces: ``VehicleSpecService`` -> vehicle, spec, service."""
+    """Lowercased camelCase / snake_case pieces: ``ProductSpecService`` -> product, spec, service."""
     return [part.lower() for part in _IDENT_PART.findall(value) if len(part) >= 2]
 
 

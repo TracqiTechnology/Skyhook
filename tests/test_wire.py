@@ -110,7 +110,7 @@ class WirePlanTests(unittest.TestCase):
             home = root / "home"
             home.mkdir()
             written = []
-            for checkout in ("Projects/tracklite", "worktrees/tracklite/workflow-0050d279"):
+            for checkout in ("Projects/shop", "worktrees/shop/task-0050d279"):
                 repo = root / checkout
                 repo.mkdir(parents=True)
                 for action in wire.build_plan(repo, ["claude"], home=home):

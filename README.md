@@ -68,8 +68,14 @@ Skyhook favors generated files over a service because agents and humans can insp
 The map is navigational, good enough to point to the right code and docs
 quickly. The **AST graph** underneath it adds the precise layer: real symbols
 (functions, classes, methods with scope), imports, member calls with their
-receivers, and package declarations, parsed with tree-sitter (Python, Swift,
-Kotlin, Java, JavaScript, TypeScript, Go, Elixir). Calls resolve through a
+receivers, type references, and package declarations, parsed with tree-sitter
+(Python, Swift, Kotlin, Java, JavaScript, TypeScript, Go, Elixir).
+
+An edge is a call or a reference. A type that is only injected, annotated or
+inherited has no call site, so Kotlin, Swift, Java and TypeScript types named
+in a signature, property or supertype are `ref` edges, as is an object or
+Elixir module used through its members. React components are symbols, and
+using one as JSX is an edge. Calls resolve through a
 staged ladder (same file, qualifier (`Foo.bar()` resolves to `bar` inside
 `Foo`), imports, same package, then a repo-wide name match as the last resort)
 and every edge carries its `resolution` grade, so consumers can tell a

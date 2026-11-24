@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from .analysis import project_symbol
 from .config import SkyhookConfig
-from .scanner import RepoScan
+from .scanner import RepoScan, is_test_path
 from .schema import empty_map, validate_map
 
 
@@ -810,7 +810,7 @@ def _when_to_read(kind: str) -> str:
 
 def _symbol_kind(path: str) -> str:
     lower = path.lower()
-    if "test" in lower:
+    if is_test_path(path):
         return "test"
     if "route" in lower or "controller" in lower:
         return "route"

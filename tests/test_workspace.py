@@ -224,7 +224,7 @@ class MapFallbackTests(unittest.TestCase):
 
 class RouteScoringCostTests(unittest.TestCase):
     def test_the_task_is_analysed_once_not_once_per_map_item(self):
-        # BurnPlan routes whole workflow prompts (tens of KB). Re-normalising the task
+        # A caller may route a whole prompt (tens of KB). Re-normalising the task
         # for each of ~1,600 map items made one route take seven seconds.
         import skyhook.route as route_mod
 

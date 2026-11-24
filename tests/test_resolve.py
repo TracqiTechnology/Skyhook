@@ -32,8 +32,8 @@ def _resolution_of(store: GraphStore, callee: str, src_path: str = None):
         "SELECT c.resolution, s.name AS target, f.path AS target_path "
         "FROM calls c LEFT JOIN symbols s ON c.resolved_symbol_id=s.id "
         "LEFT JOIN files f ON s.file_id=f.id "
-        "JOIN files sf ON c.src_file_id=sf.id WHERE c.callee_name=?"
-    )
+        "JOIN files sf ON c.src_file_id=sf.id WHERE c.callee_name=? AND c.kind='call'"
+    )  # call sites only: a type named in a signature is a separate `ref` edge
     args = [callee]
     if src_path:
         q += " AND sf.path=?"

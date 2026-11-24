@@ -19,7 +19,13 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional
 
-SCHEMA_VERSION = 2
+# Bump whenever extraction or the schema changes what a build produces: an
+# existing graph.db only re-parses files whose content changed, so without a
+# bump old worktrees would keep the old edges.
+SCHEMA_VERSION = 3
+
+# Structural kinds a type reference can bind to.
+TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
 
 # Resolution stages the resolver considers precise (vs heuristic "global").
 PRECISE_STAGES = frozenset({"same_file", "qualified", "imported", "same_package"})
@@ -54,7 +60,8 @@ CREATE TABLE IF NOT EXISTS calls (
     qualifier TEXT,
     resolved_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
     resolution TEXT,
-    line INTEGER
+    line INTEGER,
+    kind TEXT DEFAULT 'call'
 );
 CREATE TABLE IF NOT EXISTS imports (
     id INTEGER PRIMARY KEY,
@@ -192,10 +199,31 @@ class GraphStore:
             f"DELETE FROM files WHERE path NOT IN ({placeholders})", tuple(seen_paths)
         )
 
+        self._prune_unbound_refs()
         self._meta_set("schemaVersion", str(SCHEMA_VERSION))
         self._meta_set("scanDigest", getattr(scan, "digest", "") or "")
         self.conn.commit()
         return summary
+
+    def _prune_unbound_refs(self) -> None:
+        """Drop type references to names no type in the repo has.
+
+        Every `String` and `List` in a signature is extracted as a reference;
+        only the ones naming a repo type can ever resolve.
+        """
+        kinds = ",".join("?" * len(TYPE_KINDS))
+        names = set()
+        for (name,) in self.conn.execute(
+            f"SELECT DISTINCT name FROM symbols WHERE structural_kind IN ({kinds})", TYPE_KINDS
+        ):
+            names.add(name)
+            names.add(name.rsplit(".", 1)[-1])  # an Elixir module is used by its alias
+        self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS type_names (name TEXT PRIMARY KEY)")
+        self.conn.execute("DELETE FROM type_names")
+        self.conn.executemany("INSERT INTO type_names(name) VALUES(?)", [(name,) for name in names])
+        self.conn.execute(
+            "DELETE FROM calls WHERE kind='ref' AND callee_name NOT IN (SELECT name FROM type_names)"
+        )
 
     def _replace_file(self, record, summary: Optional[Dict[str, int]] = None) -> None:
         """Replace one scanned source file's rows (cascade clears its symbols/calls/imports)."""
@@ -244,9 +272,10 @@ class GraphStore:
         for c in fa.calls:
             src_id = name_to_id.get(c.enclosing) if c.enclosing else None
             self.conn.execute(
-                "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, line)"
-                " VALUES(?,?,?,?,?)",
-                (src_id, file_id, c.callee_name, getattr(c, "qualifier", None), c.line),
+                "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, line, kind)"
+                " VALUES(?,?,?,?,?,?)",
+                (src_id, file_id, c.callee_name, getattr(c, "qualifier", None), c.line,
+                 getattr(c, "kind", "call")),
             )
             summary["calls"] += 1
 
@@ -261,6 +290,7 @@ class GraphStore:
         for record in records:
             if record.file_ast is not None:
                 self._replace_file(record)
+        self._prune_unbound_refs()
 
     def content_hashes(self) -> Dict[str, str]:
         """``{path: content_hash}`` for every indexed file."""
@@ -346,18 +376,57 @@ class GraphStore:
         return [(path, is_test, names) for path, (is_test, names) in files.items()]
 
     def find_symbol(self, name: str, limit: int = 50) -> List[Dict]:
+        ids = self._symbol_ids_named(name)
+        if not ids:
+            return []
+        ph = ",".join("?" * len(ids))
         rows = self.conn.execute(
             "SELECT s.*, f.path AS path FROM symbols s JOIN files f ON s.file_id=f.id "
-            "WHERE s.name=? ORDER BY f.path LIMIT ?",
-            (name, limit),
+            f"WHERE s.id IN ({ph}) ORDER BY f.path, s.start_line LIMIT ?",
+            (*ids, limit),
         ).fetchall()
         return [self._symbol_row(r) for r in rows]
 
+    def _symbol_ids_named(self, target: str) -> List[int]:
+        """Ids of the symbols called ``target``.
+
+        ``target`` is a bare name, or a name qualified the way the code writes it:
+        ``Shop.Billing.Invoice.total``, ``Invoice.total``, ``BillingService.retry``.
+        A qualified target that is itself a symbol's name (an Elixir module) wins.
+        """
+        ids = [r["id"] for r in self.conn.execute("SELECT id FROM symbols WHERE name=?", (target,))]
+        if ids:
+            return ids
+        for separator in ("::", "#", "."):
+            if separator in target:
+                scope, name = target.rsplit(separator, 1)
+                break
+        else:
+            return []
+        if not scope or not name:
+            return []
+        short = scope.rsplit(".", 1)[-1]
+        return [
+            r["id"]
+            for r in self.conn.execute(
+                "SELECT id FROM symbols WHERE name=? AND (scope=? OR scope=? OR scope LIKE ?)",
+                (name, scope, short, f"%.{scope}"),
+            )
+        ]
+
     def search(self, query: str, limit: int = 50) -> List[Dict]:
+        """Symbols whose name contains every word of ``query``, shortest names first.
+
+        Words match in any order and any case, so "retry policy" finds
+        ``retry_policy`` and ``PolicyRetryCheck``.
+        """
+        words = query.split() or [query]
+        where = " AND ".join("s.name LIKE ? ESCAPE '\\'" for _ in words)
+        patterns = ["%" + w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for w in words]
         rows = self.conn.execute(
             "SELECT s.*, f.path AS path FROM symbols s JOIN files f ON s.file_id=f.id "
-            "WHERE s.name LIKE ? ORDER BY length(s.name), f.path LIMIT ?",
-            (f"%{query}%", limit),
+            f"WHERE {where} ORDER BY length(s.name), f.path LIMIT ?",
+            (*patterns, limit),
         ).fetchall()
         return [self._symbol_row(r) for r in rows]
 
@@ -365,15 +434,20 @@ class GraphStore:
         def count(table: str) -> int:
             return self.conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
 
+        # Call metrics count call sites only; type references are reported apart.
         resolved = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM calls WHERE resolved_symbol_id IS NOT NULL"
+            "SELECT COUNT(*) AS n FROM calls WHERE kind='call' AND resolved_symbol_id IS NOT NULL"
         ).fetchone()["n"]
-        calls = count("calls")
+        calls = self.conn.execute("SELECT COUNT(*) AS n FROM calls WHERE kind='call'").fetchone()["n"]
+        references = self.conn.execute("SELECT COUNT(*) AS n FROM calls WHERE kind='ref'").fetchone()["n"]
+        resolved_references = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM calls WHERE kind='ref' AND resolved_symbol_id IS NOT NULL"
+        ).fetchone()["n"]
         by_resolution: Dict[str, int] = {}
         precise = 0
         for row in self.conn.execute(
             "SELECT resolution, COUNT(*) AS n FROM calls "
-            "WHERE resolution IS NOT NULL GROUP BY resolution"
+            "WHERE kind='call' AND resolution IS NOT NULL GROUP BY resolution"
         ):
             by_resolution[row["resolution"]] = row["n"]
             if row["resolution"] in PRECISE_STAGES:
@@ -388,6 +462,8 @@ class GraphStore:
             "precise_calls": precise,
             "precise_pct": round(100 * precise / calls, 1) if calls else 0,
             "byResolution": by_resolution,
+            "references": references,
+            "resolved_references": resolved_references,
         }
 
     def _symbol_ids_for(self, target: str) -> List[int]:
@@ -400,42 +476,54 @@ class GraphStore:
                 (target,),
             ).fetchall()
         else:
-            rows = self.conn.execute("SELECT id FROM symbols WHERE name=?", (target,)).fetchall()
+            return self._symbol_ids_named(target)
         return [r["id"] for r in rows]
 
     @staticmethod
-    def _edge(name: str, path: Optional[str], line: Optional[int], resolution: Optional[str]) -> Dict:
-        """Row shape for call edges: graded ``resolution`` + derived ``approximate``."""
+    def _edge(
+        name: str, path: Optional[str], line: Optional[int], resolution: Optional[str], kind: Optional[str] = None
+    ) -> Dict:
+        """Row shape for edges: graded ``resolution`` + derived ``approximate``.
+        ``kind`` is ``"call"``, or ``"ref"`` when the symbol names the type
+        (a parameter, property or supertype) without calling it."""
         return {
             "name": name,
             "path": path,
             "line": line,
             "resolution": resolution,
             "approximate": resolution not in PRECISE_STAGES,
+            "kind": kind or "call",
         }
 
     def callers_of(self, name: str, strict: bool = False) -> List[Dict]:
-        """Symbols that call `name`, with per-edge ``resolution`` grading.
+        """Symbols that call or reference `name`, with per-edge ``resolution`` grading.
 
         Resolved edges carry their resolution stage (precise stages clear the
         ``approximate`` flag); candidate-derived edges (skipped when ``strict``)
         carry ``resolution: "candidate"``.
         """
-        target_ids = [r["id"] for r in self.conn.execute("SELECT id FROM symbols WHERE name=?", (name,))]
+        target_ids = self._symbol_ids_named(name)
         if not target_ids:
             return []
         ph = ",".join("?" * len(target_ids))
         out: Dict[tuple, Dict] = {}
         for r in self.conn.execute(
-            f"SELECT DISTINCT s.name AS name, f.path AS path, c.line AS line, c.resolution AS resolution "
+            f"SELECT DISTINCT s.name AS name, f.path AS path, c.line AS line, c.resolution AS resolution, "
+            f"c.kind AS kind "
             f"FROM calls c JOIN symbols s ON c.src_symbol_id=s.id JOIN files f ON s.file_id=f.id "
             f"WHERE c.resolved_symbol_id IN ({ph})",
             target_ids,
         ):
             key = (r["name"], r["path"])
-            edge = self._edge(r["name"], r["path"], r["line"], r["resolution"])
-            # Keep the most precise edge when the same caller hits multiple times.
-            if key not in out or (out[key]["approximate"] and not edge["approximate"]):
+            edge = self._edge(r["name"], r["path"], r["line"], r["resolution"], r["kind"])
+            # Keep the most precise edge when the same caller hits multiple times,
+            # and a call over a bare reference at the same precision.
+            current = out.get(key)
+            if (
+                current is None
+                or (current["approximate"] and not edge["approximate"])
+                or (current["approximate"] == edge["approximate"] and current["kind"] == "ref" and edge["kind"] == "call")
+            ):
                 out[key] = edge
         if not strict:
             for r in self.conn.execute(
@@ -450,26 +538,26 @@ class GraphStore:
 
     def callees_of(self, name: str) -> List[Dict]:
         """Symbols/names that `name` calls (resolved targets + unresolved names)."""
-        src_ids = [r["id"] for r in self.conn.execute("SELECT id FROM symbols WHERE name=?", (name,))]
+        src_ids = self._symbol_ids_named(name)
         if not src_ids:
             return []
         ph = ",".join("?" * len(src_ids))
         out: Dict[str, Dict] = {}
         for r in self.conn.execute(
-            f"SELECT DISTINCT t.name AS name, f.path AS path, c.resolution AS resolution "
+            f"SELECT DISTINCT t.name AS name, f.path AS path, c.resolution AS resolution, c.kind AS kind "
             f"FROM calls c "
             f"JOIN symbols t ON c.resolved_symbol_id=t.id JOIN files f ON t.file_id=f.id "
             f"WHERE c.src_symbol_id IN ({ph})",
             src_ids,
         ):
-            edge = self._edge(r["name"], r["path"], None, r["resolution"])
+            edge = self._edge(r["name"], r["path"], None, r["resolution"], r["kind"])
             edge.pop("line", None)
             edge["resolved"] = True
             if r["name"] not in out or (out[r["name"]]["approximate"] and not edge["approximate"]):
                 out[r["name"]] = edge
         for r in self.conn.execute(
             f"SELECT DISTINCT callee_name AS name FROM calls "
-            f"WHERE src_symbol_id IN ({ph}) AND resolved_symbol_id IS NULL",
+            f"WHERE src_symbol_id IN ({ph}) AND resolved_symbol_id IS NULL AND kind='call'",
             src_ids,
         ):
             out.setdefault(
@@ -580,14 +668,16 @@ class GraphStore:
             "ORDER BY f.path, i.line, i.target"
         ).fetchall()
         calls = self.conn.execute(
-            "SELECT f.path AS path, c.callee_name, c.qualifier, c.line FROM calls c "
-            "JOIN files f ON c.src_file_id=f.id ORDER BY f.path, c.line, c.callee_name"
+            "SELECT f.path AS path, c.callee_name, c.qualifier, c.line, c.kind FROM calls c "
+            "JOIN files f ON c.src_file_id=f.id ORDER BY f.path, c.line, c.callee_name, c.kind"
         ).fetchall()
         call_entries = []
         for r in calls:
             entry = {"path": r["path"], "callee_name": r["callee_name"], "line": r["line"]}
             if r["qualifier"]:
                 entry["qualifier"] = r["qualifier"]
+            if r["kind"] == "ref":
+                entry["kind"] = "ref"
             call_entries.append(entry)
         stats = self.stats()
         return {

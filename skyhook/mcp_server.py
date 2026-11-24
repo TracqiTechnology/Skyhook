@@ -356,7 +356,9 @@ def build_server(store, map_data=None):
 
     @_tool(server)
     def find_symbol(name: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
-        """Find symbol definitions by exact name. Returns `results` rows of name,
+        """Find symbol definitions by exact name, bare (`total`) or qualified the
+        way the code writes it (`Shop.Billing.Invoice.total`, `Invoice.total`).
+        The graph tools all accept both forms. Returns `results` rows of name,
         kind, path, line (and scope). `detail` adds endLine and signature. `total`
         is every match; when `truncated`, pass `nextOffset` as `offset` for more."""
         rows = store.find_symbol(name, limit=_MATCH_SCAN_CAP)
@@ -365,10 +367,12 @@ def build_server(store, map_data=None):
 
     @_tool(server)
     def search(query: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
-        """Search symbol names by substring, shortest names first. Returns `results`
-        rows of name, kind, path, line (and scope). `detail` adds endLine and
-        signature. `total` is every match; when `truncated`, narrow the query or
-        pass `nextOffset` as `offset` for more."""
+        """Search symbol names, shortest names first. A name matches when it
+        contains every word of the query, in any order and any case, so
+        "retry policy" finds `retry_policy`. Returns `results` rows of name,
+        kind, path, line (and scope). `detail` adds endLine and signature. `total`
+        is every match; when `truncated`, narrow the query or pass `nextOffset`
+        as `offset` for more."""
         rows = store.search(query, limit=_MATCH_SCAN_CAP)
         page, offset, _limit = _page(rows, limit, offset)
         return _paged_result({"query": query}, "results", [_symbol_brief(r, detail=detail) for r in page], len(rows), offset)
@@ -384,13 +388,15 @@ def build_server(store, map_data=None):
 
     @_tool(server)
     def callers_of(name: str, strict: bool = False, limit: int = 40, offset: int = 0) -> str:
-        """Symbols that call `name`, precise edges first. Prefer this over grepping
-        for the name. Each caller carries a `resolution` grade (same_file,
-        qualified, imported and same_package are precise; global and candidate are
-        heuristic guesses); `byResolution` counts all of them. `strict` drops
-        candidate edges. `total` is every caller; when `truncated`, pass
-        `nextOffset` as `offset`. No callers means verify by hand, not that there
-        are none."""
+        """Symbols that call or use `name`, precise edges first. Prefer this over
+        grepping for the name. A row with `"kind": "ref"` names the type (as a
+        parameter, property or supertype) without calling it, which is how an
+        injected interface is used. Each row carries a `resolution` grade
+        (same_file, qualified, imported and same_package are precise; global and
+        candidate are heuristic guesses); `byResolution` counts all of them.
+        `strict` drops candidate edges. `total` is every caller; when `truncated`,
+        pass `nextOffset` as `offset`. No callers means verify by hand, not that
+        there are none."""
         edges = sorted(
             store.callers_of(name, strict=strict),
             key=lambda e: (bool(e.get("approximate", True)), str(e.get("path") or ""), e.get("line") or 0),
@@ -400,10 +406,12 @@ def build_server(store, map_data=None):
             grade = str(edge.get("resolution") or "unresolved")
             grades[grade] = grades.get(grade, 0) + 1
         page, offset, _limit = _page(edges, limit, offset)
-        rows = [
-            {"name": e.get("name"), "path": e.get("path"), "line": e.get("line"), "resolution": e.get("resolution")}
-            for e in page
-        ]
+        rows = []
+        for e in page:
+            row = {"name": e.get("name"), "path": e.get("path"), "line": e.get("line"), "resolution": e.get("resolution")}
+            if e.get("kind") == "ref":
+                row["kind"] = "ref"
+            rows.append(row)
         return _paged_result({"symbol": name, "byResolution": grades}, "callers", rows, len(edges), offset)
 
     @_tool(server)

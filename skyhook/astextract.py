@@ -1,14 +1,20 @@
 """AST extraction via tree-sitter.
 
-Parses a source file once and runs three queries (``tags``, ``calls``,
+Parses a source file once and runs its queries (``tags``, ``calls``, ``refs``,
 ``imports``) to produce a :class:`FileAST`: symbol definitions (with kind,
 line range, enclosing scope, signature), call sites (callee name + line +
-enclosing symbol), and imports. This replaces Skyhook's former regex symbol
-extraction.
+enclosing symbol), type references, and imports. This replaces Skyhook's
+former regex symbol extraction.
 
-Queries live in ``skyhook/queries/<lang_dir>/{tags,calls,imports}.scm`` and are
-loaded from package data. A language with no query directory or no installed
-grammar yields an empty :class:`FileAST` (graceful skip).
+Queries live in ``skyhook/queries/<lang_dir>/{tags,calls,refs,imports}.scm`` and
+are loaded from package data. ``<name><ext>.scm`` beside one (``calls.tsx.scm``)
+adds patterns for that extension only, for node types one grammar variant
+lacks. A language with no query directory or no installed grammar yields an
+empty :class:`FileAST` (graceful skip).
+
+Capture conventions: ``@name`` is the symbol; ``@qualifier`` its receiver;
+``@prefix`` a module path to join onto an import's ``@name``; ``@skip`` marks a
+node that must not count as a call even if another pattern captured it.
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ _KIND_FALLBACK: Dict[str, str] = {
     "function": "other",
     "method": "other",
     "constant": "other",
+    "type": "model",
 }
 
 # Cap raised from 50 with the richer Kotlin/Java tags: hitting it silently
@@ -53,6 +60,7 @@ _KIND_FALLBACK: Dict[str, str] = {
 _DEFS_CAP = 150
 _IMPORTS_CAP = 80
 _CALLS_CAP = 2000
+_REFS_CAP = 2000
 
 def _normalize_qualifier(text: Optional[str]) -> Optional[str]:
     """Keep qualifiers usable for name matching: dotted identifier chains and
@@ -89,6 +97,10 @@ class CallSite:
     line: int
     enclosing: Optional[str] = None  # name of the symbol containing the call
     qualifier: Optional[str] = None  # receiver/qualifier text ("foo" in foo.bar())
+    # "call", or "ref" for a type named in a signature, property or supertype.
+    # A type that is only ever injected or annotated has no call site; without
+    # its references, "who uses this?" comes back empty.
+    kind: str = "call"
 
 
 @dataclass
@@ -126,6 +138,15 @@ def _load_query(lang_dir: str, name: str) -> Optional[str]:
         text = None
     _QUERY_CACHE[key] = text
     return text
+
+
+def _query_source(lang_dir: str, name: str, ext: str) -> Optional[str]:
+    """The ``name`` query for a language, plus its extension-only patterns if any."""
+    base = _load_query(lang_dir, name)
+    extra = _load_query(lang_dir, f"{name}{ext}") if ext else None
+    if base and extra:
+        return base + "\n" + extra
+    return base or extra
 
 
 def _structural_kind(capture_name: str) -> str:
@@ -171,8 +192,12 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
     root = tree.root_node
     result.had_error = bool(getattr(root, "has_error", False))
 
+    # Where each definition's own name sits, so a later pass never takes the
+    # name in `def run(x)` or `class Foo` for a call to, or a use of, itself.
+    def_name_starts: set = set()
+
     # --- definitions (tags) ---
-    tags_src = _load_query(lang_dir, "tags")
+    tags_src = _query_source(lang_dir, "tags", ext)
     if tags_src:
         query = grammars.compile_query(language, tags_src, ext)
         for _pat, caps in grammars.run_matches(query, root):
@@ -187,6 +212,7 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
                     structural = _structural_kind(cap_name)
                     break
             name_node = name_nodes[0]
+            def_name_starts.add(name_node.start_byte)
             anchor = def_node or name_node
             result.defs.append(
                 SymbolDef(
@@ -234,8 +260,12 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
         query = grammars.compile_query(language, imports_src, ext)
         seen = set()
         for _pat, caps in grammars.run_matches(query, root):
+            prefix_nodes = caps.get("prefix") or []
+            prefix = prefix_nodes[0].text.decode("utf-8", "replace").strip() if prefix_nodes else ""
             for node in caps.get("name") or []:
                 target = node.text.decode("utf-8", "replace").strip()
+                if target and prefix:
+                    target = f"{prefix}.{target}"  # elixir `alias A.{B, C}` -> A.B, A.C
                 if target and target not in seen:
                     seen.add(target)
                     result.imports.append(ImportRef(target=target, line=node.start_point[0] + 1))
@@ -245,14 +275,18 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
                 break
 
     # --- calls ---
-    calls_src = _load_query(lang_dir, "calls")
+    calls_src = _query_source(lang_dir, "calls", ext)
     if calls_src:
         query = grammars.compile_query(language, calls_src, ext)
-        for _pat, caps in grammars.run_matches(query, root):
+        matches = list(grammars.run_matches(query, root))
+        skipped = {node.start_byte for _pat, caps in matches for node in caps.get("skip") or []}
+        for _pat, caps in matches:
             name_nodes = caps.get("name") or []
             if not name_nodes:
                 continue
             node = name_nodes[0]
+            if node.start_byte in skipped or node.start_byte in def_name_starts:
+                continue
             enc = _enclosing(node.start_byte, result.defs)
             qual_nodes = caps.get("qualifier") or []
             qualifier = (
@@ -269,6 +303,30 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
                 )
             )
             if len(result.calls) >= _CALLS_CAP:
+                break
+
+    # --- type references ---
+    refs_src = _query_source(lang_dir, "refs", ext)
+    if refs_src:
+        query = grammars.compile_query(language, refs_src, ext)
+        seen_refs: set = set()
+        count = 0
+        for _pat, caps in grammars.run_matches(query, root):
+            for node in caps.get("name") or []:
+                if node.start_byte in def_name_starts:
+                    continue
+                enc = _enclosing(node.start_byte, result.defs)
+                name = node.text.decode("utf-8", "replace")
+                # One edge per (symbol, type): a reference outside any symbol has
+                # no source to hang an edge on, and a type naming itself is noise.
+                if enc is None or enc.name == name or (enc.name, name) in seen_refs:
+                    continue
+                seen_refs.add((enc.name, name))
+                result.calls.append(
+                    CallSite(callee_name=name, line=node.start_point[0] + 1, enclosing=enc.name, kind="ref")
+                )
+                count += 1
+            if count >= _REFS_CAP:
                 break
 
     return result
