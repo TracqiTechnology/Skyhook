@@ -239,7 +239,10 @@ scan:
     - .git
     - .gradle
     - .sim-worktrees
-  maxFiles: 5000
+  keep:
+    - coverage
+  maxFiles: 20000
+  maxFileBytes: 2000000
 docs:
   extraGlobs:
     - "docs/**/*.md"
@@ -252,6 +255,25 @@ docs:
 The YAML parser supports a small subset. Skyhook does not require PyYAML.
 
 Use `include` to keep the scan focused in monorepos. Use `exclude` for generated output, dependency directories, build artifacts, and large local worktrees.
+
+An `exclude` entry is a name, matched against every directory on a path, or a
+path. The default list includes `build`, `coverage`, `dist`, `target` and
+`vendor`, which are also ordinary module and package names. `skyhook init`
+reports each excluded directory that holds source files:
+
+```text
+- excluded directories holding source: coverage (38). List one under scan.keep to scan it.
+```
+
+`keep` scans what an exclude entry would hide. A name (`coverage`) is kept
+wherever it appears. A path (`vendor/mylib`) keeps that directory, and the
+excludes still apply below it. An `exclude` list you write yourself replaces
+the defaults.
+
+A repo with more files than `maxFiles` keeps its source, docs and manifests
+first, and the scan says how many files it left out. Source files are parsed
+whole. One over `maxFileBytes`, or a minified one-line bundle, is indexed as a
+file without symbols.
 
 ## Model Provider
 

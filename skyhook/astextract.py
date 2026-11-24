@@ -55,12 +55,14 @@ _KIND_FALLBACK: Dict[str, str] = {
     "type": "model",
 }
 
-# Cap raised from 50 with the richer Kotlin/Java tags: hitting it silently
-# truncates defs, which breaks byte-range scope assignment for later symbols.
-_DEFS_CAP = 150
+# Backstops against pathological input, not budgets: hitting the defs cap
+# silently truncates a file and breaks byte-range scope assignment for later
+# symbols, so they sit well above any hand-written file (a 10,000-line module
+# has a few hundred definitions).
+_DEFS_CAP = 5000
 _IMPORTS_CAP = 80
-_CALLS_CAP = 2000
-_REFS_CAP = 2000
+_CALLS_CAP = 50000
+_REFS_CAP = 20000
 
 def _normalize_qualifier(text: Optional[str]) -> Optional[str]:
     """Keep qualifiers usable for name matching: dotted identifier chains and
