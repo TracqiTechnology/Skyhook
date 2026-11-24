@@ -205,12 +205,10 @@ def _write_integration_config(out_dir: Path) -> None:
     falls back to grep). With ``alwaysLoad`` the client waits for the connection and all
     tools (``route`` + the graph queries) are present from the first turn.
     """
-    import json as _json
-
-    from .wire import portable_server
+    from .wire import _format_json, portable_server
 
     cfg = {"mcpServers": {"skyhook": portable_server(always_load=True)}}
-    (out_dir / "mcp.json").write_text(_json.dumps(cfg, indent=2) + "\n")
+    (out_dir / "mcp.json").write_text(_format_json(cfg))
 
 
 def _build_graph_artifacts(scan, out_dir: Path, full: bool = False) -> None:

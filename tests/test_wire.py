@@ -25,6 +25,27 @@ class WireHelperTests(unittest.TestCase):
             self.assertNotIn("hello", txt)
             self.assertEqual(txt.count("skyhook:start"), 1)
 
+    def test_output_is_already_prettier_formatted(self):
+        # Repos that run `prettier --check .` in CI failed on wire's output: Prettier
+        # inlines short arrays and puts blank lines inside the HTML-comment markers.
+        # Re-running wire on Prettier-formatted files must also leave them unchanged.
+        with tempfile.TemporaryDirectory() as tmp:
+            mcp = Path(tmp) / ".mcp.json"
+            wire.merge_json_mcp(mcp, wire.portable_server())
+            self.assertEqual(
+                mcp.read_text(),
+                '{\n  "mcpServers": {\n    "skyhook": {\n      "command": "skyhook",\n'
+                '      "args": ["mcp"],\n      "alwaysLoad": true\n    }\n  }\n}\n',
+            )
+            md = Path(tmp) / "CLAUDE.md"
+            md.write_text("# Project\n")
+            wire.upsert_marked_block(md, "Use the graph.")
+            self.assertEqual(
+                md.read_text(),
+                "# Project\n\n<!-- skyhook:start -->\n\nUse the graph.\n\n<!-- skyhook:end -->\n",
+            )
+            self.assertEqual(wire.upsert_marked_block(md, "Use the graph."), "unchanged")
+
     def test_toml_tagged_blocks_coexist_and_preserve_existing(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.toml"
