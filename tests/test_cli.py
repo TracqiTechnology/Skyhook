@@ -306,7 +306,7 @@ class McpRepoResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "repo"
             _commit_repo(repo)
-            worktree = Path(tmp).resolve() / "worktrees" / "workflow-0050d279"
+            worktree = Path(tmp).resolve() / "worktrees" / "task-0050d279"
             subprocess.run(
                 ["git", "worktree", "add", "--detach", str(worktree)],
                 cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

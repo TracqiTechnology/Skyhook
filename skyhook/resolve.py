@@ -26,6 +26,8 @@ from typing import Dict, List, Optional, Set, Tuple
 
 # structural kinds a call can bind to (functions/methods + constructor-style class calls).
 _CALLABLE = ("function", "method", "class", "struct", "constant", "module")
+# structural kinds a type reference can bind to.
+_TYPES = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
 
 # Ladder order; index doubles as the candidate rank for ambiguous calls.
 STAGES = ("same_file", "qualified", "imported", "same_package", "global")
@@ -38,8 +40,10 @@ class _Indexes:
 
     def __init__(self, conn):
         self.by_name: Dict[str, List[Tuple[int, int]]] = {}
+        self.by_type_name: Dict[str, List[Tuple[int, int]]] = {}
         self.by_scope_name: Dict[Tuple[str, str], List[Tuple[int, int]]] = {}
         self.sym_scope: Dict[int, Optional[str]] = {}
+        self.sym_name: Dict[int, str] = {}
         self.file_pkg: Dict[int, Optional[str]] = {}
         self.file_path: Dict[int, str] = {}
         self.file_lang: Dict[int, Optional[str]] = {}
@@ -66,13 +70,23 @@ class _Indexes:
                 object_parent[row["name"]] = row["scope"]
         for row in rows:
             self.sym_scope[row["id"]] = row["scope"]
+            self.sym_name[row["id"]] = row["name"]
+            entry = (row["id"], row["file_id"])
+            if row["structural_kind"] in _TYPES:
+                self.by_type_name.setdefault(row["name"], []).append(entry)
+                if "." in row["name"]:
+                    # An Elixir module is named in full and used by its alias.
+                    self.by_type_name.setdefault(row["name"].rsplit(".", 1)[-1], []).append(entry)
             if row["structural_kind"] not in _CALLABLE:
                 continue
-            entry = (row["id"], row["file_id"])
             self.by_name.setdefault(row["name"], []).append(entry)
             scope = row["scope"]
             if scope:
                 self.by_scope_name.setdefault((scope, row["name"]), []).append(entry)
+                if "." in scope:
+                    # Elixir scopes are full module names; a call names the module
+                    # by its alias, `Invoice.total()` for Shop.Billing.Invoice.
+                    self.by_scope_name.setdefault((scope.rsplit(".", 1)[-1], row["name"]), []).append(entry)
                 grandparent = object_parent.get(scope)
                 if grandparent:
                     self.by_scope_name.setdefault((grandparent, row["name"]), []).append(entry)
@@ -124,11 +138,12 @@ def resolve_calls(store) -> Dict[str, object]:
     external = 0
 
     calls = conn.execute(
-        "SELECT c.id, c.src_file_id, c.src_symbol_id, c.callee_name, c.qualifier FROM calls c"
+        "SELECT c.id, c.src_file_id, c.src_symbol_id, c.callee_name, c.qualifier, c.kind FROM calls c"
     ).fetchall()
     for call in calls:
         name = call["callee_name"]
-        candidates = idx.by_name.get(name)
+        # A type reference binds to a type; a call to anything callable.
+        candidates = (idx.by_type_name if call["kind"] == "ref" else idx.by_name).get(name)
         if not candidates:
             external += 1
             continue
@@ -136,6 +151,15 @@ def resolve_calls(store) -> Dict[str, object]:
         file_id = call["src_file_id"]
         qualifier = call["qualifier"]
         pools: List[Tuple[str, List[Tuple[int, int]]]] = []
+
+        if call["kind"] == "ref":
+            # A type written out in full, or named by an alias/import this file
+            # declares, is as certain as a qualified call.
+            full = [c for c in candidates if idx.sym_name.get(c[0]) == name] if "." in name else []
+            if full:
+                pools.append(("qualified", full))
+            declared = set(idx.imports_by_file.get(file_id, ()))
+            pools.append(("imported", [c for c in candidates if idx.sym_name.get(c[0]) in declared]))
 
         # 1. same_file — prefer methods of the caller's own class.
         same_file = [c for c in candidates if c[1] == file_id]
@@ -150,13 +174,18 @@ def resolve_calls(store) -> Dict[str, object]:
         # 2. qualified — Foo.bar() binds to `bar` scoped inside Foo/object Foo.
         if qualifier and qualifier not in _SELF_QUALIFIERS:
             q_last = qualifier.rsplit(".", 1)[-1]
-            qualified = idx.by_scope_name.get((q_last, name), [])
+            # The whole qualifier first: a full module name identifies one scope.
+            qualified = idx.by_scope_name.get((qualifier, name)) or idx.by_scope_name.get((q_last, name), [])
             if len(qualified) > 1:
-                # Several classes named Foo: prefer ones the caller can see.
-                visible = idx.imported_files(file_id) | idx.pkg_files.get(
-                    idx.file_pkg.get(file_id) or "", set()
-                )
-                narrowed = [c for c in qualified if c[1] in visible]
+                # Several scopes named Foo: prefer the one this file aliases or
+                # imports by name, then any the caller can see.
+                named = set(idx.imports_by_file.get(file_id, ()))
+                narrowed = [c for c in qualified if idx.sym_scope.get(c[0]) in named]
+                if not narrowed:
+                    visible = idx.imported_files(file_id) | idx.pkg_files.get(
+                        idx.file_pkg.get(file_id) or "", set()
+                    )
+                    narrowed = [c for c in qualified if c[1] in visible]
                 if narrowed:
                     qualified = narrowed
             pools.append(("qualified", qualified))
