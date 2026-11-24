@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/skyhook-tractor.svg" alt="Skyhook tractor" width="180">
+  <img src="assets/skyhook-social.png" alt="Skyhook. A fast wayfinding layer for coding agents." width="100%">
 </p>
 
 # Skyhook
@@ -86,7 +86,7 @@ Both charts come from a real ~594k-line, 24-module production monorepo.
 `skyhook bench` measures the artifact: a task-scoped route pack is a fraction
 of the tokens an agent would read to orient by hand.
 
-<img src="assets/skyhook-bench-reduction.svg" alt="Bar chart: on a real production monorepo, the route pack was 3.4-4.6k tokens vs 14-18k to read the relevant files, a 3.8x reduction on a bug task, 3.9x on a feature, and 5.4x on planning." width="680">
+<img src="assets/skyhook-bench-reduction.svg" alt="Bar chart: on a real production monorepo, the route pack was 3.4–4.6k tokens against 14–18k to read the relevant files. That is 3.8× smaller on a bug task, 3.9× on a feature, and 5.4× on planning." width="680">
 
 What that buys a real agent is more modest. On a real, non-obvious concurrency
 bug, graded by the bug's own test, Skyhook did not change correctness; both
@@ -94,7 +94,7 @@ conditions fixed it every run. It changed the variance. Baseline runs scattered
 from 10 to 65 turns, and with Skyhook they clustered between 13 and 18, which
 works out to roughly a quarter to a third cheaper on average.
 
-<img src="assets/skyhook-turns-variance.svg" alt="Dot plot of turns to fix per run. Without Skyhook the four runs land at 10, 11, 35 and 65 turns, average 30. With Skyhook they land at 13, 15, 16 and 18, average 16." width="680">
+<img src="assets/skyhook-turns-variance.svg" alt="Dot plot of turns to fix per run. With Skyhook the four runs took 13, 15, 16 and 18 turns, average 15.5. Without Skyhook they took 10, 11, 35 and 65 turns, average 30.25." width="680">
 
 Four runs per side, Claude Code on Sonnet, so treat it as consistent rather
 than precise. The full methodology and caveats are in
