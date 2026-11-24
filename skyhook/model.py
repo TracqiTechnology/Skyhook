@@ -46,6 +46,12 @@ class ModelHTTPError(ModelError):
         return "context_length_exceeded" in lowered or "context length" in lowered
 
 
+# The map is committed and its facts are sent to a model, so it names the repo
+# root relative to itself. The checkout's absolute path would put a user name
+# and a local directory layout in both.
+REPO_ROOT = "."
+
+
 class Orienter:
     def orient(self, scan: RepoScan, previous: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
         raise NotImplementedError
@@ -55,7 +61,7 @@ class StaticOrienter(Orienter):
     """Deterministic fallback used when no model credentials are configured."""
 
     def orient(self, scan: RepoScan, previous: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-        data = empty_map(scan.repo_name, str(scan.root))
+        data = empty_map(scan.repo_name, REPO_ROOT)
         data["repo"]["primaryLanguages"] = list(scan.language_counts.keys())[:5]
         data["repo"]["detectedFrameworks"] = scan.frameworks
         data["scan"]["digest"] = scan.digest
@@ -105,6 +111,8 @@ class OpenAICompatibleOrienter(Orienter):
                 data = self._orient_chunked(facts, previous)
         else:
             data = self._orient_chunked(facts, previous)
+        if isinstance(data.get("repo"), dict):
+            data["repo"]["root"] = REPO_ROOT
         data["scan"]["digest"] = scan.digest
         data["scan"]["fileCount"] = len(scan.files)
         data["scan"]["generatedBy"] = "skyhook"
@@ -322,7 +330,7 @@ def scan_facts(scan: RepoScan, max_source_samples: int = 300) -> Dict[str, Any]:
     return {
         "repo": {
             "name": scan.repo_name,
-            "root": str(scan.root),
+            "root": REPO_ROOT,
             "languageCounts": scan.language_counts,
             "frameworks": scan.frameworks,
             "topDirs": scan.top_dirs,
