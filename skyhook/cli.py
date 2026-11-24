@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init", help="scan a repo and generate Skyhook map artifacts")
     add_common_args(init)
     init.add_argument("--dry-run", action="store_true", help="scan and synthesize without writing files")
+    init.add_argument("--export-json", action="store_true", help="also write graph.json, a diffable export of the graph (config: graph.exportJson)")
 
     check = sub.add_parser("check", help="validate Skyhook map artifacts for CI")
     add_common_args(check, provider=False)
@@ -73,6 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     gbuild = gsub.add_parser("build", help="build .skyhook/graph.db from source")
     add_common_args(gbuild, provider=False)
     gbuild.add_argument("--full", action="store_true", help="rebuild from scratch (default: incremental)")
+    gbuild.add_argument("--export-json", action="store_true", help="also write graph.json, a diffable export of the graph (config: graph.exportJson)")
 
     gquery = gsub.add_parser("query", help="query the graph")
     add_common_args(gquery, provider=False)
@@ -138,7 +140,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         print_report("init", scan, out_dir, wrote=False, would_change=outputs_would_change(out_dir, data))
         return 0
     write_outputs(out_dir, data)
-    _build_graph_artifacts(scan, out_dir)
+    _build_graph_artifacts(scan, out_dir, export_json=_export_json(args, cfg))
     _write_integration_config(out_dir)
     print_report("init", scan, out_dir, wrote=True)
     print(
@@ -211,11 +213,22 @@ def _write_integration_config(out_dir: Path) -> None:
     (out_dir / "mcp.json").write_text(_format_json(cfg))
 
 
-def _build_graph_artifacts(scan, out_dir: Path, full: bool = False) -> None:
-    """Build .skyhook/graph.db (+ diffable graph.json) from an existing scan."""
+def _export_json(args: argparse.Namespace, cfg) -> bool:
+    """``--export-json`` on the command line, or ``graph.exportJson`` in the config."""
+    return bool(getattr(args, "export_json", False) or cfg.graph.export_json)
+
+
+def _build_graph_artifacts(scan, out_dir: Path, full: bool = False, export_json: bool = False) -> None:
+    """Build .skyhook/graph.db from an existing scan.
+
+    graph.json, the diffable export, is written only on request, or when the
+    repo already keeps one (so it stays current and `skyhook check` holds). It
+    runs to tens of megabytes on a large repo and no query is answered from it.
+    """
     from .graphstore import build_graph
 
-    build_graph(scan, out_dir / "graph.db", full=full)
+    export = export_json or (out_dir / "graph.json").exists()
+    build_graph(scan, out_dir / "graph.db", full=full, export_json=export)
     _ensure_graph_gitignore(out_dir)
 
 
@@ -257,7 +270,7 @@ def cmd_graph(args: argparse.Namespace) -> int:
 
     if sub == "build":
         scan = scan_repo(repo_root, cfg)
-        _build_graph_artifacts(scan, out_dir, full=getattr(args, "full", False))
+        _build_graph_artifacts(scan, out_dir, full=getattr(args, "full", False), export_json=_export_json(args, cfg))
         store = GraphStore(str(db_path), read_only=True)
         print(f"skyhook graph: built {db_path}")
         print(f"- {store.stats()}")
@@ -342,6 +355,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             lambda: _ensure_served_graph(repo_root, cfg, out_dir),
             out_dir=out_dir,
             refresh_interval=_MCP_REFRESH_SECONDS,
+            repo_root=repo_root,
         )
     except mcp_server.McpUnavailable as exc:
         print(f"skyhook: {exc}", file=sys.stderr)
@@ -503,11 +517,11 @@ def cmd_route(args: argparse.Namespace) -> int:
         db_path = _ensure_graph(repo_root, cfg, out_dir)
     except Exception as exc:
         print(f"skyhook route: graph unavailable ({exc}); using the map only", file=sys.stderr)
-    data = load_existing_map(out_dir)
+    from .workspace import generated_map, load_map
+
+    data = load_map(repo_root, out_dir)
     if data is None and db_path is not None:
         # The repo keeps map.json out of git: use the map generated with the graph.
-        from .workspace import generated_map
-
         data = generated_map(repo_root, cfg, db_path)
     if data is None:
         raise ModelError(f"missing map artifact: {out_dir / 'map.json'}. Run `skyhook init` first.")

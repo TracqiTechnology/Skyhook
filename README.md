@@ -41,8 +41,8 @@ The important artifacts are:
 - `.skyhook/architecture.md`: architecture and design references
 - `.skyhook/tests.md`: discovered tests and verification hints
 - `.skyhook/areas/<area>.md`: focused notes for detected code areas
-- `.skyhook/graph.json`: diffable export of the AST symbol + call graph (committed)
-- `.skyhook/graph.db`: the SQLite graph queried by `skyhook graph` and `skyhook mcp` (regenerable; gitignored)
+- `.skyhook/graph.db`: the SQLite graph queried by `skyhook graph`, `skyhook route` and `skyhook mcp` (regenerable; gitignored)
+- `.skyhook/graph.json`: optional diffable export of the graph, written with `--export-json` or `graph.exportJson`
 - `.skyhook/mcp.json`: ready-to-use MCP registration (with `alwaysLoad`) so a coding agent can call the graph tools (see `skyhook mcp`)
 
 `skyhook init` builds the map **and** the graph in one pass. `skyhook graph
@@ -243,6 +243,8 @@ scan:
     - coverage
   maxFiles: 20000
   maxFileBytes: 2000000
+graph:
+  exportJson: false
 docs:
   extraGlobs:
     - "docs/**/*.md"
@@ -372,11 +374,24 @@ every ten seconds.
 and Skyhook then uses a static map it generates when it builds the graph and
 keeps inside `graph.db`.
 
+A committed `map.json` is as old as its last commit. Paths in it that no
+longer exist are left out of the pack, and relevant tests come from the graph:
+first the tests paired by name with the likely edit targets, then the test
+files that match the task.
+
 ### `skyhook graph`
 
 Build and query the AST symbol + call graph. `skyhook init` builds it
 automatically; `skyhook graph build` rebuilds it on its own (incremental by
 default, `--full` to rebuild from scratch).
+
+Queries are answered from `graph.db`, never from `graph.json`. The export
+exists for reviewing graph changes in a diff, and it is large: several
+megabytes in a mid-sized repo, and most of the line churn in a repo that
+commits it. `init` and `graph build` write it only with `--export-json`, with
+`graph.exportJson: true` in the config, or when the repo already has one, which
+they keep current. To stop committing it,
+`git rm .skyhook/graph.json` and add `graph.json` to `.skyhook/.gitignore`.
 
 ```sh
 skyhook graph build
@@ -458,14 +473,15 @@ token multiplier), see [docs/benchmarking.md](docs/benchmarking.md).
 
 ### `skyhook check`
 
-Use this when `.skyhook/` artifacts are committed and you want CI to catch stale
-maps **and** stale graphs (`graph.json`):
+Use this when `.skyhook/` artifacts are committed and you want CI to catch a
+stale map, and a stale `graph.json` if the repo commits one:
 
 ```sh
 skyhook check
 ```
 
-`check` fails when `.skyhook/map.json` does not match the current repository scan digest.
+`check` fails when `.skyhook/map.json` does not match the current repository scan digest,
+or when a committed `graph.json` does not match a fresh build.
 
 ## When To Rerun
 

@@ -58,12 +58,56 @@ def open_workspace(
     out = Path(out_dir) if out_dir is not None else resolve_output_dir(root, cfg.output_dir, None)
     exclude_output_dir(root, cfg, out)
     db_path, _changed = ensure_graph(root, cfg, out)
-    committed = load_existing_map(out)
+    committed = load_map(root, out)
     if committed is not None and not validate_map(committed):
         data, source = committed, "committed"
     else:
         data, source = generated_map(root, cfg, db_path), "generated"
     return Workspace(root, out, data, GraphStore(str(db_path), read_only=True), source)
+
+
+def load_map(repo_root: Path, out_dir: Path) -> Optional[Dict[str, Any]]:
+    """The committed ``map.json`` without the paths that no longer exist, or None.
+
+    The committed map is as old as its last commit. Its
+    summaries age gracefully; a path to a file since deleted or moved does not.
+    """
+    data = load_existing_map(out_dir)
+    if data is None:
+        return None
+    root = Path(repo_root)
+    known: Dict[str, bool] = {}
+
+    def exists(path: Any) -> bool:
+        key = str(path).strip("/")
+        if key not in known:
+            known[key] = bool(key) and (root / key).exists()
+        return known[key]
+
+    def kept(paths: Any) -> list:
+        return [path for path in paths or [] if exists(path)]
+
+    out = dict(data)
+    for key in ("docs", "tests", "symbols"):
+        out[key] = [item for item in data.get(key) or [] if exists(item.get("path", ""))]
+    out["architecture"] = [
+        {**item, "paths": kept(item.get("paths"))} for item in data.get("architecture") or [] if kept(item.get("paths"))
+    ]
+    areas = []
+    for area in data.get("codeAreas") or []:
+        area = dict(area)
+        for key in ("entrypoints", "relatedDocs", "relevantTests", "publicContracts", "dangerZones"):
+            if key in area:
+                area[key] = kept(area[key])
+        if "evidence" in area:
+            area["evidence"] = [item for item in area["evidence"] or [] if exists(item.get("path", ""))]
+        areas.append(area)
+    out["codeAreas"] = areas
+    orientation = dict(data.get("orientation") or {})
+    if "agentStartHere" in orientation:
+        orientation["agentStartHere"] = kept(orientation["agentStartHere"])
+    out["orientation"] = orientation
+    return out
 
 
 def exclude_output_dir(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> None:
@@ -175,7 +219,7 @@ def _static_map(scan) -> Dict[str, Any]:
 
 
 def ensure_graph_gitignore(out_dir: Path, ignore_all: bool = False) -> None:
-    """Gitignore the regenerable binary db; the JSON export is what gets committed.
+    """Gitignore the regenerable binary db.
 
     ``ignore_all=True`` is for a transiently-created output directory in a repo that
     has not adopted Skyhook: ignore the entire directory (including this

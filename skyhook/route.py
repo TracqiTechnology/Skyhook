@@ -188,7 +188,12 @@ def build_route(
         likely_edits = [path for path, _names in ranked_files]
     else:
         likely_edits = _likely_edit_targets(top_areas, symbols, top_area_ids)
-    relevant_tests = _relevant_tests(top_areas, tests, top_area_ids) if profile_cfg["includeTests"] else []
+    relevant_tests: List[str] = []
+    if profile_cfg["includeTests"]:
+        # The map lists an area's first twenty tests whatever the task, and is as
+        # old as its last commit. Prefer tests the graph can tie to this route.
+        from_graph = _graph_tests(graph, cleaned_task, likely_edits or [p for p, _n in ranked_files or []]) if graph is not None else None
+        relevant_tests = from_graph or _relevant_tests(top_areas, tests, top_area_ids)
     architecture = _architecture_paths(top_areas, arch)
     constraints = _constraints(data, top_areas)
     evidence = _evidence(top_areas, docs, arch, symbols, tests)
@@ -255,19 +260,20 @@ def _query_terms(task: str) -> Set[str]:
 
 
 class _FileIndex:
-    """Inverted index of whole terms from each non-test file's path and symbol names.
+    """Inverted index of whole terms from each file's path and symbol names:
+    the non-test files, or with ``tests=True`` the test files.
 
     Path components weigh most, then full symbol names, then identifier pieces.
     Terms are matched whole, never as substrings, and scored by inverse document
     frequency so a rare identifier outranks a word half the repo contains.
     """
 
-    def __init__(self, files: Iterable[Tuple[str, bool, Sequence[str]]]):
+    def __init__(self, files: Iterable[Tuple[str, bool, Sequence[str]]], tests: bool = False):
         self.paths: List[str] = []
         self.names: List[Sequence[str]] = []
         self.postings: Dict[str, List[Tuple[int, int]]] = {}
         for path, is_test, names in files:
-            if is_test:
+            if bool(is_test) != tests:
                 continue
             weights: Dict[str, int] = {}
             for component in _PATH_SPLIT.split(path):
@@ -308,10 +314,11 @@ def _matched_names(names: Sequence[str], terms: Set[str]) -> List[str]:
     return _unique(exact + partial)
 
 
-_FILE_INDEX_CACHE: "weakref.WeakKeyDictionary[Any, Tuple[int, _FileIndex]]" = weakref.WeakKeyDictionary()
+_FILE_INDEX_CACHE: "weakref.WeakKeyDictionary[Any, Tuple[int, Tuple[_FileIndex, _FileIndex]]]" = weakref.WeakKeyDictionary()
 
 
-def _file_index(graph: Any) -> Optional[_FileIndex]:
+def _file_indexes(graph: Any) -> Optional[Tuple[_FileIndex, _FileIndex]]:
+    """``(source index, test index)`` for a graph."""
     loader = getattr(graph, "file_symbols", None)
     if loader is None:
         return None
@@ -327,7 +334,8 @@ def _file_index(graph: Any) -> Optional[_FileIndex]:
             cached, cacheable = None, False
         if cached is not None and cached[0] == generation:
             return cached[1]
-    index = _FileIndex(loader())
+    files = loader()
+    index = (_FileIndex(files), _FileIndex(files, tests=True))
     if cacheable:
         _FILE_INDEX_CACHE[graph] = (generation, index)
     return index
@@ -337,12 +345,44 @@ def _rank_graph_files(graph: Any, task: str) -> Optional[List[Tuple[str, List[st
     """Graph-ranked edit targets, or None when the graph has no files to rank
     (callers then fall back to the map-derived list)."""
     try:
-        index = _file_index(graph)
+        indexes = _file_indexes(graph)
     except Exception:
         return None
-    if index is None or not index.paths:
+    if indexes is None or not indexes[0].paths:
         return None
-    return index.rank(task)
+    return indexes[0].rank(task)
+
+
+_TEST_AFFIX = re.compile(r"^(test_|test-)|(_test|_spec|tests?|spec)$", re.I)
+
+
+def _subject(path: str) -> str:
+    """What a file is about, as a comparable key: ``ProductSpecServiceTest.kt``,
+    ``test_product_spec_service.py`` and ``product_spec_service.py`` all give
+    ``productspecservice``."""
+    stem = path.rsplit("/", 1)[-1].split(".", 1)[0]
+    stem = _TEST_AFFIX.sub("", stem)
+    return _normalize(stem)
+
+
+def _graph_tests(graph: Any, task: str, targets: Sequence[str]) -> Optional[List[str]]:
+    """Tests for a route, from the graph: the test file of each edit target first,
+    then the test files that best match the task. None when the graph has no
+    tests to offer (callers then fall back to the map's list)."""
+    try:
+        indexes = _file_indexes(graph)
+    except Exception:
+        return None
+    if indexes is None or not indexes[1].paths:
+        return None
+    by_subject: Dict[str, List[str]] = {}
+    for path in indexes[1].paths:
+        by_subject.setdefault(_subject(path), []).append(path)
+    paired: List[str] = []
+    for target in targets:
+        paired.extend(by_subject.get(_subject(target), []))
+    ranked = [path for path, _names in indexes[1].rank(task)]
+    return _unique(paired + ranked) or None
 
 
 def _graph_enrichment(graph: Any, symbols, likely_edits, matched_names: Sequence[str] = ()) -> Dict[str, Any]:

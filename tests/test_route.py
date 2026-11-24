@@ -34,7 +34,7 @@ def _large_single_area_repo(root: Path) -> None:
     product = root / "src" / "product"
     product.mkdir(parents=True)
     (product / "product_spec_service.py").write_text(
-        "class ProductSpecService:\n    def lookup_size(self, vin):\n        return vin\n", encoding="utf-8"
+        "class ProductSpecService:\n    def lookup_size(self, sku):\n        return sku\n", encoding="utf-8"
     )
     tests = root / "tests"
     tests.mkdir()

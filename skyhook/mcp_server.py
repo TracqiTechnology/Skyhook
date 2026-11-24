@@ -486,6 +486,7 @@ def serve(
     graph: Union[Path, str, Callable[[], Path]],
     out_dir: Path | None = None,
     refresh_interval: Optional[float] = None,
+    repo_root: Path | None = None,
 ) -> None:
     """Run a stdio MCP server over the graph. Blocks until closed.
 
@@ -504,8 +505,10 @@ def serve(
     if out_dir is not None:
         try:
             from .artifacts import load_existing_map
+            from .workspace import load_map
 
-            map_data = load_existing_map(out_dir)
+            # With the repo root known, the committed map loses its dead paths.
+            map_data = load_map(repo_root, out_dir) if repo_root is not None else load_existing_map(out_dir)
         except Exception:
             map_data = None
     server = build_server(store, map_data=map_data)  # raises McpUnavailable before any build work
