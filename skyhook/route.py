@@ -166,11 +166,12 @@ def build_route(
     route_profile = normalize_profile(profile)
     profile_cfg = ROUTE_PROFILES[route_profile]
     tokens = task_tokens(cleaned_task)
-    areas = _rank_items(data.get("codeAreas", []) or [], tokens, cleaned_task, _area_text)
-    docs = _rank_items(data.get("docs", []) or [], tokens, cleaned_task, lambda item: _doc_text(item, profile_cfg))
-    arch = _rank_items(data.get("architecture", []) or [], tokens, cleaned_task, _arch_text)
-    symbols = _rank_items(data.get("symbols", []) or [], tokens, cleaned_task, _symbol_text)
-    tests = _rank_items(data.get("tests", []) or [], tokens, cleaned_task, _test_text)
+    query = _TaskQuery(tokens, cleaned_task)
+    areas = _rank_items(data.get("codeAreas", []) or [], query, _area_text)
+    docs = _rank_items(data.get("docs", []) or [], query, lambda item: _doc_text(item, profile_cfg))
+    arch = _rank_items(data.get("architecture", []) or [], query, _arch_text)
+    symbols = _rank_items(data.get("symbols", []) or [], query, _symbol_text)
+    tests = _rank_items(data.get("tests", []) or [], query, _test_text)
 
     top_areas = [item for score, item in areas if score > 0][:3]
     if not top_areas and data.get("codeAreas"):
@@ -307,7 +308,7 @@ def _matched_names(names: Sequence[str], terms: Set[str]) -> List[str]:
     return _unique(exact + partial)
 
 
-_FILE_INDEX_CACHE: "weakref.WeakKeyDictionary[Any, _FileIndex]" = weakref.WeakKeyDictionary()
+_FILE_INDEX_CACHE: "weakref.WeakKeyDictionary[Any, Tuple[int, _FileIndex]]" = weakref.WeakKeyDictionary()
 
 
 def _file_index(graph: Any) -> Optional[_FileIndex]:
@@ -316,17 +317,19 @@ def _file_index(graph: Any) -> Optional[_FileIndex]:
         return None
     # A read-only store cannot change under us (the MCP server holds one for its
     # whole life), so build its index once. A writable store is rebuilt per call.
+    # A live graph (the MCP server's) bumps ``generation`` when it refreshed.
     cacheable = bool(getattr(graph, "read_only", False))
+    generation = getattr(graph, "generation", 0)
     if cacheable:
         try:
             cached = _FILE_INDEX_CACHE.get(graph)
         except TypeError:
             cached, cacheable = None, False
-        if cached is not None:
-            return cached
+        if cached is not None and cached[0] == generation:
+            return cached[1]
     index = _FileIndex(loader())
     if cacheable:
-        _FILE_INDEX_CACHE[graph] = index
+        _FILE_INDEX_CACHE[graph] = (generation, index)
     return index
 
 
@@ -414,33 +417,41 @@ def task_tokens(task: str) -> List[str]:
     return _unique(tokens)
 
 
+class _TaskQuery:
+    """The task, analysed once. Scoring runs per map item (about 1,600 of them), and a
+    task can be a whole workflow prompt: re-normalising it per item cost seconds."""
+
+    def __init__(self, tokens: Sequence[str], task: str):
+        self.tokens = [(token, _normalize(token)) for token in tokens]
+        self.fragments = [fragment.lower() for fragment in _path_fragments(task) if fragment]
+        self.normalized_task = _normalize(task)
+
+
 def _rank_items(
     items: Sequence[Mapping[str, Any]],
-    tokens: Sequence[str],
-    task: str,
+    query: _TaskQuery,
     text_fn,
 ) -> List[tuple[int, Mapping[str, Any]]]:
     ranked = []
     for item in items:
         text = text_fn(item).lower()
-        score = _score(text, tokens, task)
+        score = _score(text, query)
         ranked.append((score, item))
     return sorted(ranked, key=lambda pair: (-pair[0], _stable_label(pair[1])))
 
 
-def _score(text: str, tokens: Sequence[str], task: str) -> int:
+def _score(text: str, query: _TaskQuery) -> int:
     score = 0
     normalized_text = _normalize(text)
-    normalized_task = _normalize(task)
-    for token in tokens:
+    for token, normalized_token in query.tokens:
         if token in text:
             score += 3
-        if _normalize(token) and _normalize(token) in normalized_text:
+        if normalized_token and normalized_token in normalized_text:
             score += 1
-    for fragment in _path_fragments(task):
-        if fragment and fragment.lower() in text:
+    for fragment in query.fragments:
+        if fragment in text:
             score += 12
-    if normalized_task and normalized_task in normalized_text:
+    if query.normalized_task and query.normalized_task in normalized_text:
         score += 20
     return score
 

@@ -281,7 +281,7 @@ class McpRepoResolutionTests(unittest.TestCase):
         """Run `skyhook mcp` from ``cwd``; return (exit code, .skyhook dir it would serve)."""
         served = []
 
-        def fake_serve(graph, out_dir=None):
+        def fake_serve(graph, out_dir=None, **_kwargs):
             served.append(Path(out_dir))
 
         environ = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
@@ -355,7 +355,7 @@ class McpRepoResolutionTests(unittest.TestCase):
                 events.append("graph built")
                 return out_dir / "graph.db"
 
-            def fake_serve(graph, out_dir=None):
+            def fake_serve(graph, out_dir=None, **_kwargs):
                 events.append("serving")
                 self.assertTrue(callable(graph), "serve must receive a deferred graph build")
                 graph()

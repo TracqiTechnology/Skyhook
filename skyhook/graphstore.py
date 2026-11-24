@@ -17,7 +17,7 @@ import hashlib
 import json
 import sqlite3
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Mapping, Optional
 
 SCHEMA_VERSION = 2
 
@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS call_candidates (
     symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
     rank INTEGER DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS file_stats (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
 CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls(callee_name);
@@ -76,7 +77,7 @@ CREATE INDEX IF NOT EXISTS idx_calls_resolution ON calls(resolution);
 CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
 """
 
-_TABLES = ("call_candidates", "calls", "imports", "symbols", "files", "meta")
+_TABLES = ("call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
 
 
 def _symbol_uid(path: str, structural_kind: str, scope: Optional[str], name: str, occ: int) -> str:
@@ -178,62 +179,12 @@ class GraphStore:
         seen_paths = set()
         for record in scan.sources:
             seen_paths.add(record.path)
-            fa = record.file_ast
-            if fa is None:
+            if record.file_ast is None:
                 continue
             if not full and existing.get(record.path) == record.content_hash:
                 summary["skipped"] += 1
                 continue
-
-            # Replace this file's rows (cascade clears its symbols/calls/imports).
-            self.conn.execute("DELETE FROM files WHERE path=?", (record.path,))
-            package = getattr(fa, "package", None) or _derive_package(record.path, record.language)
-            cur = self.conn.execute(
-                "INSERT INTO files(path, language, content_hash, is_test, package) VALUES(?,?,?,?,?)",
-                (record.path, record.language, record.content_hash, 1 if record.is_test else 0, package),
-            )
-            file_id = cur.lastrowid
-            summary["files"] += 1
-
-            # Symbols (stable uid; occurrence index disambiguates collisions).
-            name_to_id: Dict[str, int] = {}
-            occ: Dict[tuple, int] = {}
-            for d in fa.defs:
-                key = (d.structural_kind, d.scope, d.name)
-                occ[key] = occ.get(key, 0)
-                uid = _symbol_uid(record.path, d.structural_kind, d.scope, d.name, occ[key])
-                occ[key] += 1
-                kind = self._record_symbol_kind(record, d.name)
-                scur = self.conn.execute(
-                    "INSERT OR IGNORE INTO symbols"
-                    "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)",
-                    (uid, file_id, d.name, kind, d.structural_kind, d.scope,
-                     d.start_line, d.end_line, d.signature),
-                )
-                sid = scur.lastrowid or self.conn.execute(
-                    "SELECT id FROM symbols WHERE symbol_uid=?", (uid,)
-                ).fetchone()["id"]
-                name_to_id.setdefault(d.name, sid)
-                summary["symbols"] += 1
-
-            # Imports.
-            for imp in fa.imports:
-                self.conn.execute(
-                    "INSERT INTO imports(file_id, target, line) VALUES(?,?,?)",
-                    (file_id, imp.target, imp.line),
-                )
-                summary["imports"] += 1
-
-            # Calls (unresolved; resolve_calls fills resolved_symbol_id later).
-            for c in fa.calls:
-                src_id = name_to_id.get(c.enclosing) if c.enclosing else None
-                self.conn.execute(
-                    "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, line)"
-                    " VALUES(?,?,?,?,?)",
-                    (src_id, file_id, c.callee_name, getattr(c, "qualifier", None), c.line),
-                )
-                summary["calls"] += 1
+            self._replace_file(record, summary)
 
         # Drop files no longer present (deletions) on a full or incremental pass.
         placeholders = ",".join("?" for _ in seen_paths) or "''"
@@ -245,6 +196,114 @@ class GraphStore:
         self._meta_set("scanDigest", getattr(scan, "digest", "") or "")
         self.conn.commit()
         return summary
+
+    def _replace_file(self, record, summary: Optional[Dict[str, int]] = None) -> None:
+        """Replace one scanned source file's rows (cascade clears its symbols/calls/imports)."""
+        summary = summary if summary is not None else {"files": 0, "symbols": 0, "calls": 0, "imports": 0}
+        fa = record.file_ast
+        self.conn.execute("DELETE FROM files WHERE path=?", (record.path,))
+        package = getattr(fa, "package", None) or _derive_package(record.path, record.language)
+        cur = self.conn.execute(
+            "INSERT INTO files(path, language, content_hash, is_test, package) VALUES(?,?,?,?,?)",
+            (record.path, record.language, record.content_hash, 1 if record.is_test else 0, package),
+        )
+        file_id = cur.lastrowid
+        summary["files"] += 1
+
+        # Symbols (stable uid; occurrence index disambiguates collisions).
+        name_to_id: Dict[str, int] = {}
+        occ: Dict[tuple, int] = {}
+        for d in fa.defs:
+            key = (d.structural_kind, d.scope, d.name)
+            occ[key] = occ.get(key, 0)
+            uid = _symbol_uid(record.path, d.structural_kind, d.scope, d.name, occ[key])
+            occ[key] += 1
+            kind = self._record_symbol_kind(record, d.name)
+            scur = self.conn.execute(
+                "INSERT OR IGNORE INTO symbols"
+                "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (uid, file_id, d.name, kind, d.structural_kind, d.scope,
+                 d.start_line, d.end_line, d.signature),
+            )
+            sid = scur.lastrowid or self.conn.execute(
+                "SELECT id FROM symbols WHERE symbol_uid=?", (uid,)
+            ).fetchone()["id"]
+            name_to_id.setdefault(d.name, sid)
+            summary["symbols"] += 1
+
+        # Imports.
+        for imp in fa.imports:
+            self.conn.execute(
+                "INSERT INTO imports(file_id, target, line) VALUES(?,?,?)",
+                (file_id, imp.target, imp.line),
+            )
+            summary["imports"] += 1
+
+        # Calls (unresolved; resolve_calls fills resolved_symbol_id later).
+        for c in fa.calls:
+            src_id = name_to_id.get(c.enclosing) if c.enclosing else None
+            self.conn.execute(
+                "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, line)"
+                " VALUES(?,?,?,?,?)",
+                (src_id, file_id, c.callee_name, getattr(c, "qualifier", None), c.line),
+            )
+            summary["calls"] += 1
+
+    def apply_changes(self, records, removed_paths) -> None:
+        """Replace the rows of re-scanned source files and drop removed ones.
+
+        Does not commit, so readers never see the files updated but unresolved:
+        follow with ``resolve_calls``, which commits both together.
+        """
+        for path in removed_paths:
+            self.conn.execute("DELETE FROM files WHERE path=?", (path,))
+        for record in records:
+            if record.file_ast is not None:
+                self._replace_file(record)
+
+    def content_hashes(self) -> Dict[str, str]:
+        """``{path: content_hash}`` for every indexed file."""
+        return {r["path"]: r["content_hash"] for r in self.conn.execute("SELECT path, content_hash FROM files")}
+
+    def file_stats(self) -> Dict[str, tuple]:
+        """``{path: (size, mtime_ns)}`` as last recorded by :meth:`set_file_stats`."""
+        try:
+            rows = self.conn.execute("SELECT path, size, mtime_ns FROM file_stats").fetchall()
+        except sqlite3.OperationalError:  # a db written before file_stats existed, opened read-only
+            return {}
+        return {r["path"]: (r["size"], r["mtime_ns"]) for r in rows}
+
+    def set_file_stats(self, stats: Mapping[str, tuple], removed_paths=()) -> None:
+        """Record ``{path: (size, mtime_ns)}`` (does not commit)."""
+        self.conn.executemany(
+            "INSERT INTO file_stats(path, size, mtime_ns) VALUES(?,?,?) "
+            "ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns",
+            [(path, size, mtime) for path, (size, mtime) in stats.items()],
+        )
+        self.conn.executemany("DELETE FROM file_stats WHERE path=?", [(path,) for path in removed_paths])
+
+    def static_map(self) -> Optional[Dict]:
+        """The static map generated when this graph was built, or None.
+
+        Lets ``route`` work in a repo that keeps ``map.json`` out of git.
+        """
+        cached = getattr(self, "_static_map_cache", None)
+        if cached is None:
+            raw = self._meta_get("staticMap")
+            if not raw:
+                return None
+            try:
+                cached = json.loads(raw)
+            except ValueError:
+                return None
+            if self.read_only:
+                self._static_map_cache = cached
+        return cached
+
+    def set_static_map(self, data: Mapping) -> None:
+        self._meta_set("staticMap", json.dumps(data, separators=(",", ":")))
+        self.conn.commit()
 
     @staticmethod
     def _record_symbol_kind(record, name: str) -> str:

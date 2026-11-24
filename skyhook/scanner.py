@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import astextract
 from .config import SkyhookConfig
@@ -46,6 +47,9 @@ SOURCE_EXTENSIONS = {
     ".ts": "TypeScript",
     ".tsx": "TypeScript",
 }
+
+# Bytes of each source file that are read, hashed and parsed.
+_SOURCE_READ_BYTES = 50000
 
 DOC_EXTENSIONS = {".md", ".mdx", ".rst", ".adoc", ".txt"}
 MANIFEST_NAMES = {
@@ -131,23 +135,11 @@ def scan_repo(repo_root: Path, config: SkyhookConfig) -> RepoScan:
     top_dirs: Dict[str, int] = {}
 
     for rel in paths[: config.scan.max_files]:
-        abs_path = root / rel
-        if not abs_path.is_file():
+        record = scan_file(root, rel, config)
+        if record is None:
             continue
-        try:
-            size = abs_path.stat().st_size
-        except OSError:
-            continue
-        kind = classify_path(rel)
-        ext = Path(rel).suffix.lower()
-        language = SOURCE_EXTENSIONS.get(ext, "")
-        record = FileRecord(path=rel, kind=kind, language=language, size=size)
-        record.is_test = is_test_path(rel)
-        if kind == "source" and language:
-            language_counts[language] = language_counts.get(language, 0) + 1
-            _enrich_source(abs_path, record)
-        if kind == "doc":
-            _enrich_doc(abs_path, record, config.scan.max_doc_bytes)
+        if record.kind == "source" and record.language:
+            language_counts[record.language] = language_counts.get(record.language, 0) + 1
         if "/" in rel:
             top = rel.split("/", 1)[0]
         else:
@@ -166,6 +158,55 @@ def scan_repo(repo_root: Path, config: SkyhookConfig) -> RepoScan:
     )
     scan.digest = digest_records(r.digest_view() for r in records)
     return scan
+
+
+def scan_file(root: Path, rel: str, config: SkyhookConfig) -> Optional[FileRecord]:
+    """Scan one repo-relative path the way :func:`scan_repo` does, or None if it is
+    not a readable file. Lets a graph refresh re-parse only the files that changed."""
+    abs_path = root / rel
+    if not abs_path.is_file():
+        return None
+    try:
+        size = abs_path.stat().st_size
+    except OSError:
+        return None
+    kind = classify_path(rel)
+    language = SOURCE_EXTENSIONS.get(Path(rel).suffix.lower(), "")
+    record = FileRecord(path=rel, kind=kind, language=language, size=size)
+    record.is_test = is_test_path(rel)
+    if kind == "source" and language:
+        _enrich_source(abs_path, record)
+    if kind == "doc":
+        _enrich_doc(abs_path, record, config.scan.max_doc_bytes)
+    return record
+
+
+def source_file_stats(root: Path, config: SkyhookConfig) -> Dict[str, Tuple[int, int]]:
+    """``{path: (size, mtime_ns)}`` for every source file a scan would index.
+
+    A change detector that parses nothing: on a 5,000-file repo it costs a
+    fraction of a second, against several seconds for a scan.
+    """
+    stats: Dict[str, Tuple[int, int]] = {}
+    for rel in _discover_paths(root, config)[: config.scan.max_files]:
+        if classify_path(rel) != "source":
+            continue
+        try:
+            info = (root / rel).stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            stats[rel] = (info.st_size, info.st_mtime_ns)
+    return stats
+
+
+def source_hash(abs_path: Path) -> str:
+    """The content hash a scan records for a source file (over the bytes it parses)."""
+    try:
+        raw = abs_path.read_bytes()[:_SOURCE_READ_BYTES]
+    except OSError:
+        raw = b""
+    return hashlib.sha1(raw).hexdigest()
 
 
 def classify_path(path: str) -> str:
@@ -374,7 +415,7 @@ _CANONICAL_EXT = {
 
 def _enrich_source(abs_path: Path, record: FileRecord) -> None:
     try:
-        raw = abs_path.read_bytes()[:50000]
+        raw = abs_path.read_bytes()[:_SOURCE_READ_BYTES]
     except OSError:
         raw = b""
     record.content_hash = hashlib.sha1(raw).hexdigest()

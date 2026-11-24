@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -42,12 +43,20 @@ class LazyGraphStore:
     server to connect. ``ensure`` (which returns the graph.db path, building it
     if needed) runs on a background thread once :meth:`start` is called; the
     first tool call that touches the graph waits for it.
+
+    With ``refresh_interval`` set, ``ensure`` is called again when the graph is
+    used and that many seconds have passed, so a long-lived server follows the
+    working tree. :attr:`generation` goes up each time the database changed.
     """
 
     read_only = True
 
-    def __init__(self, ensure: Callable[[], Path]):
+    def __init__(self, ensure: Callable[[], Path], refresh_interval: Optional[float] = None):
         self._ensure = ensure
+        self._refresh_interval = refresh_interval
+        self._checked_at = 0.0
+        self._db_stamp: Optional[Tuple[int, int]] = None
+        self.generation = 0
         self._db_path: Optional[Path] = None
         self._error: Optional[BaseException] = None
         self._store = None
@@ -79,7 +88,40 @@ class LazyGraphStore:
             # Opened here, on the thread that serves tool calls: sqlite connections
             # are bound to the thread that created them.
             self._store = GraphStore(str(self._db_path), read_only=True)
+            self._db_stamp = self._stamp()
+            self._checked_at = time.monotonic()
+        elif self._refresh_interval is not None and time.monotonic() - self._checked_at >= self._refresh_interval:
+            self._refresh()
         return self._store
+
+    def _stamp(self) -> Optional[Tuple[int, int]]:
+        try:
+            info = os.stat(self._db_path)
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
+
+    def _refresh(self) -> None:
+        from .graphstore import GraphStore
+
+        self._checked_at = time.monotonic()
+        try:
+            self._db_path = Path(self._ensure())
+        except Exception:
+            return  # keep serving the graph we have
+        stamp = self._stamp()
+        if stamp != self._db_stamp:
+            self._db_stamp = stamp
+            self.generation += 1
+            self._store.close()
+            self._store = GraphStore(str(self._db_path), read_only=True)
+
+    def close(self) -> None:
+        if self._started:
+            self._thread.join()
+        if self._store is not None:
+            self._store.close()
+            self._store = None
 
     def __getattr__(self, name: str):
         if name.startswith("_"):
@@ -301,11 +343,16 @@ def build_server(store, map_data=None):
         radius, scoped to the task. `profile` is one of product_planning,
         requirements_planning, technical_breakdown, implementation (default),
         code_review, bug_hunt."""
-        if map_data is None:
+        data = map_data
+        if data is None:
+            # The repo commits no map.json: use the map generated with the graph.
+            generated = getattr(store, "static_map", None)
+            data = generated() if generated is not None else None
+        if data is None:
             return _dumps({"error": "no Skyhook map found; run `skyhook init` first to "
                                     "generate .skyhook/map.json, then retry route."})
         from .route import build_route
-        return compact_route(build_route(map_data, task, profile=profile, graph=store))
+        return compact_route(build_route(data, task, profile=profile, graph=store))
 
     @_tool(server)
     def find_symbol(name: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
@@ -427,17 +474,24 @@ def build_server(store, map_data=None):
     return server
 
 
-def serve(graph: Union[Path, str, Callable[[], Path]], out_dir: Path | None = None) -> None:
+def serve(
+    graph: Union[Path, str, Callable[[], Path]],
+    out_dir: Path | None = None,
+    refresh_interval: Optional[float] = None,
+) -> None:
     """Run a stdio MCP server over the graph. Blocks until closed.
 
     ``graph`` is the graph.db path, or a callable that returns it once the graph
-    is ready (building it if needed); the callable runs in the background so the
-    server can answer the client's handshake immediately.
+    is ready (building or refreshing it as needed); the callable runs in the
+    background so the server can answer the client's handshake immediately, and
+    again every ``refresh_interval`` seconds of use when that is set.
 
-    ``out_dir`` (the ``.skyhook`` directory) is used to load ``map.json`` so the
-    ``route`` tool works; if it is missing, ``route`` reports a clear error.
+    ``out_dir`` (the ``.skyhook`` directory) is used to load ``map.json`` for the
+    ``route`` tool; without one, ``route`` uses the map generated with the graph.
     """
-    store = LazyGraphStore(graph if callable(graph) else (lambda: Path(graph)))
+    store = LazyGraphStore(
+        graph if callable(graph) else (lambda: Path(graph)), refresh_interval=refresh_interval
+    )
     map_data = None
     if out_dir is not None:
         try:
