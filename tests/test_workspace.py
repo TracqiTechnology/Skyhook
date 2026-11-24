@@ -1,0 +1,253 @@
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from skyhook import astextract, grammars
+from skyhook.cli import main
+
+try:
+    import mcp  # noqa: F401
+
+    _HAS_MCP = True
+except Exception:
+    _HAS_MCP = False
+
+
+def _has_python():
+    return grammars.get_language("Python", "") is not None
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+        cwd=root, check=True, capture_output=True, text=True,
+    ).stdout
+
+
+def _repo(root: Path, adopt: bool = True) -> None:
+    """A committed repo. ``adopt`` runs `skyhook init` and commits `.skyhook/`."""
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init")
+    (root / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (root / "src" / "billing").mkdir(parents=True)
+    (root / "src" / "billing" / "invoice_service.py").write_text(
+        "class InvoiceService:\n    def total(self, amount):\n        return amount\n", encoding="utf-8"
+    )
+    if adopt:
+        with redirect_stdout(io.StringIO()):
+            assert main(["init", "--repo", str(root), "--provider", "static"]) == 0
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "init")
+
+
+def _route(root: Path, task: str) -> dict:
+    out = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(io.StringIO()):
+        rc = main(["route", "--repo", str(root), "--task", task, "--format", "json"])
+    assert rc == 0, rc
+    return json.loads(out.getvalue())
+
+
+def _query(root: Path, kind: str, arg: str):
+    out = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(io.StringIO()):
+        assert main(["graph", "query", "--repo", str(root), kind, arg, "--json"]) == 0
+    return json.loads(out.getvalue())
+
+
+@unittest.skipUnless(_has_python(), "python grammar not installed")
+class GraphFreshnessTests(unittest.TestCase):
+    """graph.db is built once per worktree. It must follow the files after that."""
+
+    def test_route_names_a_file_added_after_the_graph_was_built(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            _route(root, "Fix InvoiceService totals")  # graph exists from init; warm it up
+            (root / "src" / "ledger").mkdir()
+            (root / "src" / "ledger" / "refund_reconciler.py").write_text(
+                "class RefundReconciler:\n    def reconcile(self, refund):\n        return refund\n", encoding="utf-8"
+            )
+
+            targets = _route(root, "RefundReconciler double-counts partial refunds")["likelyEditTargets"]
+
+            self.assertTrue(targets, "route returned no edit targets")
+            self.assertEqual(targets[0], "src/ledger/refund_reconciler.py")
+
+    def test_edits_and_deletions_reach_graph_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            self.assertEqual(_query(root, "defs", "void_invoice"), [])
+            service = root / "src" / "billing" / "invoice_service.py"
+            service.write_text(
+                service.read_text() + "\n    def void_invoice(self, invoice):\n        return self.total(0)\n",
+                encoding="utf-8",
+            )
+
+            defs = _query(root, "defs", "void_invoice")
+            self.assertEqual([d["path"] for d in defs], ["src/billing/invoice_service.py"])
+            self.assertIn("void_invoice", {c["name"] for c in _query(root, "callers", "total")})
+
+            service.unlink()
+            self.assertEqual(_query(root, "defs", "InvoiceService"), [])
+            self.assertFalse(_query(root, "exists", "src/billing/invoice_service.py")["exists"])
+
+    def test_an_unchanged_repo_is_not_parsed_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            _route(root, "Fix InvoiceService totals")
+            parsed = []
+            real = astextract.extract_file
+
+            def spy(path, language, source):
+                parsed.append(path)
+                return real(path, language, source)
+
+            with patch.object(astextract, "extract_file", side_effect=spy):
+                _route(root, "Fix InvoiceService totals")
+                _query(root, "defs", "InvoiceService")
+
+            self.assertEqual(parsed, [])
+
+    def test_only_the_changed_file_is_parsed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            (root / "src" / "billing" / "tax.py").write_text("def vat(amount):\n    return amount\n", encoding="utf-8")
+            _query(root, "defs", "vat")
+            (root / "src" / "billing" / "tax.py").write_text("def vat(amount):\n    return amount * 2\n", encoding="utf-8")
+            parsed = []
+            real = astextract.extract_file
+
+            def spy(path, language, source):
+                parsed.append(path)
+                return real(path, language, source)
+
+            with patch.object(astextract, "extract_file", side_effect=spy):
+                _query(root, "defs", "vat")
+
+            self.assertEqual(parsed, ["src/billing/tax.py"])
+
+    def test_sqlite_side_files_never_show_as_untracked(self):
+        # While sqlite writes graph.db it keeps graph.db-journal beside it. An adopted
+        # repo's committed .skyhook/.gitignore lists only graph.db, so a `git status`
+        # during a refresh would report the journal and trip clean-tree gates.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            (root / ".skyhook" / "graph.db").unlink()
+            _query(root, "defs", "InvoiceService")
+            (root / ".skyhook" / "graph.db-journal").write_text("", encoding="utf-8")
+
+            self.assertEqual(_git(root, "status", "--porcelain").strip(), "")
+
+
+@unittest.skipUnless(_has_python(), "python grammar not installed")
+class MapFallbackTests(unittest.TestCase):
+    """A repo may keep map.json out of git. Route must still work from the graph."""
+
+    def test_cli_route_works_without_a_committed_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root, adopt=False)
+
+            pack = _route(root, "Fix InvoiceService totals")
+
+            self.assertEqual(pack["likelyEditTargets"][0], "src/billing/invoice_service.py")
+            self.assertEqual(_git(root, "status", "--porcelain").strip(), "")
+
+    def test_open_workspace_returns_a_map_and_a_fresh_graph(self):
+        from skyhook.route import build_route
+        from skyhook.workspace import open_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root, adopt=False)
+            workspace = open_workspace(root)
+            try:
+                self.assertEqual(workspace.map_source, "generated")
+                pack = build_route(workspace.map, "Fix InvoiceService totals", graph=workspace.graph)
+                self.assertEqual(pack["likelyEditTargets"][0], "src/billing/invoice_service.py")
+            finally:
+                workspace.close()
+
+            _repo_map = root / ".skyhook" / "map.json"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["init", "--repo", str(root), "--provider", "static"]), 0)
+            self.assertTrue(_repo_map.exists())
+            workspace = open_workspace(root)
+            try:
+                self.assertEqual(workspace.map_source, "committed")
+            finally:
+                workspace.close()
+
+    @unittest.skipUnless(_HAS_MCP and sys.version_info >= (3, 10), "mcp extra not installed / py<3.10")
+    def test_mcp_route_works_without_a_committed_map_and_sees_new_files(self):
+        import asyncio
+
+        from skyhook.mcp_server import build_server
+        from skyhook.workspace import live_graph
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root, adopt=False)
+            live = live_graph(root, refresh_interval=0)
+            server = build_server(live)
+
+            async def targets(task):
+                res = await server.call_tool("route", {"task": task})
+                content = res[0] if isinstance(res, tuple) else res
+                pack = json.loads(content[0].text)
+                self.assertNotIn("error", pack)
+                return pack["likelyEditTargets"]
+
+            try:
+                self.assertEqual(asyncio.run(targets("Fix InvoiceService totals"))[0], "src/billing/invoice_service.py")
+                (root / "src" / "billing" / "refund_reconciler.py").write_text(
+                    "class RefundReconciler:\n    def reconcile(self, refund):\n        return refund\n", encoding="utf-8"
+                )
+                self.assertEqual(
+                    asyncio.run(targets("RefundReconciler double-counts partial refunds"))[0],
+                    "src/billing/refund_reconciler.py",
+                )
+            finally:
+                live.close()
+
+
+class RouteScoringCostTests(unittest.TestCase):
+    def test_the_task_is_analysed_once_not_once_per_map_item(self):
+        # BurnPlan routes whole workflow prompts (tens of KB). Re-normalising the task
+        # for each of ~1,600 map items made one route take seven seconds.
+        import skyhook.route as route_mod
+
+        data = {
+            "codeAreas": [{"id": "src", "name": "src", "paths": ["src"]}],
+            "docs": [{"path": f"docs/d{i}.md", "kind": "design", "title": f"Design {i}"} for i in range(40)],
+            "architecture": [],
+            "symbols": [{"name": f"Handler{i}", "kind": "service", "path": f"src/h{i}.py", "areaId": "src"} for i in range(1000)],
+            "tests": [{"path": f"tests/test_h{i}.py"} for i in range(500)],
+            "orientation": {},
+        }
+        calls = {"fragments": 0}
+        real = route_mod._path_fragments
+
+        def counting(task):
+            calls["fragments"] += 1
+            return real(task)
+
+        with patch.object(route_mod, "_path_fragments", side_effect=counting):
+            route_mod.build_route(data, "Fix src/h7.py Handler7 retries. " * 200)
+
+        self.assertLessEqual(calls["fragments"], 10)
+
+
+if __name__ == "__main__":
+    unittest.main()

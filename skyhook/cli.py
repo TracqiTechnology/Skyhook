@@ -220,44 +220,31 @@ def _build_graph_artifacts(scan, out_dir: Path, full: bool = False) -> None:
 
 
 def _ensure_graph_gitignore(out_dir: Path, ignore_all: bool = False) -> None:
-    """Gitignore the regenerable binary db; the JSON export is what gets committed.
+    from .workspace import ensure_graph_gitignore
 
-    ``ignore_all=True`` is for a transiently-created ``.skyhook/`` in a repo that
-    has not adopted Skyhook: ignore the entire directory (including this
-    ``.gitignore``) so the on-demand graph never shows up in the agent's git
-    tree. Only written when no ``.gitignore`` already exists (an adopted repo
-    keeps its committed one, which ignores just ``graph.db``).
-    """
-    gitignore = out_dir / ".gitignore"
-    if ignore_all:
-        if not gitignore.exists():
-            gitignore.write_text("*\n")
-        return
-    lines = []
-    if gitignore.exists():
-        lines = gitignore.read_text().splitlines()
-    if "graph.db" not in lines:
-        lines.append("graph.db")
-        gitignore.write_text("\n".join(lines) + "\n")
+    ensure_graph_gitignore(out_dir, ignore_all=ignore_all)
 
 
 def _ensure_graph(repo_root: Path, cfg, out_dir: Path) -> Path:
-    """Return a queryable graph.db, building it transiently if absent.
+    """Return a queryable, up-to-date graph.db: built if absent, refreshed if files
+    changed. Used by ``route``/``mcp``/``graph query``/``graph stats`` so they work
+    in a fresh worktree and keep following it. See :mod:`skyhook.workspace`."""
+    from .workspace import ensure_graph
 
-    Used by ``mcp``/``graph query``/``graph stats`` so they work in a fresh
-    worktree without a prior ``skyhook init``. The build is transient: db only
-    (no graph.json commit-artifact), and if we create ``.skyhook/`` ourselves we
-    gitignore the whole thing so the agent's tree stays clean.
-    """
-    from .graphstore import SCHEMA_VERSION, build_graph, graph_db_version
+    return ensure_graph(repo_root, cfg, out_dir)[0]
 
-    db_path = out_dir / "graph.db"
-    if db_path.exists() and graph_db_version(db_path) == str(SCHEMA_VERSION):
-        return db_path
-    fresh = not out_dir.exists()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    build_graph(scan_repo(repo_root, cfg), db_path, full=True, export_json=False)
-    _ensure_graph_gitignore(out_dir, ignore_all=fresh)
+
+def _ensure_served_graph(repo_root: Path, cfg, out_dir: Path) -> Path:
+    """``_ensure_graph`` for the MCP server, plus the generated map that lets
+    ``route`` work when the repo commits no ``map.json``."""
+    db_path = _ensure_graph(repo_root, cfg, out_dir)
+    if load_existing_map(out_dir) is None:
+        try:
+            from .workspace import generated_map
+
+            generated_map(repo_root, cfg, db_path)
+        except Exception:
+            pass  # route then reports the missing map; the graph tools still work
     return db_path
 
 
@@ -326,6 +313,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+# How often a running MCP server re-checks the working tree for changed files.
+_MCP_REFRESH_SECONDS = 10.0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     if args.repo is None:
         # The committed registration names no path (it is shared by every clone
@@ -347,7 +338,11 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     # to the server rather than run here: a first build takes seconds on a large
     # repo, and a client only waits a few seconds for a stdio server to connect.
     try:
-        mcp_server.serve(lambda: _ensure_graph(repo_root, cfg, out_dir), out_dir=out_dir)
+        mcp_server.serve(
+            lambda: _ensure_served_graph(repo_root, cfg, out_dir),
+            out_dir=out_dir,
+            refresh_interval=_MCP_REFRESH_SECONDS,
+        )
     except mcp_server.McpUnavailable as exc:
         print(f"skyhook: {exc}", file=sys.stderr)
         return 2
@@ -500,18 +495,25 @@ def _check_graph(scan, out_dir: Path) -> list:
 
 def cmd_route(args: argparse.Namespace) -> int:
     repo_root, cfg, out_dir = load_runtime(args)
+    # graph.db is gitignored, so a fresh clone or worktree has no graph, and one
+    # built earlier describes the tree as it was. Build or refresh it on demand:
+    # route ranks edit targets over the graph.
+    db_path = None
+    try:
+        db_path = _ensure_graph(repo_root, cfg, out_dir)
+    except Exception as exc:
+        print(f"skyhook route: graph unavailable ({exc}); using the map only", file=sys.stderr)
     data = load_existing_map(out_dir)
+    if data is None and db_path is not None:
+        # The repo keeps map.json out of git: use the map generated with the graph.
+        from .workspace import generated_map
+
+        data = generated_map(repo_root, cfg, db_path)
     if data is None:
         raise ModelError(f"missing map artifact: {out_dir / 'map.json'}. Run `skyhook init` first.")
     errors = validate_map(data)
     if errors:
         raise ModelError("map failed validation: " + "; ".join(errors))
-    # graph.db is gitignored, so a fresh clone or worktree has the map but no
-    # graph. Build it on demand: route ranks edit targets over the graph.
-    try:
-        _ensure_graph(repo_root, cfg, out_dir)
-    except Exception as exc:
-        print(f"skyhook route: graph unavailable ({exc}); using the map only", file=sys.stderr)
     graph = _open_graph(out_dir)
     try:
         route = build_route(data, _read_task(args), profile=args.profile, graph=graph)

@@ -268,7 +268,14 @@ lower it for an OpenAI-compatible model with a smaller context window.
 
 If no API key is available and provider is `auto`, Skyhook uses static mode.
 
-Tools built on Skyhook can reuse the same provider plumbing through the public
+Tools built on Skyhook should open a repository with
+`skyhook.workspace.open_workspace(repo_root)`. It returns the map and an
+up-to-date read-only graph, building or refreshing `graph.db` as needed, so
+`build_route(workspace.map, task, graph=workspace.graph)` gets the same
+ranking, call chains and blast radius as `skyhook route`. Close the workspace
+when done.
+
+They can also reuse the provider plumbing through the public
 helper `skyhook.model.chat_json(config, messages, provider_override=None)`.
 It returns a parsed JSON object, or `None` when the resolved provider is
 static so callers can fall back to deterministic behavior. Provider resolution
@@ -327,6 +334,15 @@ skyhook route --task-file issue.md --save
 Likely edit targets are ranked over every file in the graph, matching whole
 terms from paths and symbol names. `graph.db` is gitignored, so the first
 `skyhook route` in a fresh clone or worktree builds it.
+
+After that the graph follows the working tree. Each `route`, `graph query`
+and MCP call compares file sizes and mtimes, which parses nothing, and
+re-parses only the files that changed. A running MCP server checks at most
+every ten seconds.
+
+`route` does not need a committed `map.json`. A repo can keep it out of git,
+and Skyhook then uses a static map it generates when it builds the graph and
+keeps inside `graph.db`.
 
 ### `skyhook graph`
 
