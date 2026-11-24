@@ -382,6 +382,15 @@ worktree. Outside a git repository it exits instead of scanning. Pass
 The server answers the client before a first-time graph build finishes. The
 first tool call in a fresh worktree waits for that build.
 
+Every result is compact JSON sized to fit the client's tool-result limit. A
+client that caps results (Claude Code's `MAX_MCP_OUTPUT_TOKENS`) does not
+deliver an oversized one. It spills it to a file the agent has to read back.
+The default budget is 8,000 characters. It follows `MAX_MCP_OUTPUT_TOKENS`
+when that is smaller, and `SKYHOOK_MCP_MAX_CHARS` overrides it. A result that
+left rows out says `"truncated": true`, reports the full `total`, and gives
+the `nextOffset` to continue from. `route` always keeps every likely edit
+target and trims the supporting lists first.
+
 **Keep `alwaysLoad: true`.** It is not cosmetic: without it, clients start the
 session before the stdio server finishes connecting, so Skyhook's tools never
 enter the agent's toolset. The server stays `pending` and the agent silently

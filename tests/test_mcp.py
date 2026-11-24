@@ -50,9 +50,10 @@ class McpServerTests(unittest.TestCase):
                 self.assertIn("file_exists", tools)
                 self.assertIn("route", tools)
                 res = await server.call_tool("callers_of", {"name": "helper"})
-                structured = res[1] if isinstance(res, tuple) else res
-                names = {c["name"] for c in structured["result"]}
-                self.assertIn("foo", names)
+                content = res[0] if isinstance(res, tuple) else res
+                callers = json.loads(content[0].text)
+                self.assertEqual(callers["total"], 1)
+                self.assertIn("foo", {c["name"] for c in callers["callers"]})
 
             asyncio.run(run())
 
@@ -126,8 +127,8 @@ class McpServerTests(unittest.TestCase):
                 finally:
                     release.set()
                 res = await server.call_tool("callers_of", {"name": "helper"})
-                structured = res[1] if isinstance(res, tuple) else res
-                self.assertIn("foo", {c["name"] for c in structured["result"]})
+                content = res[0] if isinstance(res, tuple) else res
+                self.assertIn("foo", {c["name"] for c in json.loads(content[0].text)["callers"]})
                 self.assertEqual(built, [True])
 
             asyncio.run(run())
