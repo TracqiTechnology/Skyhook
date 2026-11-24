@@ -23,9 +23,11 @@ Register with any client:
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 from pathlib import Path
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
 class McpUnavailable(RuntimeError):
@@ -85,6 +87,191 @@ class LazyGraphStore:
         return getattr(self._resolve(), name)
 
 
+# --- result sizing ---------------------------------------------------------------------------
+#
+# A client caps the size of a tool result (Claude Code: MAX_MCP_OUTPUT_TOKENS). Over
+# the cap the result is not delivered: it is spilled to a file the agent then has to
+# read back in chunks. Unbounded, these tools return tens of kilobytes on a real repo
+# (a blast radius can exceed a megabyte), so every result is shaped and trimmed to a
+# character budget, and says so when it was trimmed.
+
+_DEFAULT_MAX_CHARS = 8000
+# Claude Code estimates tokens from characters. Measured with the cap at 5,000 tokens,
+# a 6,822-character result was accepted and a 10,798-character one rejected, so the
+# boundary lies between 1.4 and 2.2 characters per token.
+_CHARS_PER_TOKEN = 1.6
+_MATCH_SCAN_CAP = 1000
+
+
+def _positive_int(raw: Optional[str]) -> Optional[int]:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def result_budget() -> int:
+    """Largest tool result, in characters, this server will return.
+
+    ``SKYHOOK_MCP_MAX_CHARS`` sets it outright. Otherwise it follows the client's
+    ``MAX_MCP_OUTPUT_TOKENS`` when the server inherits one, and never exceeds the
+    default: a bigger client cap is not a reason to spend more of the context.
+    """
+    explicit = _positive_int(os.environ.get("SKYHOOK_MCP_MAX_CHARS"))
+    if explicit:
+        return explicit
+    tokens = _positive_int(os.environ.get("MAX_MCP_OUTPUT_TOKENS"))
+    if tokens:
+        return min(_DEFAULT_MAX_CHARS, int(tokens * _CHARS_PER_TOKEN))
+    return _DEFAULT_MAX_CHARS
+
+
+def _dumps(payload: Any) -> str:
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def _fit(payload: Dict[str, Any], shrinkable: Sequence[Tuple[Dict[str, Any], str, int]]) -> str:
+    """Serialize ``payload`` within the result budget.
+
+    ``shrinkable`` names the lists that may lose trailing items, as
+    ``(container, key, keep_at_least)``. While the result is over budget the list
+    taking the most room is shortened, and the payload is marked ``truncated``.
+    """
+    budget = result_budget()
+    text = _dumps(payload)
+    while len(text) > budget:
+        candidates = [
+            (len(_dumps(container[key])), index)
+            for index, (container, key, floor) in enumerate(shrinkable)
+            if len(container.get(key) or []) > floor
+        ]
+        if not candidates:
+            break
+        container, key, floor = shrinkable[max(candidates)[1]]
+        items = container[key]
+        overshoot = len(text) - budget
+        drop = freed = 0
+        while len(items) - drop > floor and freed < overshoot:
+            drop += 1
+            freed += len(_dumps(items[-drop])) + 1
+        container[key] = items[: len(items) - drop]
+        payload["truncated"] = True
+        text = _dumps(payload)
+    if len(text) > budget:
+        payload.clear()
+        payload.update({"truncated": True, "error": "Result exceeds the client's tool-result limit. Narrow the request."})
+        text = _dumps(payload)
+    return text
+
+
+def _symbol_brief(row: Mapping[str, Any], with_path: bool = True, detail: bool = False) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"name": row.get("name"), "kind": row.get("structuralKind") or row.get("kind") or ""}
+    if with_path and row.get("path"):
+        out["path"] = row["path"]
+    out["line"] = row.get("startLine")
+    if row.get("scope"):
+        out["scope"] = row["scope"]
+    if detail:
+        out["endLine"] = row.get("endLine")
+        out["signature"] = row.get("signature")
+    return out
+
+
+def _page(rows: Sequence[Any], limit: int, offset: int) -> Tuple[List[Any], int, int]:
+    offset = max(0, int(offset or 0))
+    limit = max(1, int(limit or 1))
+    return list(rows[offset : offset + limit]), offset, limit
+
+
+def _paged_result(head: Dict[str, Any], key: str, rows: Sequence[Any], total: int, offset: int) -> str:
+    """``head`` + one page of ``rows`` under ``key``, with the count of everything that
+    matched and, when rows were left out, the offset that continues the listing."""
+    payload: Dict[str, Any] = dict(head)
+    payload["total"] = total
+    payload[key] = list(rows)
+    payload["truncated"] = offset + len(rows) < total
+    payload["nextOffset"] = total  # placeholder of the widest value, fixed up below
+    fitted = _fit(payload, [(payload, key, 1)])
+    if key not in payload:
+        return fitted  # even one row is over budget: _fit replaced the payload with an error
+    shown = len(payload[key])
+    if offset + shown < total:
+        payload["truncated"] = True
+        payload["nextOffset"] = offset + shown
+    else:
+        payload.pop("nextOffset")
+    return _dumps(payload)
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _edge_label(edge: Mapping[str, Any]) -> str:
+    return f"{edge.get('name')} ({edge['path']})" if edge.get("path") else str(edge.get("name"))
+
+
+def compact_route(pack: Mapping[str, Any]) -> str:
+    """The route pack an MCP client receives: every likely edit target, the rest
+    capped, and nothing that does not help the agent choose where to work."""
+    out: Dict[str, Any] = {
+        "profile": pack.get("profile"),
+        "confidence": pack.get("confidence"),
+        "task": _clip(pack.get("task", ""), 400),
+        "profileGuidance": list(pack.get("profileGuidance") or [])[:2],
+        "likelyEditTargets": list(pack.get("likelyEditTargets") or []),
+        "relevantTests": list(pack.get("relevantTests") or [])[:10],
+        "readFirst": list(pack.get("readFirst") or [])[:8],
+        "architecture": list(pack.get("architecture") or [])[:6],
+        "constraints": [_clip(item, 200) for item in list(pack.get("constraints") or [])[:6]],
+        "searchTerms": list(pack.get("searchTerms") or [])[:10],
+    }
+    shrinkable: List[Tuple[Dict[str, Any], str, int]] = [
+        (out, "architecture", 2),
+        (out, "readFirst", 3),
+        (out, "constraints", 2),
+        (out, "relevantTests", 4),
+        (out, "searchTerms", 4),
+    ]
+    chains = []
+    for chain in list(pack.get("callChains") or [])[:4]:
+        entry = {
+            "symbol": chain.get("symbol"),
+            "callers": [_edge_label(edge) for edge in list(chain.get("callers") or [])[:6]],
+            "callees": [_edge_label(edge) for edge in list(chain.get("callees") or [])[:6]],
+            "approximate": bool(chain.get("approximate", True)),
+        }
+        chains.append(entry)
+        shrinkable.append((entry, "callers", 2))
+        shrinkable.append((entry, "callees", 2))
+    if chains:
+        out["callChains"] = chains
+        shrinkable.append((out, "callChains", 1))
+    blast = pack.get("blastRadius")
+    if blast:
+        out["blastRadius"] = {
+            "target": blast.get("target"),
+            "impactedFiles": list(blast.get("impactedFiles") or [])[:12],
+            "approximate": bool(blast.get("approximate", True)),
+        }
+        shrinkable.append((out["blastRadius"], "impactedFiles", 4))
+    coverage = pack.get("graphCoverage") or {}
+    if coverage.get("precisionOfResolvedPct") is not None:
+        out["graphPrecisionPct"] = coverage["precisionOfResolvedPct"]
+    return _fit(out, shrinkable)
+
+
+def _tool(server):
+    """``server.tool()`` returning plain text only: the result is exactly the string
+    we sized, not a second structured copy the client may count as well."""
+    try:
+        return server.tool(structured_output=False)
+    except TypeError:  # older MCP SDK without structured output
+        return server.tool()
+
+
 def build_server(store, map_data=None):
     """Register the read-only graph tools on a FastMCP server. Returns the server.
 
@@ -92,6 +279,9 @@ def build_server(store, map_data=None):
     ``route`` tool (task -> orientation pack). When absent, ``route`` is still
     registered but returns a clear "run skyhook init" error, so the tool stays
     discoverable.
+
+    Every tool returns compact JSON sized by :func:`result_budget`. A result that
+    left rows out carries ``"truncated": true`` and the full ``total``.
     """
     try:
         from mcp.server.fastmcp import FastMCP
@@ -103,66 +293,136 @@ def build_server(store, map_data=None):
 
     server = FastMCP("skyhook")
 
-    @server.tool()
-    def route(task: str, profile: str = "implementation") -> dict:
+    @_tool(server)
+    def route(task: str, profile: str = "implementation") -> str:
         """Task -> orientation pack for a coding task. Call this FIRST, before
-        grepping to find where to work: it returns where to start reading, the
-        likely edit targets, relevant tests, call chains, and blast radius, scoped
-        to the task. `profile` is one of product_planning, requirements_planning,
-        technical_breakdown, implementation (default), code_review, bug_hunt."""
+        grepping to find where to work: it returns the likely edit targets (ranked,
+        best first), relevant tests, what to read first, call chains, and blast
+        radius, scoped to the task. `profile` is one of product_planning,
+        requirements_planning, technical_breakdown, implementation (default),
+        code_review, bug_hunt."""
         if map_data is None:
-            return {"error": "no Skyhook map found; run `skyhook init` first to "
-                             "generate .skyhook/map.json, then retry route."}
+            return _dumps({"error": "no Skyhook map found; run `skyhook init` first to "
+                                    "generate .skyhook/map.json, then retry route."})
         from .route import build_route
-        return build_route(map_data, task, profile=profile, graph=store)
+        return compact_route(build_route(map_data, task, profile=profile, graph=store))
 
-    @server.tool()
-    def find_symbol(name: str) -> List[dict]:
-        """Find symbol definitions by exact name (returns path + line + kind)."""
-        return store.find_symbol(name)
+    @_tool(server)
+    def find_symbol(name: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
+        """Find symbol definitions by exact name. Returns `results` rows of name,
+        kind, path, line (and scope). `detail` adds endLine and signature. `total`
+        is every match; when `truncated`, pass `nextOffset` as `offset` for more."""
+        rows = store.find_symbol(name, limit=_MATCH_SCAN_CAP)
+        page, offset, _limit = _page(rows, limit, offset)
+        return _paged_result({"name": name}, "results", [_symbol_brief(r, detail=detail) for r in page], len(rows), offset)
 
-    @server.tool()
-    def search(query: str) -> List[dict]:
-        """Fuzzy-search symbol names (substring match)."""
-        return store.search(query)
+    @_tool(server)
+    def search(query: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
+        """Search symbol names by substring, shortest names first. Returns `results`
+        rows of name, kind, path, line (and scope). `detail` adds endLine and
+        signature. `total` is every match; when `truncated`, narrow the query or
+        pass `nextOffset` as `offset` for more."""
+        rows = store.search(query, limit=_MATCH_SCAN_CAP)
+        page, offset, _limit = _page(rows, limit, offset)
+        return _paged_result({"query": query}, "results", [_symbol_brief(r, detail=detail) for r in page], len(rows), offset)
 
-    @server.tool()
-    def symbols_in_file(path: str) -> List[dict]:
-        """List the symbols defined in a file."""
-        return store.symbols_in_file(path)
+    @_tool(server)
+    def symbols_in_file(path: str, limit: int = 200, offset: int = 0) -> str:
+        """List the symbols defined in a file, in line order: name, kind, line
+        (and scope). `total` is every symbol; when `truncated`, pass `nextOffset`
+        as `offset` for more."""
+        rows = store.symbols_in_file(path)
+        page, offset, _limit = _page(rows, limit, offset)
+        return _paged_result({"path": path}, "symbols", [_symbol_brief(r, with_path=False) for r in page], len(rows), offset)
 
-    @server.tool()
-    def callers_of(name: str, strict: bool = False) -> List[dict]:
-        """Symbols that call `name`. Prefer this over grepping for the name. Each
-        edge carries a `resolution` grade (same_file/qualified/imported/same_package
-        are precise; global and candidate edges are heuristic guesses). `strict`
-        drops candidate edges. An empty list means verify by hand, not that there
-        are no callers."""
-        return store.callers_of(name, strict=strict)
+    @_tool(server)
+    def callers_of(name: str, strict: bool = False, limit: int = 40, offset: int = 0) -> str:
+        """Symbols that call `name`, precise edges first. Prefer this over grepping
+        for the name. Each caller carries a `resolution` grade (same_file,
+        qualified, imported and same_package are precise; global and candidate are
+        heuristic guesses); `byResolution` counts all of them. `strict` drops
+        candidate edges. `total` is every caller; when `truncated`, pass
+        `nextOffset` as `offset`. No callers means verify by hand, not that there
+        are none."""
+        edges = sorted(
+            store.callers_of(name, strict=strict),
+            key=lambda e: (bool(e.get("approximate", True)), str(e.get("path") or ""), e.get("line") or 0),
+        )
+        grades: Dict[str, int] = {}
+        for edge in edges:
+            grade = str(edge.get("resolution") or "unresolved")
+            grades[grade] = grades.get(grade, 0) + 1
+        page, offset, _limit = _page(edges, limit, offset)
+        rows = [
+            {"name": e.get("name"), "path": e.get("path"), "line": e.get("line"), "resolution": e.get("resolution")}
+            for e in page
+        ]
+        return _paged_result({"symbol": name, "byResolution": grades}, "callers", rows, len(edges), offset)
 
-    @server.tool()
-    def callees_of(name: str) -> List[dict]:
-        """Symbols/functions that `name` calls. Prefer this over reading the body to
-        trace calls; edges carry the same `resolution` grades as callers_of."""
-        return store.callees_of(name)
+    @_tool(server)
+    def callees_of(name: str, limit: int = 40, offset: int = 0) -> str:
+        """Symbols/functions that `name` calls, precise edges first. Prefer this
+        over reading the body to trace calls; edges carry the same `resolution`
+        grades as callers_of, and a callee with no path did not resolve to a
+        symbol in this repo."""
+        edges = sorted(
+            store.callees_of(name),
+            key=lambda e: (bool(e.get("approximate", True)), str(e.get("path") or "~"), str(e.get("name"))),
+        )
+        page, offset, _limit = _page(edges, limit, offset)
+        rows = []
+        for e in page:
+            row = {"name": e.get("name")}
+            if e.get("path"):
+                row["path"] = e["path"]
+                row["resolution"] = e.get("resolution")
+            rows.append(row)
+        return _paged_result({"symbol": name}, "callees", rows, len(edges), offset)
 
-    @server.tool()
-    def blast_radius(target: str, depth: int = 3) -> dict:
+    @_tool(server)
+    def blast_radius(target: str, depth: int = 3, limit: int = 40) -> str:
         """Transitive reverse-call impact of a file or symbol. Ask this before a
-        refactor instead of grepping for usages. `approximate` is true only when
-        heuristic (name-matched) edges contributed; see `resolutionSummary` for the
-        precise/heuristic edge split. Coverage is not total, so verify wide edits."""
-        return store.blast_radius(target, depth=depth)
+        refactor instead of grepping for usages. Returns the impacted `files`,
+        nearest first, each with its call `distance` from the target and how many
+        of its symbols are impacted, plus totals (`impactedSymbols`,
+        `impactedFiles`, `byDistance`). `approximate` is true only when heuristic
+        (name-matched) edges contributed; see `resolutionSummary`. Coverage is not
+        total, so verify wide edits."""
+        result = store.blast_radius(target, depth=depth)
+        per_file: Dict[str, List[int]] = {}
+        by_distance: Dict[str, int] = {}
+        for item in result.get("impacted") or []:
+            distance = int(item.get("distance") or 0)
+            by_distance[str(distance)] = by_distance.get(str(distance), 0) + 1
+            entry = per_file.setdefault(str(item.get("path")), [distance, 0])
+            entry[0] = min(entry[0], distance)
+            entry[1] += 1
+        files = sorted(
+            ({"path": path, "distance": d, "symbols": n} for path, (d, n) in per_file.items()),
+            key=lambda f: (f["distance"], -f["symbols"], f["path"]),
+        )
+        shown = files[: max(1, int(limit or 1))]
+        payload: Dict[str, Any] = {
+            "target": result.get("target", target),
+            "approximate": bool(result.get("approximate", True)),
+            "resolutionSummary": result.get("resolutionSummary"),
+            "impactedSymbols": len(result.get("impacted") or []),
+            "impactedFiles": len(files),
+            "byDistance": dict(sorted(by_distance.items())),
+            "files": shown,
+            "truncated": len(shown) < len(files),
+        }
+        return _fit(payload, [(payload, "files", 1)])
 
-    @server.tool()
-    def file_exists(path: str) -> dict:
+    @_tool(server)
+    def file_exists(path: str) -> str:
         """Whether a file path exists in the indexed graph."""
-        return {"path": path, "exists": store.file_exists(path)}
+        return _dumps({"path": path, "exists": store.file_exists(path)})
 
-    @server.tool()
-    def graph_stats() -> dict:
+    @_tool(server)
+    def graph_stats() -> str:
         """Coverage stats for the graph (files, symbols, calls, resolved %)."""
-        return store.stats()
+        return _dumps(store.stats())
 
     return server
 
