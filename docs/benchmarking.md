@@ -67,16 +67,114 @@ own unit tests. Agent: Claude Code on Sonnet.
 - **Adoption: reliable once connected.** With `alwaysLoad`, the agent called `route` first
   on every Skyhook run.
 
+## Does the route pack point at the right files?
+
+The agent runs above say what Skyhook changes for one bug. A cheaper check, which
+scales to many tasks and repositories, is whether the route pack names the files a
+real change touched.
+
+Replay a repository's history. For each of the 60 most recent commits on the default
+branch, give `skyhook route` the commit message as the task, with the repository as it
+stands today, and check the pack against the commit:
+
+- **Truth** is the non-test source files the commit modified (not added) that still
+  exist. Commits with none, or more than 10, are skipped, as are release, revert and
+  Skyhook/BurnPlan commits.
+- **Any-hit** is the share of commits where at least one of those files is among the
+  pack's likely edit targets (up to 20). **Top five** counts only the first five.
+- **Test listed** is the share of commits that modified a test where at least one of
+  those tests is among the pack's relevant tests.
+
+Results on nine production repositories, with the `implementation` profile:
+
+| Repository | Stack | Any-hit | Top five | Test listed |
+| --- | --- | --- | --- | --- |
+| Force-Server | Kotlin, Spring | 93% | 78% | 93% |
+| skeleton-crew | Elixir umbrella | 93% | 77% | 54% |
+| billfold-ios | Swift | 92% | 63% | 83% |
+| OBD2 (Android) | Kotlin, Android | 88% | 78% | 92% |
+| TrackLite | Kotlin, Android | 85% | 72% | 85% |
+| tracqi-ios | Swift | 85% | 75% | 82% |
+| billfold-web | TypeScript, Next.js | 80% | 47% | 64% |
+| tracqi-web | TypeScript, Next.js | 77% | 57% | 57% |
+| billfold (backend) | Kotlin, Spring | 75% | 58% | 93% |
+| **Mean** | | **85%** | **67%** | **78%** |
+
+This flatters the pack in one way: a commit message often names what it changed, which a
+real task description may not. It understates it in another: the agent needs a correct
+place to start, not every file the change touched.
+
+## A larger rerun: nine real bugs
+
+The experiment above used an older Skyhook, two bugs and four runs a side. In November
+2026 it was rerun on the current Skyhook, with nine real bugs from three production
+repositories and 78 runs in all. It did not reproduce the result.
+
+Method, the same ground-truth approach with these specifics:
+
+- **Bugs:** fixes that shipped with a regression test, in tracqi-web and billfold-web
+  (TypeScript, Next.js) and skeleton-crew (an Elixir umbrella app of about 1,900 files).
+  For each, the fix's test was checked to fail on the parent commit and pass with the fix.
+- **Tree:** the fix's parent commit, imported into a fresh repository with no history.
+- **Task:** a symptom-only bug report written from the commit message, naming no file or
+  function.
+- **Grading:** the fix's own tests, added only after the run. The agent never saw them.
+- **Agent:** Claude Code, headless, on Sonnet 5.5, with user settings, hooks and user MCP
+  servers excluded.
+- **Without Skyhook:** `.skyhook/`, the instruction block and the MCP entry removed, and
+  the `skyhook` command unavailable.
+- **With Skyhook:** `skyhook init --provider static` and `skyhook wire --agent claude`, so
+  the MCP server loads with `alwaysLoad` and the agent is told to call `route` first.
+- **Runs:** five a side for the six Elixir bugs and three a side for the three TypeScript
+  bugs, in shuffled order.
+
+| Bug | Repository | Runs a side | Median turns, without → with | Worst run, without → with | Fixed, without · with | Mean cost, without → with |
+| --- | --- | --- | --- | --- | --- | --- |
+| XDF maps filed one category off | tracqi-web | 3 | 11 → 8 | 13 → 10 | 3/3 · 3/3 | $0.22 → $0.26 |
+| blank definition fields empty the library | tracqi-web | 3 | 8 → 9 | 10 → 22 | 3/3 · 2/3 | $0.19 → $0.26 |
+| a stale read undoes a save | billfold-web | 3 | 5 → 8 | 5 → 8 | 2/3 · 3/3 | $0.11 → $0.12 |
+| `.test.mjs` files not seen as tests | skeleton-crew | 5 | 10 → 9 | 13 → 11 | 4/5 · 2/5 | $0.18 → $0.18 |
+| live-session re-adoption counted as a ghost recovery | skeleton-crew | 5 | 13 → 12 | 26 → 20 | 2/5 · 2/5 | $0.22 → $0.24 |
+| wip ref not passed to the invariant check | skeleton-crew | 5 | 9 → 10 | 16 → 18 | 5/5 · 5/5 | $0.18 → $0.20 |
+| stale base-ref override wins over newer commits | skeleton-crew | 5 | 9 → 14 | 17 → 16 | 5/5 · 5/5 | $0.19 → $0.23 |
+| transcript output shields a zombie forever | skeleton-crew | 5 | 14 → 16 | 17 → 21 | 1/5 · 0/5 | $0.25 → $0.31 |
+| a timeout approves a branch with no commits | skeleton-crew | 5 | 20 → 19 | 33 → 38 | 3/5 · 4/5 | $0.34 → $0.37 |
+
+| | Without Skyhook | With Skyhook |
+| --- | --- | --- |
+| Median turns | 10 | 11 |
+| Runs over 1.5× their bug's median turns | 4 of 39 | 9 of 39 |
+| Fixed, by the hidden test | 28 of 39 | 26 of 39 |
+| Search and read steps per run (mean) | 10.5 | 9.7 |
+| Cost per run (mean) | $0.21 | $0.25 |
+
+- **Turns: no difference.** Within each bug, runs with Skyhook took 1.08× the turns of
+  runs without (geometric mean; stratified permutation test, p = 0.34).
+- **Worst case: not tighter.** The narrowing of the first experiment did not reappear.
+- **Cost: about 14% higher** with Skyhook, $0.03 a run (p = 0.04): the route pack is read
+  and the exploration that follows is about the same.
+- **Correctness: no difference.**
+- **The route pack was usually right, and it did not matter.** The agent called `route`
+  first in 36 of 39 runs. The pack listed the file the real fix changed in its top five
+  in 29 of those 36 runs, and missed it for one bug every time. The agent then searched
+  and read about as much as without it.
+
+These bug reports use the code's own words ("zombie sweep", "ghost recovery",
+"base_ref_override"), so a search finds the right file in a step or two and the pack has
+little left to save. The first experiment's bug was chosen for a symptom far from its
+cause. Whether Skyhook saves turns on bugs like that is still open; on bugs like these, it
+does not.
+
 ## The honest takeaway
 
-Skyhook's measured value is not correctness, and not a headline token multiplier. It is
-**efficiency and predictability**: on the order of a quarter to a third less cost, roughly
-half the turns, and — most usefully — it clamps the worst-case exploration that otherwise
-makes agent cost unpredictable. Per task that is modest. Across many tasks, a consistent
-cost reduction plus a tighter variance is a real, defensible win, and it is one you can
-reproduce with the method above rather than take on faith.
+Skyhook's measured value is not correctness, and not a headline token multiplier. The
+first experiment suggested efficiency and predictability: a quarter to a third less cost,
+roughly half the turns, and a clamped worst case. The larger rerun found none of that.
+What holds up is narrower: the route pack usually names the right files (85% any-hit
+across nine repositories), and an agent wired with `alwaysLoad` reads it first. Turning
+that into fewer turns has not been shown on bugs whose reports name the code they touch.
 
-Caveats: both bugs were ultimately solvable by the baseline agent, so a bug the baseline
-genuinely cannot locate might still show a correctness benefit — these did not produce one.
-n is small (4 per side per bug); the effect is consistent but not precise. Results are for
-one agent and one model; a weaker model may lean on Skyhook more.
+Caveats: both experiments used one agent and one model, and Sonnet locates most of these
+bugs on its own within a few searches. A weaker model, a bug whose symptom does not name
+its cause, or a task that is not a bug fix may lean on Skyhook more. Neither experiment
+measured those.
