@@ -67,6 +67,43 @@ own unit tests. Agent: Claude Code on Sonnet.
 - **Adoption: reliable once connected.** With `alwaysLoad`, the agent called `route` first
   on every Skyhook run.
 
+## Does the route pack point at the right files?
+
+The agent runs above say what Skyhook changes for one bug. A cheaper check, which
+scales to many tasks and repositories, is whether the route pack names the files a
+real change touched.
+
+Replay a repository's history. For each of the 60 most recent commits on the default
+branch, give `skyhook route` the commit message as the task, with the repository as it
+stands today, and check the pack against the commit:
+
+- **Truth** is the non-test source files the commit modified (not added) that still
+  exist. Commits with none, or more than 10, are skipped, as are release, revert and
+  Skyhook/BurnPlan commits.
+- **Any-hit** is the share of commits where at least one of those files is among the
+  pack's likely edit targets (up to 20). **Top five** counts only the first five.
+- **Test listed** is the share of commits that modified a test where at least one of
+  those tests is among the pack's relevant tests.
+
+Results on nine production repositories, with the `implementation` profile:
+
+| Repository | Stack | Any-hit | Top five | Test listed |
+| --- | --- | --- | --- | --- |
+| Force-Server | Kotlin, Spring | 93% | 78% | 93% |
+| skeleton-crew | Elixir umbrella | 93% | 77% | 54% |
+| billfold-ios | Swift | 92% | 63% | 83% |
+| OBD2 (Android) | Kotlin, Android | 88% | 78% | 92% |
+| TrackLite | Kotlin, Android | 85% | 72% | 85% |
+| tracqi-ios | Swift | 85% | 75% | 82% |
+| billfold-web | TypeScript, Next.js | 80% | 47% | 64% |
+| tracqi-web | TypeScript, Next.js | 77% | 57% | 57% |
+| billfold (backend) | Kotlin, Spring | 75% | 58% | 93% |
+| **Mean** | | **85%** | **67%** | **78%** |
+
+This flatters the pack in one way: a commit message often names what it changed, which a
+real task description may not. It understates it in another: the agent needs a correct
+place to start, not every file the change touched.
+
 ## The honest takeaway
 
 Skyhook's measured value is not correctness, and not a headline token multiplier. It is

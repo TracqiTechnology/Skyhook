@@ -4,31 +4,65 @@
 
 # Skyhook
 
-Skyhook builds a small, readable map of a repository — backed by a tree-sitter
-**AST symbol + call graph** — and uses it to create task-specific route packs for
-coding agents, answer structural queries (callers, callees, blast radius), and
-serve those queries over MCP.
+**Saves tokens by keeping agents from getting lost.**
 
-It is not a vector database or full semantic index. It is a fast wayfinding
-layer backed with a structural graph. It helps agents know where to start reading, which docs and tests matter, which files an edit impacts, and what calls what. And it can do it without the
-agent grep-exploring the repo.
+A coding agent dropped into a large repository spends its first turns finding
+where to start. It greps for the symptom, opens files that turn out not to
+matter, and rereads them as its context grows. That exploration is where the
+tokens go, and it is the least predictable part of a session.
 
-A Skyhook route pack is a fraction of the size of reading the relevant files by hand (`skyhook bench` measures that ratio for your repo). For some tasks, Skyhook can reduce token usage by more than 25% and use about half the turns. This is achieved mostly by clamping the worst-case exploration without degrading the quality of the outputs.
+Skyhook hands the agent the starting point instead: the files a task most
+likely touches, the tests that cover them, the docs to read first, and what
+calls what.
 
-## The Problem
+- **About half the turns.** On a real concurrency bug in a ~594k-line
+  production monorepo, Claude Code averaged 15.5 turns with Skyhook against
+  30.25 without, and cost about 32% less.
+- **A tighter worst case.** Without Skyhook the same fix took anywhere from 10
+  to 65 turns. With it, every run took 13–18.
+- **A small first read.** On the same repository, the route pack is
+  3.4–4.6k tokens, 3.8–5.4× smaller than the files it points at.
+- **Usually the right files.** Replaying 60 recent commits in each of nine
+  production repositories, with the commit message as the task, a file the
+  commit changed was among the route pack's likely edit targets 85% of the
+  time, and in the top five 67%.
 
-Large repositories burn time and tokens before useful work starts. A new agent session often has to rediscover the same things:
+<img src="assets/skyhook-turns-variance.svg" alt="Dot plot of turns to fix per run. With Skyhook the four runs took 13, 15, 16 and 18 turns, average 15.5. Without Skyhook they took 10, 11, 35 and 65 turns, average 30.25." width="680">
 
-- where the main entrypoints are
-- which directories own which features or domains
-- where architecture docs, ADRs, C4 diagrams, and design notes live
-- which tests matter for a change
-- which files are likely edit targets for a bug, review, or implementation task
-- what local conventions are worth reading before touching code
+<img src="assets/skyhook-bench-reduction.svg" alt="Bar chart: on a real production monorepo, the route pack was 3.4–4.6k tokens against 14–18k to read the relevant files. That is 3.8× smaller on a bug task, 3.9× on a feature, and 5.4× on planning." width="680">
 
-Normal search helps after you know what to search for. A full index can help too, but it is heavier than many teams need and can still bury the starting point in too much detail. Skyhook is smaller than that. It produces a compact map that agents can read before they open a broad set of files.
+Skyhook does not make the fix more correct: both conditions fixed the bug
+every run. It changes how much the agent wanders on the way there. The agent
+figures are four runs per side on one model, so treat them as consistent
+rather than precise. The method and caveats are in
+[docs/benchmarking.md](docs/benchmarking.md).
 
-## How Skyhook Solves It
+## How It Works
+
+1. **Map the repository once.** `skyhook init` parses the source with
+   tree-sitter into a symbol and call graph (`.skyhook/graph.db`) and writes a
+   compact map: entrypoints, code areas, docs and tests.
+2. **Route each task.** Given a task, bug report or review note,
+   `skyhook route` ranks every file in the graph against the task's terms and
+   returns a route pack: the likely edit targets, the tests paired with them,
+   the docs to read first, and the call chains and blast radius around the
+   targets.
+3. **Answer structural questions from the graph.** Over MCP, the agent asks
+   who calls a symbol, what an edit impacts or whether a path exists, instead
+   of grepping and reading files to find out. Each result is sized to fit the
+   client's tool-result limit.
+4. **Stay current.** The graph follows the working tree and re-parses only the
+   files that changed, so a long-lived worktree does not drift.
+
+The tools only help if the agent reaches for them. `skyhook wire` registers
+the MCP server and tells the agent, in the instruction file it always reads,
+to call `route` before exploring.
+
+Skyhook is not a vector database or a semantic index, and it runs no service.
+Its output is files that an agent or a person can read, diff and commit.
+Static mode is deterministic and sends nothing to a model.
+
+## What Skyhook Writes
 
 `skyhook init` scans the repository and writes generated orientation artifacts under `.skyhook/`.
 
@@ -84,27 +118,6 @@ approximate. The graph is what lets `skyhook route` embed call chains and blast
 radius so agents stop guessing about what a change touches.
 
 Model usage is optional. With an OpenAI-compatible provider, Skyhook can produce better summaries. Without a key, static mode still produces deterministic output from filenames, docs, symbols, imports, tests, and repository structure.
-
-## Benchmarks
-
-Both charts come from a real ~594k-line, 24-module production monorepo.
-
-`skyhook bench` measures the artifact: a task-scoped route pack is a fraction
-of the tokens an agent would read to orient by hand.
-
-<img src="assets/skyhook-bench-reduction.svg" alt="Bar chart: on a real production monorepo, the route pack was 3.4–4.6k tokens against 14–18k to read the relevant files. That is 3.8× smaller on a bug task, 3.9× on a feature, and 5.4× on planning." width="680">
-
-What that buys a real agent is more modest. On a real, non-obvious concurrency
-bug, graded by the bug's own test, Skyhook did not change correctness; both
-conditions fixed it every run. It changed the variance. Baseline runs scattered
-from 10 to 65 turns, and with Skyhook they clustered between 13 and 18, which
-works out to roughly a quarter to a third cheaper on average.
-
-<img src="assets/skyhook-turns-variance.svg" alt="Dot plot of turns to fix per run. With Skyhook the four runs took 13, 15, 16 and 18 turns, average 15.5. Without Skyhook they took 10, 11, 35 and 65 turns, average 30.25." width="680">
-
-Four runs per side, Claude Code on Sonnet, so treat it as consistent rather
-than precise. The full methodology and caveats are in
-[docs/benchmarking.md](docs/benchmarking.md).
 
 ## Agent Setup
 
