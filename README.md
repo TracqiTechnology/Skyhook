@@ -4,7 +4,7 @@
 
 # Skyhook
 
-**Saves tokens by keeping agents from getting lost.**
+**Makes agents more efficient by keeping agents from getting lost.**
 
 A coding agent dropped into a large repository spends its first turns finding
 where to start. It greps for the symptom, opens files that turn out not to
