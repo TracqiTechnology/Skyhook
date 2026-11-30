@@ -120,7 +120,7 @@ Done means `.skyhook/INDEX.md` exists, `skyhook check` passes, `skyhook route
 --task "<a real task for this repo>"` names files that exist, and the skyhook
 MCP tools show up in the agent's toolset after a session restart.
 
-Work from the README at https://github.com/KalebKE/Skyhook and `skyhook --help`:
+Work from the README at https://github.com/TracqiTechnology/Skyhook and `skyhook --help`:
 
 1. Install it: `python3 -m pip install "skyhook-graph[mcp]"` (the MCP extra
    needs Python >= 3.10).
@@ -163,7 +163,7 @@ python3 -m pip install -e .
 From another repository or a remote runner:
 
 ```sh
-python3 -m pip install "git+https://github.com/KalebKE/Skyhook.git"
+python3 -m pip install "git+https://github.com/TracqiTechnology/Skyhook.git"
 ```
 
 Run without installing:
@@ -520,7 +520,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: python3 -m pip install "git+https://github.com/KalebKE/Skyhook.git"
+      - run: python3 -m pip install "git+https://github.com/TracqiTechnology/Skyhook.git"
       - run: skyhook check
 ```
 
