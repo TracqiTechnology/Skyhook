@@ -1,0 +1,491 @@
+"""What a working-tree change reaches: ``skyhook impact`` and the Stop hook.
+
+An agent that edits a function rarely looks at who calls it. Asking it to (in
+CLAUDE.md, in a tool description) did not work: across 39 benchmark runs no
+agent called ``callers_of`` or ``blast_radius`` once.
+
+:func:`diff_impact` maps ``git diff`` hunks to the innermost symbols they touch,
+walks callers inside the same file (a private helper is reached through its
+public callers), and reports the code in *other* files that reaches the change
+and the tests that exercise it. :func:`stop_hook` blocks a Claude Code session
+from finishing once when the change reaches tests and no test has run since
+the last edit, or when the tests that ran left out a listed test that names
+what changed.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_CALLER_LIMIT = 6
+_TEST_LIMIT = 4
+
+
+def diff_hunks(repo_root: Path, base: str = "HEAD") -> Dict[str, List[int]]:
+    """``{path: [changed line numbers in the working tree]}`` for tracked files.
+
+    A pure deletion marks the line after it, so the symbol it was cut from
+    still counts as changed.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--unified=0", "--no-color", "--no-ext-diff", base, "--"],
+            cwd=str(repo_root),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return {}
+    if result.returncode != 0:
+        return {}
+    out: Dict[str, List[int]] = {}
+    path: Optional[str] = None
+    for line in result.stdout.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            path = target[2:] if target.startswith("b/") else None
+            continue
+        match = _HUNK.match(line)
+        if match and path:
+            start = int(match.group(1))
+            count = int(match.group(2)) if match.group(2) is not None else 1
+            lines = list(range(start, start + count)) if count else [max(start, 1), start + 1]
+            out.setdefault(path, []).extend(lines)
+    return out
+
+
+def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[Path] = None) -> Dict[str, Any]:
+    """Changed symbols, the other files' code that reaches them, and the tests.
+
+    With ``root``, a changed constant or module attribute (``BLOCKING = ...``,
+    ``@blocking_kinds ~w(...)``) also changes the functions in its file that read
+    it: that is how its change reaches callers and their tests."""
+    from .route import _CONTAINERS, _rrf, _subject
+
+    changed: List[Dict[str, Any]] = []
+    defined: List[str] = []
+    for path, lines in hunks.items():
+        if not store.file_exists(path):
+            continue
+        symbols = store.symbols_at(path, lines, callable_first=True)
+        changed.extend(symbols)
+        if root is not None:
+            try:
+                readers, names = _readers(store, Path(root), path, lines, symbols, _CONTAINERS)
+            except (OSError, re.error, sqlite3.Error):
+                readers, names = [], []
+            changed.extend(readers)
+            defined.extend(names)
+    changed = [s for s in changed if not _is_test(store, s["path"])]
+    if not changed:
+        return {"changed": [], "callers": [], "tests": [], "naming": []}
+    # A line between functions (a comment, a module attribute) lands on the
+    # module or class. Every user of the module is not the change's reach: when
+    # a function in the same file changed too, that function speaks for it; a
+    # container changed on its own reaches only the tests that name it.
+    leaf_paths = {s["path"] for s in changed if (s["structuralKind"] or "") not in _CONTAINERS}
+    changed = [s for s in changed if (s["structuralKind"] or "") not in _CONTAINERS or s["path"] not in leaf_paths]
+    containers = [s["id"] for s in changed if (s["structuralKind"] or "") in _CONTAINERS]
+
+    changed_ids = [s["id"] for s in changed if s["id"] not in containers]
+    changed_paths = {s["path"] for s in changed}
+    # Inside the changed files, follow callers: a private helper's change reaches
+    # other files through the public functions that call it.
+    surface = list(changed_ids)
+    frontier = list(changed_ids)
+    for _ in range(3):
+        nxt = []
+        for edge in store.callers_of_ids(frontier):
+            caller = edge.get("callerId")
+            if caller and edge["path"] in changed_paths and not edge["isTest"] and caller not in surface:
+                surface.append(caller)
+                nxt.append(caller)
+        frontier = nxt
+        if not frontier:
+            break
+
+    names = store.symbol_rows(surface)
+    callers: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    test_hits: Dict[str, int] = {}
+    outside_ids: List[int] = []
+    for edge in store.callers_of_ids(surface):
+        if edge["isTest"]:
+            test_hits[edge["path"]] = test_hits.get(edge["path"], 0) + (3 if edge["target"] in changed_ids else 1)
+            continue
+        if edge["path"] in changed_paths:
+            continue
+        key = (edge["path"], edge.get("name") or "")
+        reaches = names.get(edge["target"], {}).get("name")
+        current = callers.get(key)
+        if current is None or (current["approximate"] and not edge["approximate"]):
+            callers[key] = {
+                "path": edge["path"],
+                "line": edge.get("line"),
+                "name": edge.get("name") or "(top level)",
+                "reaches": reaches,
+                "approximate": edge["approximate"],
+            }
+        if edge.get("callerId"):
+            outside_ids.append(edge["callerId"])
+    # One hop further, for tests that drive the change through an outside caller.
+    for edge in store.callers_of_ids(outside_ids[:200]):
+        if edge["isTest"]:
+            test_hits[edge["path"]] = test_hits.get(edge["path"], 0) + 1
+    for edge in store.callers_of_ids(containers):
+        if edge["isTest"]:
+            test_hits[edge["path"]] = test_hits.get(edge["path"], 0) + 1
+
+    by_edges = sorted(test_hits, key=lambda p: (-test_hits[p], p))
+    subjects = {_subject(p) for p in changed_paths}
+    paired = [p for p in store.test_files() if _subject(p) in subjects]
+    # Of the tests that reach the change, the ones that name what changed pin it.
+    naming = _naming(root, by_edges[:_NAMING_SCAN], [s["name"] for s in changed] + defined) if root is not None else []
+    tests = _rrf(naming, by_edges, paired)[:_TEST_LIMIT]
+    ranked_callers = sorted(callers.values(), key=lambda c: (c["approximate"], c["path"], c["line"] or 0))
+    shown: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for s in changed:
+        shown.setdefault((s["path"], s["name"]), {"path": s["path"], "name": s["name"], "lines": [s["startLine"], s["endLine"]]})
+    return {
+        "changed": list(shown.values()),
+        "callers": ranked_callers,
+        "tests": tests,
+        "naming": [test for test in naming if test in tests],  # listed tests that name what changed
+    }
+
+
+# A line that defines a value outside any function: an Elixir/Ruby module
+# attribute, or an assignment (``NAME = ``, ``export const name: T = ``).
+_DEFINES = re.compile(
+    r"^\s*(?:@([A-Za-z_]\w*)\b(?!\s*\()|(?:export\s+)?(?:(?:const|let|var|final|static|val|readonly|"
+    r"public|private|protected)\s+)*([A-Za-z_]\w*)\s*(?::[^=\n]*)?=(?![=>]))"
+)
+# Module attributes that annotate rather than hold data.
+_ANNOTATIONS = frozenset(
+    "doc moduledoc typedoc spec type typep opaque callback macrocallback impl behaviour derive "
+    "enforce_keys dialyzer compile deprecated since external_resource on_load before_compile after_compile".split()
+)
+_LOOKBACK = 12  # lines above a changed line searched for the definition it continues
+_NAMING_SCAN = 80  # reaching tests read for the names of what changed
+
+
+def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: Sequence[Mapping[str, Any]],
+             containers: frozenset) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """The functions in ``path`` that read a value defined on a changed line
+    outside every function, and the names of those values."""
+    text = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+    rows = store.conn.execute(
+        "SELECT s.id AS id, s.name AS name, s.structural_kind AS structuralKind, s.start_line AS startLine, "
+        "s.end_line AS endLine FROM symbols s JOIN files f ON s.file_id=f.id WHERE f.path=?",
+        (path,),
+    ).fetchall()
+    leaves = [dict(r) for r in rows if (r["structuralKind"] or "") not in containers]
+
+    def in_leaf(number: int) -> bool:
+        return any((s.get("startLine") or 0) <= number <= (s.get("endLine") or 0) for s in leaves)
+
+    names: Dict[str, bool] = {}  # name -> is a module attribute
+    for number in lines:
+        if not 1 <= number <= len(text) or in_leaf(number):
+            continue
+        for back in range(number, max(0, number - _LOOKBACK), -1):  # the definition this line continues
+            line = text[back - 1]
+            if back != number and (not line.strip() or in_leaf(back)):
+                break
+            match = _DEFINES.match(line)
+            if match:
+                attribute, name = match.group(1), match.group(2)
+                if attribute and attribute not in _ANNOTATIONS:
+                    names[attribute] = True
+                elif name and len(name) >= 3:
+                    names[name] = False
+                break
+    if not names:
+        return [], []
+    patterns = [re.compile((r"@" if attr else r"(?<![\w.])") + re.escape(name) + r"\b") for name, attr in names.items()]
+    taken = {s["id"] for s in symbols}
+    out: List[Dict[str, Any]] = []
+    for s in leaves:
+        if s["id"] in taken:
+            continue
+        body = "\n".join(text[(s.get("startLine") or 1) - 1 : s.get("endLine") or 0])
+        if any(p.search(body) for p in patterns):
+            out.append({
+                "id": s["id"], "name": s["name"], "path": path, "structuralKind": s.get("structuralKind"),
+                "startLine": s.get("startLine"), "endLine": s.get("endLine"),
+            })
+    return out, list(names)
+
+
+def _naming(root: Path, tests: Sequence[str], names: Sequence[str]) -> List[str]:
+    """``tests`` that mention one of ``names`` (a changed function, a changed
+    constant), most names first."""
+    wanted = [name for name in dict.fromkeys(names) if name and len(name.rstrip("?!")) >= 4]
+    if not wanted:
+        return []
+    patterns = [re.compile(r"(?<![\w.])" + re.escape(name) + (r"(?![\w?!])" if name[-1].isalnum() or name[-1] == "_" else "")) for name in wanted]
+    hits: Dict[str, int] = {}
+    for test in tests:
+        try:
+            text = (root / test).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        count = sum(1 for pattern in patterns if pattern.search(text))
+        if count:
+            hits[test] = count
+    return sorted(hits, key=lambda test: (-hits[test], tests.index(test)))
+
+
+def _is_test(store: Any, path: str) -> bool:
+    try:
+        row = store.conn.execute("SELECT is_test FROM files WHERE path=?", (path,)).fetchone()
+    except Exception:
+        return False
+    return bool(row and row[0])
+
+
+def render_impact(impact: Mapping[str, Any], callers: Optional[Sequence[Mapping[str, Any]]] = None,
+                  tests: Optional[Sequence[str]] = None) -> str:
+    """Plain text for a person or an agent. ``callers``/``tests`` narrow what is listed."""
+    callers = list(impact["callers"] if callers is None else callers)
+    tests = list(impact["tests"] if tests is None else tests)
+    changed = impact["changed"]
+    lines = ["You changed " + ", ".join(f"{c['name']} ({c['path']}:{c['lines'][0]})" for c in changed[:5])
+             + (f" and {len(changed) - 5} more" if len(changed) > 5 else "") + "."]
+    if callers:
+        lines.append("Code in other files that reaches it:")
+        for c in callers[:_CALLER_LIMIT]:
+            via = f" -> {c['reaches']}" if c.get("reaches") else ""
+            lines.append(f"  - {c['path']}:{c['line'] or '?'} {c['name']}{via}")
+        if len(callers) > _CALLER_LIMIT:
+            lines.append(f"  - and {len(callers) - _CALLER_LIMIT} more")
+    if tests:
+        lines.append("Tests that exercise it:")
+        lines.extend(f"  - {t}" for t in tests)
+    return "\n".join(lines)
+
+
+# --- Stop hook ------------------------------------------------------------------
+
+_RUNNERS = re.compile(
+    r"\b(mix test|npx vitest(?: run)?|vitest(?: run)?|npx jest|jest|pytest|python3? -m (?:pytest|unittest)|"
+    r"go test|cargo test|swift test|\./gradlew \S*test\S*|gradle \S*test\S*|(?:npm|pnpm|yarn)(?: run)? test)\b"
+)
+
+
+_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+# A shell command that writes a file in place (not a redirect of test output).
+_SHELL_EDIT = re.compile(r"\bsed\s+-i|\bperl\s+-\w*i|\.write\(|write_text\(|\bcat\s+>")
+
+
+def _test_runs(transcript_path: Optional[str]) -> Tuple[List[Tuple[Optional[float], str, int]], float]:
+    """Each test-runner command the agent ran as ``(when it came back, command,
+    order)``, and the order of the last edit the transcript shows (-1 if none).
+    ``when`` is epoch seconds from the tool result, None when the transcript
+    does not say; ``order`` counts tool calls."""
+    if not transcript_path:
+        return [], -1
+    runners: Dict[str, List[Any]] = {}
+    untimed: List[Tuple[str, int]] = []
+    seen: Dict[str, int] = {}
+    calls = 0
+    last_edit: float = -1
+    try:
+        handle = open(transcript_path, encoding="utf-8", errors="replace")
+    except OSError:
+        return [], -1
+    with handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            content = (entry.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    call = block.get("id")
+                    if call in seen:
+                        continue  # transcripts echo a tool_use later
+                    order = calls
+                    calls += 1
+                    if call:
+                        seen[call] = order
+                    command = (block.get("input") or {}).get("command")
+                    runs = isinstance(command, str) and bool(_RUNNERS.search(command))
+                    if block.get("name") in _EDIT_TOOLS or (isinstance(command, str) and _SHELL_EDIT.search(command)):
+                        last_edit = order - 0.5 if runs else order  # `write ...; mix test`: the edit comes first
+                    if runs:
+                        if call:
+                            runners[call] = [None, command, order]
+                        else:
+                            untimed.append((command, order))
+                elif block.get("type") == "tool_result" and block.get("tool_use_id") in runners:
+                    # The first copy stands: transcripts repeat a turn later as an
+                    # untimed `api-request-blob`.
+                    if runners[block["tool_use_id"]][0] is None:
+                        runners[block["tool_use_id"]][0] = _epoch(entry.get("timestamp"))
+    runs = [(when, command, order) for when, command, order in runners.values()]
+    return runs + [(None, command, order) for command, order in untimed], last_edit
+
+
+# Runner flags whose next word is a value, not a test path.
+_VALUE_FLAGS = frozenset(
+    "-k -m -t -p -c -n --only --exclude --include --seed --max-failures --maxfail --tb --testNamePattern "
+    "--reporter --project --config --dir --root --cov --junitxml".split()
+)
+_JS_RUNNER = re.compile(r"vitest|jest|npm|pnpm|yarn")
+# A file name a test runner picks up by default; a helper module beside the
+# tests (``__tests__/_matrix-helpers.ts``, ``tests/gate_cases.py``) is not one.
+_RUNNABLE = re.compile(
+    r"^test_.*\.py$|_test\.\w+$|_spec\.\w+$|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:Test|Tests|Spec)\.\w+$"
+)
+_PATH_RUNNER = re.compile(r"mix test|pytest|unittest|vitest|jest|npm|pnpm|yarn")
+
+
+def _runs_test(command: str, test: str, root: Path) -> bool:
+    """Whether ``command`` runs ``test`` (a repo-relative path): the whole suite,
+    the file, or a folder holding it. A vitest/jest word filters by path
+    substring. Runners that select by name (go, cargo, gradle) get the benefit of
+    the doubt."""
+    prefix = str(root).rstrip("/") + "/"
+    for part in re.split(r"&&|\|\||;|\|", command):
+        match = _RUNNERS.search(part)
+        if not match:
+            continue
+        runner = match.group(0)
+        if not _PATH_RUNNER.search(runner):
+            return True
+        words = re.split(r"\s\d?>|\s<", " " + part[match.end():])[0].split()
+        paths: List[str] = []
+        skip = False
+        for word in words:
+            word = word.strip("'\"")
+            if skip:
+                skip = False
+            elif word in _VALUE_FLAGS:
+                skip = True
+            elif word and not word.startswith(("-", "$")) and "=" not in word:
+                paths.append(word)
+        if not paths:
+            return True
+        for path in paths:
+            path = re.sub(r"(::.*|:\d+(?::\d+)?)$", "", path)
+            if path.startswith(prefix):
+                path = path[len(prefix):]
+            while path.startswith("./"):
+                path = path[2:]
+            path = path.rstrip("/")
+            if path in ("", ".") or "..." in path:
+                return True
+            if ("/" + test).endswith("/" + path) or ("/" + path + "/") in ("/" + test):
+                return True
+            if _JS_RUNNER.search(runner) and path in test:
+                return True
+            if "unittest" in runner and "/" not in path and not path.endswith(".py"):
+                module = test.rsplit(".", 1)[0].split("/")
+                dotted = path.split(".")  # tests.test_gate.GateTests.test_x: a module, then names in it
+                if any(module[-k:] == dotted[:k] for k in range(min(len(dotted), len(module)), 0, -1)):
+                    return True
+    return False
+
+
+def _epoch(stamp: Any) -> Optional[float]:
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _last_edit(root: Path, hunks: Mapping[str, Sequence[int]]) -> Optional[float]:
+    """When the newest changed file was last written."""
+    times = []
+    for path in hunks:
+        try:
+            times.append((root / path).stat().st_mtime)
+        except OSError:
+            continue
+    return max(times) if times else None
+
+
+def stop_hook(payload: Mapping[str, Any], open_store) -> Optional[Dict[str, str]]:
+    """The Stop hook decision for one stop: ``{"decision": "block", "reason": ...}``
+    when the diff reaches tests and no test has run since the last edit, or when
+    tests ran but none of them is a listed test that names what changed. Else
+    None. Blocks at most once per stop (``stop_hook_active``).
+
+    Otherwise any test run after the last edit counts: across 104 benchmark runs,
+    asking the agent to also run the tests Skyhook listed, or to read callers it
+    had not opened, cost a turn in most runs and changed a fix once. A listed test
+    that mentions the changed function or constant is different: it pins that
+    code, and runs that skipped it failed the fix's own tests (sc-blocking).
+    """
+    if payload.get("stop_hook_active"):
+        return None
+    cwd = Path(payload.get("cwd") or ".")
+    root = _git_root(cwd)
+    if root is None:
+        return None
+    hunks = diff_hunks(root)
+    if not hunks:
+        return None
+    runs, last_edit = _test_runs(payload.get("transcript_path"))
+    edited = _last_edit(root, hunks)
+    timed = [when for when, _, _ in runs if when is not None]
+    tested = bool(runs) and (not timed or edited is None or max(timed) >= edited - 1.0)
+    store = open_store(root)
+    if store is None:
+        return None
+    try:
+        impact = diff_impact(store, hunks, root)
+    finally:
+        store.close()
+    if not impact["changed"] or not impact["tests"]:
+        return None
+    if tested:
+        # After the last edit by the file's clock, or by the transcript's order:
+        # `git stash` / `git stash pop` around a comparison run rewrites the file
+        # without editing it.
+        since = [command for when, command, order in runs
+                 if when is None or edited is None or when >= edited - 1.0 or order > last_edit]
+        named = [test for test in impact.get("naming") or [] if _RUNNABLE.search(test.rsplit("/", 1)[-1])]
+        if not named or any(_runs_test(command, test, root) for command in since for test in named):
+            return None
+        reason = (
+            f"Skyhook impact check (runs once): you ran tests after your last edit, but not {named[0]}, "
+            "which names what you changed.\n"
+            + render_impact(impact)
+            + f"\nRun {named[0]} before finishing. If it cannot run here, say why in one line and finish."
+        )
+        return {"decision": "block", "reason": reason}
+    opening = "you changed this code after your last test run." if runs else "no test has run since you changed this code."
+    reason = (
+        f"Skyhook impact check (runs once): {opening}\n"
+        + render_impact(impact)
+        + "\nRun the tests that exercise it before finishing. If they cannot run here, say why in one line and finish."
+    )
+    return {"decision": "block", "reason": reason}
+
+
+def _git_root(path: Path) -> Optional[Path]:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=str(path), text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+    except OSError:
+        return None
+    top = result.stdout.strip()
+    return Path(top).resolve() if result.returncode == 0 and top else None

@@ -266,9 +266,49 @@ def _edge_label(edge: Mapping[str, Any]) -> str:
     return f"{edge.get('name')} ({edge['path']})" if edge.get("path") else str(edge.get("name"))
 
 
+#: Profiles whose route answers "where do I edit": they get the short pack.
+EDIT_PROFILES = frozenset({"implementation", "bug_hunt", "code_review", "technical_breakdown"})
+
+_EDIT_NOTE = (
+    "Ranked by the task's words in this repo's code, comments and names. Open startHere[0] first. "
+    "callers: code in other files that reaches it; check them if you change its behavior."
+)
+
+
+from .render import start_label  # noqa: E402  (shared with the prompt hook)
+
+
+def compact_edit_route(pack: Mapping[str, Any]) -> Dict[str, Any]:
+    """The short pack for an edit task: where to start (file, lines, symbols),
+    a few more files, the tests that reach it, and its callers elsewhere. No
+    docs lists, constraints or search terms: an agent with a starting point
+    reads the code next, not the map."""
+    start = list(pack.get("startHere") or [])
+    shown = {entry["path"] for entry in start}
+    at = pack.get("alsoLikelyAt") or {}
+    also = [path for path in pack.get("likelyEditTargets") or [] if path not in shown][:4]
+    out = {
+        "task": _clip(pack.get("task", ""), 300),
+        "profile": pack.get("profile"),
+        "startHere": [start_label(entry) for entry in start],
+        "alsoLikely": [f"{path}:{at[path][0]}-{at[path][1]}" if path in at else path for path in also],
+        "tests": list(pack.get("relevantTests") or [])[:5],
+        "callers": {key: list(value) for key, value in (pack.get("callers") or {}).items()},
+        "note": _EDIT_NOTE,
+    }
+    if pack.get("quoted"):
+        out["quoted"] = {str(q["text"]): list(q["at"]) for q in pack["quoted"]}
+    return out
+
+
 def compact_route(pack: Mapping[str, Any]) -> str:
-    """The route pack an MCP client receives: every likely edit target, the rest
-    capped, and nothing that does not help the agent choose where to work."""
+    """The route pack an MCP client receives. Edit profiles with a graph get
+    :func:`compact_edit_route`; planning profiles keep the map's docs and areas."""
+    if pack.get("profile") in EDIT_PROFILES and pack.get("startHere"):
+        out = compact_edit_route(pack)
+        shrinkable: List[Tuple[Dict[str, Any], str, int]] = [(out, "alsoLikely", 0), (out, "tests", 2)]
+        shrinkable += [(out["callers"], key, 1) for key in out["callers"]]
+        return _fit(out, shrinkable)
     out: Dict[str, Any] = {
         "profile": pack.get("profile"),
         "confidence": pack.get("confidence"),
@@ -325,8 +365,16 @@ def _tool(server):
         return server.tool()
 
 
-def build_server(store, map_data=None):
+#: The tools a client sees by default. Every tool's schema is in the agent's
+#: prompt on every turn, so the default set is the three an edit task uses.
+CORE_TOOLS = ("route", "callers_of", "impact")
+
+
+def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
     """Register the read-only graph tools on a FastMCP server. Returns the server.
+
+    ``tools`` is ``"core"`` (:data:`CORE_TOOLS`) or ``"all"`` (adds find_symbol,
+    search, symbols_in_file, callees_of, blast_radius, file_exists, graph_stats).
 
     ``map_data`` is the loaded ``.skyhook/map.json``; when present it enables the
     ``route`` tool (task -> orientation pack). When absent, ``route`` is still
@@ -345,15 +393,14 @@ def build_server(store, map_data=None):
         ) from exc
 
     server = FastMCP("skyhook")
+    core = _tool(server)
+    extra = _tool(server) if tools == "all" else (lambda fn: fn)
 
-    @_tool(server)
+    @core
     def route(task: str, profile: str = "implementation") -> str:
-        """Task -> orientation pack for a coding task. Call this FIRST, before
-        grepping to find where to work: it returns the likely edit targets (ranked,
-        best first), relevant tests, what to read first, call chains, and blast
-        radius, scoped to the task. `profile` is one of product_planning,
-        requirements_planning, technical_breakdown, implementation (default),
-        code_review, bug_hunt."""
+        """Where a coding task lands: file:lines and symbols to open first, tests
+        that reach them, and their callers in other files. Call it before
+        grepping. `task` is the request or bug report as given."""
         data = map_data
         if data is None:
             # The repo commits no map.json: use the map generated with the graph.
@@ -363,9 +410,9 @@ def build_server(store, map_data=None):
             return _dumps({"error": "no Skyhook map found; run `skyhook init` first to "
                                     "generate .skyhook/map.json, then retry route."})
         from .route import build_route
-        return compact_route(build_route(data, task, profile=profile, graph=store))
+        return compact_route(build_route(data, task, profile=profile, graph=store, repo_root=repo_root))
 
-    @_tool(server)
+    @extra
     def find_symbol(name: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
         """Find symbol definitions by exact name, bare (`total`) or qualified the
         way the code writes it (`Shop.Billing.Invoice.total`, `Invoice.total`).
@@ -376,7 +423,7 @@ def build_server(store, map_data=None):
         page, offset, _limit = _page(rows, limit, offset)
         return _paged_result({"name": name}, "results", [_symbol_brief(r, detail=detail) for r in page], len(rows), offset)
 
-    @_tool(server)
+    @extra
     def search(query: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
         """Search symbol names, shortest names first. A name matches when it
         contains every word of the query, in any order and any case, so
@@ -388,7 +435,7 @@ def build_server(store, map_data=None):
         page, offset, _limit = _page(rows, limit, offset)
         return _paged_result({"query": query}, "results", [_symbol_brief(r, detail=detail) for r in page], len(rows), offset)
 
-    @_tool(server)
+    @extra
     def symbols_in_file(path: str, limit: int = 200, offset: int = 0) -> str:
         """List the symbols defined in a file, in line order: name, kind, line
         (and scope). `total` is every symbol; when `truncated`, pass `nextOffset`
@@ -397,7 +444,7 @@ def build_server(store, map_data=None):
         page, offset, _limit = _page(rows, limit, offset)
         return _paged_result({"path": path}, "symbols", [_symbol_brief(r, with_path=False) for r in page], len(rows), offset)
 
-    @_tool(server)
+    @core
     def callers_of(name: str, strict: bool = False, limit: int = 40, offset: int = 0) -> str:
         """Symbols that call or use `name`, precise edges first. Prefer this over
         grepping for the name. A row with `"kind": "ref"` names the type (as a
@@ -425,7 +472,7 @@ def build_server(store, map_data=None):
             rows.append(row)
         return _paged_result({"symbol": name, "byResolution": grades}, "callers", rows, len(edges), offset)
 
-    @_tool(server)
+    @extra
     def callees_of(name: str, limit: int = 40, offset: int = 0) -> str:
         """Symbols/functions that `name` calls, precise edges first. Prefer this
         over reading the body to trace calls; edges carry the same `resolution`
@@ -445,7 +492,7 @@ def build_server(store, map_data=None):
             rows.append(row)
         return _paged_result({"symbol": name}, "callees", rows, len(edges), offset)
 
-    @_tool(server)
+    @extra
     def blast_radius(target: str, depth: int = 3, limit: int = 40) -> str:
         """Transitive reverse-call impact of a file or symbol. Ask this before a
         refactor instead of grepping for usages. Returns the impacted `files`,
@@ -480,15 +527,31 @@ def build_server(store, map_data=None):
         }
         return _fit(payload, [(payload, "files", 1)])
 
-    @_tool(server)
+    @extra
     def file_exists(path: str) -> str:
         """Whether a file path exists in the indexed graph."""
         return _dumps({"path": path, "exists": store.file_exists(path)})
 
-    @_tool(server)
+    @extra
     def graph_stats() -> str:
         """Coverage stats for the graph (files, symbols, calls, resolved %)."""
         return _dumps(store.stats())
+
+    @core
+    def impact() -> str:
+        """What your uncommitted change reaches: the functions it touches, code in
+        other files that calls them, and the tests that exercise them."""
+        if repo_root is None:
+            return _dumps({"error": "impact needs the repository root; start the server with --repo."})
+        from .impact import diff_hunks, diff_impact
+
+        result = diff_impact(store, diff_hunks(Path(repo_root)), Path(repo_root))
+        out = {
+            "changed": [f"{c['path']}:{c['lines'][0]} {c['name']}" for c in result["changed"]],
+            "callers": [f"{c['path']}:{c['line'] or '?'} {c['name']} -> {c['reaches']}" for c in result["callers"]],
+            "tests": result["tests"],
+        }
+        return _fit(out, [(out, "callers", 3), (out, "changed", 3)])
 
     return server
 
@@ -499,6 +562,7 @@ def serve(
     refresh_interval: Optional[float] = None,
     repo_root: Path | None = None,
     max_result_chars: Optional[int] = None,
+    tools: str = "core",
 ) -> None:
     """Run a stdio MCP server over the graph. Blocks until closed.
 
@@ -526,6 +590,6 @@ def serve(
             map_data = load_map(repo_root, out_dir) if repo_root is not None else load_existing_map(out_dir)
         except Exception:
             map_data = None
-    server = build_server(store, map_data=map_data)  # raises McpUnavailable before any build work
+    server = build_server(store, map_data=map_data, repo_root=repo_root, tools=tools)  # raises McpUnavailable before any build work
     store.start()
     server.run()

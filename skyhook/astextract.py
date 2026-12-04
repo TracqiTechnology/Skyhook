@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from typing import Dict, List, Optional
 
-from . import grammars
+from . import grammars, terms
 
 # Skyhook language string -> query subdirectory name.
 _LANG_DIR: Dict[str, str] = {
@@ -118,6 +118,9 @@ class FileAST:
     calls: List[CallSite] = field(default_factory=list)
     imports: List[ImportRef] = field(default_factory=list)
     package: Optional[str] = None  # declared package/namespace (kotlin/java/go)
+    # Ranking units: (index into ``defs`` or None for top-level lines, term counts,
+    # token count). See :mod:`skyhook.terms`.
+    units: List[tuple] = field(default_factory=list)
     had_error: bool = False
     parsed: bool = False  # True when tree-sitter actually ran
 
@@ -330,5 +333,11 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
                 count += 1
             if count >= _REFS_CAP:
                 break
+
+    # --- words, for ranking where a task lands (see skyhook.terms) ---
+    try:
+        result.units = terms.unit_terms(source.decode("utf-8", "replace"), result.defs)
+    except Exception:
+        result.units = []
 
     return result

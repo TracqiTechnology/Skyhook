@@ -76,7 +76,7 @@ class McpResultBudgetTests(unittest.TestCase):
         environ = {k: v for k, v in os.environ.items() if k not in ("MAX_MCP_OUTPUT_TOKENS", "SKYHOOK_MCP_MAX_CHARS")}
         environ.update(env or {"MAX_MCP_OUTPUT_TOKENS": "5000"})
         with patch.dict(os.environ, environ, clear=True):
-            server = build_server(self.store, map_data=map_data)
+            server = build_server(self.store, map_data=map_data, tools="all")
 
             async def run():
                 res = await server.call_tool(tool, arguments)
@@ -128,45 +128,56 @@ class McpResultBudgetTests(unittest.TestCase):
         self.assertLessEqual(len(text), 2400)
         self.assertTrue(json.loads(text)["truncated"])
 
-    def test_route_pack_fits_the_cap_and_keeps_every_edit_target(self):
-        symbols = [
-            {"name": f"handle_sync_state_{i}_0", "kind": "service", "path": f"src/handlers/sync_state_handler_{i:03d}.py", "areaId": "src"}
-            for i in range(120)
-        ]
-        map_data = {
-            "codeAreas": [
-                {
-                    "id": "src",
-                    "name": "src",
-                    "purpose": "Sync handlers.",
-                    "paths": ["src"],
-                    "entrypoints": [s["path"] for s in symbols[:8]],
-                    "relatedDocs": [f"docs/sync/design-{i}.md" for i in range(12)],
-                    "relevantTests": [f"tests/handlers/test_sync_state_handler_{i:03d}.py" for i in range(20)],
-                    "changeRules": ["Read related docs before changing this area."] * 1,
-                    "evidence": [{"kind": "path", "path": s["path"], "reason": "Area path"} for s in symbols[:20]],
-                }
-            ],
-            "docs": [
-                {"path": f"docs/sync/design-{i}.md", "kind": "design", "title": f"Sync state design {i}", "summary": "sync state " * 20}
-                for i in range(40)
-            ],
-            "architecture": [
-                {"name": f"Sync state architecture {i}", "kind": "architecture", "paths": [f"docs/architecture/sync-state-{i}.md"], "summary": "sync state"}
-                for i in range(25)
-            ],
-            "symbols": symbols,
-            "tests": [{"path": f"tests/handlers/test_sync_state_handler_{i:03d}.py", "targetHints": ["sync_state"]} for i in range(120)],
-            "orientation": {"agentStartHere": ["AGENTS.md", "CLAUDE.md"], "knownGotchas": ["Static map."]},
-        }
+    def test_route_pack_fits_the_cap_and_keeps_every_start_entry(self):
         task = "Fix record_sync_state so the sync state handlers stop dropping payloads. " + ("Background detail. " * 1200)
-        text = self._call("route", {"task": task}, map_data=map_data)
+        text = self._call("route", {"task": task, "profile": "bug_hunt"}, map_data=_MAP_DATA)
         self.assertLessEqual(len(text), ACCEPTED_CHARS_AT_5000_TOKENS, f"route returned {len(text)} chars")
         pack = json.loads(text)
-        self.assertEqual(len(pack["likelyEditTargets"]), 20)
-        self.assertEqual(pack["likelyEditTargets"][0], "src/core/sync_state.py")
         self.assertLess(len(pack["task"]), 600)
+        self.assertTrue(pack["startHere"][0].startswith("src/core/sync_state.py:1-2 record_sync_state"), pack["startHere"])
 
+    def test_edit_route_is_small_and_drops_the_map_boilerplate(self):
+        text = self._call("route", {"task": "record_sync_state drops payloads", "profile": "bug_hunt"}, map_data=_MAP_DATA)
+        pack = json.loads(text)
+        self.assertLessEqual(len(text), 2000, text)
+        for key in ("readFirst", "architecture", "constraints", "searchTerms", "profileGuidance", "likelyEditTargets"):
+            self.assertNotIn(key, pack)
+        self.assertIn("tests", pack)
+        # record_sync_state is called from 120 handler modules: the pack names some.
+        callers = pack["callers"]["src/core/sync_state.py:1-2"]
+        self.assertTrue(callers and all(c.startswith("src/handlers/") for c in callers), callers)
+
+
+_SYMBOLS = [
+    {"name": f"handle_sync_state_{i}_0", "kind": "service", "path": f"src/handlers/sync_state_handler_{i:03d}.py", "areaId": "src"}
+    for i in range(120)
+]
+_MAP_DATA = {
+    "codeAreas": [
+        {
+            "id": "src",
+            "name": "src",
+            "purpose": "Sync handlers.",
+            "paths": ["src"],
+            "entrypoints": [s["path"] for s in _SYMBOLS[:8]],
+            "relatedDocs": [f"docs/sync/design-{i}.md" for i in range(12)],
+            "relevantTests": [f"tests/handlers/test_sync_state_handler_{i:03d}.py" for i in range(20)],
+            "changeRules": ["Read related docs before changing this area."],
+            "evidence": [{"kind": "path", "path": s["path"], "reason": "Area path"} for s in _SYMBOLS[:20]],
+        }
+    ],
+    "docs": [
+        {"path": f"docs/sync/design-{i}.md", "kind": "design", "title": f"Sync state design {i}", "summary": "sync state " * 20}
+        for i in range(40)
+    ],
+    "architecture": [
+        {"name": f"Sync state architecture {i}", "kind": "architecture", "paths": [f"docs/architecture/sync-state-{i}.md"], "summary": "sync state"}
+        for i in range(25)
+    ],
+    "symbols": _SYMBOLS,
+    "tests": [{"path": f"tests/handlers/test_sync_state_handler_{i:03d}.py", "targetHints": ["sync_state"]} for i in range(120)],
+    "orientation": {"agentStartHere": ["AGENTS.md", "CLAUDE.md"], "knownGotchas": ["Static map."]},
+}
 
 if __name__ == "__main__":
     unittest.main()

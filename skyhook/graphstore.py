@@ -17,15 +17,19 @@ import hashlib
 import json
 import sqlite3
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
+
+# Kinds that hold other symbols rather than run: a change inside one of them is
+# attributed to the callable around it.
+CONTAINER_KINDS = frozenset(TYPE_KINDS) | {"impl", "trait"}
 
 # Resolution stages the resolver considers precise (vs heuristic "global").
 PRECISE_STAGES = frozenset({"same_file", "qualified", "imported", "same_package"})
@@ -75,6 +79,19 @@ CREATE TABLE IF NOT EXISTS call_candidates (
     rank INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS file_stats (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER);
+CREATE TABLE IF NOT EXISTS term_units (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+    length INTEGER NOT NULL,
+    start_line INTEGER,
+    end_line INTEGER
+);
+CREATE TABLE IF NOT EXISTS terms (
+    unit_id INTEGER NOT NULL REFERENCES term_units(id) ON DELETE CASCADE,
+    term TEXT NOT NULL,
+    tf INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
 CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls(callee_name);
@@ -82,9 +99,16 @@ CREATE INDEX IF NOT EXISTS idx_calls_resolved ON calls(resolved_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_calls_src ON calls(src_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_calls_resolution ON calls(resolution);
 CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
+CREATE INDEX IF NOT EXISTS idx_term_units_file ON term_units(file_id);
+CREATE INDEX IF NOT EXISTS idx_term_units_symbol ON term_units(symbol_id);
+CREATE INDEX IF NOT EXISTS idx_calls_src_file ON calls(src_file_id);
+CREATE INDEX IF NOT EXISTS idx_call_candidates_call ON call_candidates(call_id);
+CREATE INDEX IF NOT EXISTS idx_call_candidates_symbol ON call_candidates(symbol_id);
+CREATE INDEX IF NOT EXISTS idx_terms_term ON terms(term);
+CREATE INDEX IF NOT EXISTS idx_terms_unit ON terms(unit_id);
 """
 
-_TABLES = ("call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
+_TABLES = ("terms", "term_units", "call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
 
 
 def _symbol_uid(path: str, structural_kind: str, scope: Optional[str], name: str, occ: int) -> str:
@@ -240,6 +264,7 @@ class GraphStore:
 
         # Symbols (stable uid; occurrence index disambiguates collisions).
         name_to_id: Dict[str, int] = {}
+        def_ids: List[int] = []
         occ: Dict[tuple, int] = {}
         for d in fa.defs:
             key = (d.structural_kind, d.scope, d.name)
@@ -258,7 +283,22 @@ class GraphStore:
                 "SELECT id FROM symbols WHERE symbol_uid=?", (uid,)
             ).fetchone()["id"]
             name_to_id.setdefault(d.name, sid)
+            def_ids.append(sid)
             summary["symbols"] += 1
+
+        # Ranking units: each symbol's own lines with the comment above it, and
+        # runs of a container's (or the file's) own lines (see terms.unit_terms).
+        for index, counts, length, first, last in getattr(fa, "units", None) or ():
+            symbol_id = def_ids[index] if index is not None and index < len(def_ids) else None
+            ucur = self.conn.execute(
+                "INSERT INTO term_units(file_id, symbol_id, length, start_line, end_line) VALUES(?,?,?,?,?)",
+                (file_id, symbol_id, length, first, last),
+            )
+            unit_id = ucur.lastrowid
+            self.conn.executemany(
+                "INSERT INTO terms(unit_id, term, tf) VALUES(?,?,?)",
+                [(unit_id, term, tf) for term, tf in counts.items()],
+            )
 
         # Imports.
         for imp in fa.imports:
@@ -635,6 +675,165 @@ class GraphStore:
             "resolutionSummary": {"preciseEdges": precise_edges, "heuristicEdges": heuristic_edges},
         }
 
+    # ------------------------------------------------------- ranking units + impact
+
+    def unit_stats(self) -> Tuple[int, float]:
+        """``(number of ranking units, their average token count)``."""
+        try:
+            row = self.conn.execute("SELECT COUNT(*) AS n, AVG(length) AS avg FROM term_units").fetchone()
+        except sqlite3.OperationalError:  # a db written before term_units existed
+            return 0, 0.0
+        return int(row["n"] or 0), float(row["avg"] or 0.0)
+
+    def term_postings(self, terms: Sequence[str]) -> Tuple[Dict[str, List[Tuple[int, int]]], Dict[int, int]]:
+        """``({term: [(unit id, tf)]}, {unit id: length})`` for the terms that occur."""
+        postings: Dict[str, List[Tuple[int, int]]] = {}
+        lengths: Dict[int, int] = {}
+        for term in terms:
+            rows = self.conn.execute(
+                "SELECT t.unit_id AS unit, t.tf AS tf, u.length AS length "
+                "FROM terms t JOIN term_units u ON u.id=t.unit_id WHERE t.term=?",
+                (term,),
+            ).fetchall()
+            if rows:
+                postings[term] = [(r["unit"], r["tf"]) for r in rows]
+                for r in rows:
+                    lengths[r["unit"]] = r["length"]
+        return postings, lengths
+
+    def source_file_lengths(self) -> Dict[int, int]:
+        """``{file id: token count}`` for every non-test file with ranking units."""
+        return {
+            r["file_id"]: r["n"]
+            for r in self.conn.execute(
+                "SELECT u.file_id AS file_id, SUM(u.length) AS n FROM term_units u JOIN files f ON f.id=u.file_id "
+                "WHERE f.is_test=0 GROUP BY u.file_id"
+            )
+        }
+
+    def unit_rows(self, unit_ids: Iterable[int]) -> Dict[int, Dict]:
+        """Where each ranking unit is: path, whether it is a test, and its symbol."""
+        ids = list(dict.fromkeys(unit_ids))
+        out: Dict[int, Dict] = {}
+        for chunk in _chunks(ids):
+            ph = ",".join("?" * len(chunk))
+            for r in self.conn.execute(
+                "SELECT u.id AS id, u.file_id AS file_id, f.path AS path, f.is_test AS is_test, "
+                "s.id AS symbol_id, s.name AS name, s.structural_kind AS structural_kind, "
+                "s.start_line AS start_line, s.end_line AS end_line, u.start_line AS unit_start, u.end_line AS unit_end "
+                "FROM term_units u JOIN files f ON u.file_id=f.id LEFT JOIN symbols s ON u.symbol_id=s.id "
+                f"WHERE u.id IN ({ph})",
+                chunk,
+            ):
+                out[r["id"]] = {
+                    "path": r["path"],
+                    "fileId": r["file_id"],
+                    "isTest": bool(r["is_test"]),
+                    "symbolId": r["symbol_id"],
+                    "name": r["name"],
+                    "structuralKind": r["structural_kind"],
+                    "startLine": r["start_line"],
+                    "endLine": r["end_line"],
+                    "unitStart": r["unit_start"],
+                    "unitEnd": r["unit_end"],
+                }
+        return out
+
+    def symbols_at(self, path: str, lines: Iterable[int], callable_first: bool = False) -> List[Dict]:
+        """The symbol around each of ``lines`` in ``path``, each once, in line order.
+
+        The innermost one by default. With ``callable_first``, the outermost
+        symbol that is not a type or module (the function other code calls, not
+        a closure or local inside it), falling back to the innermost type."""
+        rows = self.conn.execute(
+            "SELECT s.id AS id, s.name AS name, s.structural_kind AS structural_kind, "
+            "s.start_line AS start_line, s.end_line AS end_line "
+            "FROM symbols s JOIN files f ON s.file_id=f.id WHERE f.path=?",
+            (path,),
+        ).fetchall()
+        found: Dict[int, Dict] = {}
+        for line in lines:
+            around = [
+                r for r in rows
+                if r["start_line"] is not None and r["end_line"] is not None and r["start_line"] <= line <= r["end_line"]
+            ]
+            if not around:
+                continue
+            around.sort(key=lambda r: r["end_line"] - r["start_line"])
+            best = around[0]
+            if callable_first:
+                callables = [r for r in around if (r["structural_kind"] or "") not in CONTAINER_KINDS]
+                if callables:
+                    best = callables[-1]
+            if best is not None and best["id"] not in found:
+                found[best["id"]] = {
+                    "id": best["id"],
+                    "name": best["name"],
+                    "path": path,
+                    "structuralKind": best["structural_kind"],
+                    "startLine": best["start_line"],
+                    "endLine": best["end_line"],
+                }
+        return sorted(found.values(), key=lambda item: item["startLine"])
+
+    def symbol_rows(self, ids: Iterable[int]) -> Dict[int, Dict]:
+        """``{symbol id: name, path, kind, lines}``."""
+        out: Dict[int, Dict] = {}
+        for chunk in _chunks(list(dict.fromkeys(ids))):
+            ph = ",".join("?" * len(chunk))
+            for r in self.conn.execute(
+                "SELECT s.id AS id, s.name AS name, s.structural_kind AS structural_kind, s.start_line AS start_line, "
+                f"s.end_line AS end_line, f.path AS path, f.is_test AS is_test FROM symbols s JOIN files f ON s.file_id=f.id "
+                f"WHERE s.id IN ({ph})",
+                chunk,
+            ):
+                out[r["id"]] = {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "path": r["path"],
+                    "isTest": bool(r["is_test"]),
+                    "structuralKind": r["structural_kind"],
+                    "startLine": r["start_line"],
+                    "endLine": r["end_line"],
+                }
+        return out
+
+    def callers_of_ids(self, ids: Iterable[int]) -> List[Dict]:
+        """Resolved call/reference edges into the symbols ``ids``.
+
+        Unlike :meth:`callers_of`, which takes a name and so matches every
+        ``handle_info`` in the repo, this follows the edges of these exact symbols.
+        Candidate (name-only) matches are left out. A call outside any symbol
+        reports ``callerId`` None.
+        """
+        out: List[Dict] = []
+        for chunk in _chunks(list(dict.fromkeys(ids))):
+            ph = ",".join("?" * len(chunk))
+            for r in self.conn.execute(
+                "SELECT c.resolved_symbol_id AS target, c.src_symbol_id AS caller_id, s.name AS name, "
+                "f.path AS path, f.is_test AS is_test, c.line AS line, c.resolution AS resolution, c.kind AS kind "
+                "FROM calls c JOIN files f ON c.src_file_id=f.id LEFT JOIN symbols s ON c.src_symbol_id=s.id "
+                f"WHERE c.resolved_symbol_id IN ({ph})",
+                chunk,
+            ):
+                out.append(
+                    {
+                        "target": r["target"],
+                        "callerId": r["caller_id"],
+                        "name": r["name"],
+                        "path": r["path"],
+                        "isTest": bool(r["is_test"]),
+                        "line": r["line"],
+                        "resolution": r["resolution"],
+                        "approximate": r["resolution"] not in PRECISE_STAGES,
+                        "kind": r["kind"] or "call",
+                    }
+                )
+        return out
+
+    def test_files(self) -> List[str]:
+        return [r["path"] for r in self.conn.execute("SELECT path FROM files WHERE is_test=1 ORDER BY path")]
+
     @staticmethod
     def _symbol_row(row: sqlite3.Row) -> Dict:
         data = {
@@ -746,3 +945,9 @@ def build_graph(
         store.export_json(db_path.with_suffix(".json"))
     store.close()
     return summary
+
+
+def _chunks(items: List, size: int = 500):
+    """``items`` in slices small enough for SQLite's bound-parameter limit."""
+    for start in range(0, len(items), size):
+        yield items[start : start + size]

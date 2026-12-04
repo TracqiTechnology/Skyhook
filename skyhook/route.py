@@ -4,7 +4,10 @@ import hashlib
 import math
 import re
 import weakref
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+
+from . import terms as _terms_mod
 
 
 STOP_WORDS = {
@@ -158,7 +161,7 @@ def normalize_profile(profile: str | None) -> str:
 
 
 def build_route(
-    data: Mapping[str, Any], task: str, profile: str | None = None, graph: Any = None
+    data: Mapping[str, Any], task: str, profile: str | None = None, graph: Any = None, repo_root: Any = None
 ) -> Dict[str, Any]:
     cleaned_task = task.strip()
     if not cleaned_task:
@@ -182,8 +185,19 @@ def build_route(
     # With a graph, rank every indexed file. map.json keeps only the first 1,000
     # symbols in path order, so the map alone cannot see most of a large repo.
     ranked_files = _rank_graph_files(graph, cleaned_task) if graph is not None else None
+    code = None
+    if graph is not None and profile_cfg["includeEdits"]:
+        try:
+            code = _rank_code(graph, cleaned_task, repo_root)
+            parts = task_parts(cleaned_task)
+            if code is not None and parts:
+                code = _merge_parts(code, [_rank_code(graph, part, repo_root) for part in parts])
+        except Exception:
+            code = None
     if not profile_cfg["includeEdits"]:
         likely_edits = []
+    elif code is not None and code["files"]:
+        likely_edits = list(code["files"])
     elif ranked_files is not None:
         likely_edits = [path for path, _names in ranked_files]
     else:
@@ -194,6 +208,12 @@ def build_route(
         # old as its last commit. Prefer tests the graph can tie to this route.
         from_graph = _graph_tests(graph, cleaned_task, likely_edits or [p for p, _n in ranked_files or []]) if graph is not None else None
         relevant_tests = from_graph or _relevant_tests(top_areas, tests, top_area_ids)
+        if code is not None:
+            try:
+                reaching = _tests_for(graph, code, _start_symbol_ids(code), likely_edits)
+            except Exception:
+                reaching = []
+            relevant_tests = _unique(reaching + relevant_tests)
     architecture = _architecture_paths(top_areas, arch)
     constraints = _constraints(data, top_areas)
     evidence = _evidence(top_areas, docs, arch, symbols, tests)
@@ -216,6 +236,28 @@ def build_route(
         "searchTerms": search_terms[:16],
         "evidence": evidence[:30],
     }
+    if code is not None and code["startHere"]:
+        route["startHere"] = code["startHere"]
+        shown = {entry["path"] for entry in code["startHere"]}
+        also_at = code.get("alsoAt") or {}
+        also = {path: also_at[path] for path in likely_edits if path not in shown and path in also_at}
+        if also:
+            route["alsoLikelyAt"] = dict(list(also.items())[:_ALSO_FILES])
+        try:
+            callers = _external_callers(graph, code)
+        except Exception:
+            callers = {}
+        if callers:
+            route["callers"] = callers
+    if repo_root is not None and profile_cfg["includeEdits"]:
+        from .quoted import find_quoted
+
+        try:
+            quoted = find_quoted(Path(repo_root), cleaned_task)
+        except Exception:
+            quoted = []
+        if quoted:
+            route["quoted"] = quoted
     if graph is not None:
         try:
             st = graph.stats()
@@ -383,6 +425,423 @@ def _graph_tests(graph: Any, task: str, targets: Sequence[str]) -> Optional[List
         paired.extend(by_subject.get(_subject(target), []))
     ranked = [path for path, _names in indexes[1].rank(task)]
     return _unique(paired + ranked) or None
+
+
+# Structural kinds that contain other symbols. Their own lines are module
+# attributes, fields and top-level statements, so they are shown as a window of
+# the lines that matched rather than as the whole (file-sized) symbol.
+_CONTAINERS = _terms_mod.CONTAINERS
+_RRF_K = 3
+_START_FILES = 3
+_START_PER_FILE = 2
+_ALSO_FILES = 3  # files after the starts that the brief names with a line range
+_WINDOW = 24
+_REGION_GAP = 30
+_REGION_SPAN = 160
+
+
+def _rrf(*rankings: Sequence[str], k: int = _RRF_K) -> List[str]:
+    """Reciprocal-rank fusion: a file ranked high by either signal rises."""
+    scores: Dict[str, float] = {}
+    for ranking in rankings:
+        for index, item in enumerate(ranking):
+            scores[item] = scores.get(item, 0.0) + 1.0 / (k + index)
+    return sorted(scores, key=lambda item: (-scores[item], item))
+
+
+def _rank_code(graph: Any, task: str, repo_root: Any = None) -> Optional[Dict[str, Any]]:
+    """``_rank_text`` over the whole task, with the starts its sentences agree on.
+
+    As one bag of words, a report's rarest words win, and those are usually the
+    incident's (who parked where, for how long), not the cause's. Ranked alone,
+    the sentence that states the cause lands on the code it names."""
+    whole = _rank_text(graph, task, repo_root)
+    if whole is None or task_parts(task):
+        return whole
+    sentences = task_sentences(task)
+    if len(sentences) < _MIN_SENTENCES:
+        return whole
+    return _fuse_sentences(whole, [_rank_text(graph, sentence, repo_root) for sentence in sentences])
+
+
+def _rank_text(graph: Any, task: str, repo_root: Any = None) -> Optional[Dict[str, Any]]:
+    """Where a task lands, from the words in the code and the names of things.
+
+    Files are ranked by fusing BM25 over each file's code (string literals,
+    comments, atoms and names, which is where a bug report's words live) with
+    the whole-term path and symbol-name index. Inside the top files, the units
+    (a function's own lines, or the lines a container holds directly) that
+    best match the task become ``startHere`` entries with a line range.
+
+    None when the graph has no term index (a db built before it existed).
+    """
+    from . import terms as _terms
+
+    if not hasattr(graph, "term_postings"):
+        return None
+    try:
+        total_units, avg_units = graph.unit_stats()
+    except Exception:
+        return None
+    query = _terms.query_terms(task)
+    if not total_units or not query:
+        return None
+    postings, lengths = graph.term_postings(query)
+    unit_scores, matched, idf = _terms.bm25(query, postings, lengths, total_units, avg_units)
+    rows = graph.unit_rows(unit_scores)
+
+    # File-level BM25 over source files: a bug report has several facets, and a
+    # file that holds all of them beats a one-line function that holds one.
+    file_postings: Dict[str, Dict[int, int]] = {}
+    file_path: Dict[int, str] = {}
+    for term, posting in postings.items():
+        per_file = file_postings.setdefault(term, {})
+        for unit, tf in posting:
+            row = rows.get(unit)
+            if row is None or row["isTest"]:
+                continue
+            per_file[row["fileId"]] = per_file.get(row["fileId"], 0) + tf
+            file_path[row["fileId"]] = row["path"]
+    file_len = graph.source_file_lengths()
+    avg_file = (sum(file_len.values()) / len(file_len)) if file_len else 1.0
+    file_scores, _m, _i = _terms.bm25(
+        query, {t: list(p.items()) for t, p in file_postings.items()}, file_len, max(len(file_len), 1), avg_file
+    )
+    by_code = [file_path[f] for f in sorted(file_scores, key=lambda f: (-file_scores[f], file_path[f]))][:200]
+    by_name = [path for path, _names in (_rank_graph_files(graph, task) or [])]
+    files = _rrf(by_code, by_name)[:20]
+
+    # A symbol the task names outright (`record_sync_state`, `useMatchPreview`)
+    # is where it starts, however many callers repeat the name.
+    named = _named_symbols(graph, task)
+    if named:
+        files = _unique([row["path"] for row in named] + files)[:20]
+        top = max(unit_scores.values(), default=0.0)
+        named_keys = {(row["path"], row["name"]) for row in named}
+        for unit, row in rows.items():
+            if (row["path"], row["name"]) in named_keys:
+                unit_scores[unit] = unit_scores.get(unit, 0.0) + top + 1.0
+
+    by_file: Dict[str, List[int]] = {}
+    for unit, row in rows.items():
+        if not row["isTest"] and unit_scores.get(unit, 0) > 0:
+            by_file.setdefault(row["path"], []).append(unit)
+
+    def ranked_terms(units: Sequence[int]) -> List[str]:
+        found = {term for unit in units for term in matched.get(unit, [])}
+        return sorted(found, key=lambda term: -idf.get(term, 0.0))[:5]
+
+    def file_regions(path: str) -> List[Dict[str, Any]]:
+        units = sorted(by_file.get(path, []), key=lambda u: -unit_scores[u])
+        leaves = [u for u in units if rows[u]["symbolId"] and (rows[u]["structuralKind"] or "") not in _CONTAINERS]
+        regions = _regions(leaves[:8], rows, unit_scores)
+        # A container's own lines (module attributes, top-level code) earn a
+        # region only when they outscore every function in the file.
+        if units and units[0] not in leaves and (not regions or unit_scores[units[0]] > regions[0]["score"]):
+            row = rows[units[0]]
+            window = _hit_window(graph, repo_root, path, row, set(matched.get(units[0], [])), idf)
+            regions.insert(0, {"units": [units[0]], "lines": window, "score": unit_scores[units[0]]})
+        return regions
+
+    start: List[Dict[str, Any]] = []
+    start_ids: List[List[int]] = []
+    # The files after the starts, with the lines of their best region.
+    also_at: Dict[str, List[int]] = {}
+    for path in files[_START_FILES : _START_FILES + _ALSO_FILES]:
+        regions = file_regions(path)
+        if regions and regions[0].get("lines"):
+            also_at[path] = list(regions[0]["lines"])
+    for rank, path in enumerate(files[:_START_FILES]):
+        regions = file_regions(path)
+        if regions and regions[0].get("lines"):
+            also_at[path] = list(regions[0]["lines"])  # in case parts reorder the starts
+        if not regions:
+            start.append({"path": path})
+            start_ids.append([])
+            continue
+        for region in regions[: (_START_PER_FILE if rank == 0 else 1)]:
+            entry: Dict[str, Any] = {"path": path}
+            if region.get("lines"):
+                entry["lines"] = region["lines"]
+            names = [rows[u]["name"] for u in sorted(region["units"], key=lambda u: rows[u]["startLine"] or 0) if rows[u]["name"]]
+            if names:
+                entry["symbols"] = list(dict.fromkeys(names))[:4]
+            entry["matched"] = ranked_terms(region["units"])
+            start.append(entry)
+            start_ids.append([rows[u]["symbolId"] for u in region["units"] if rows[u]["symbolId"]])
+    return {
+        "files": files, "startHere": start, "startIds": start_ids, "alsoAt": also_at,
+        "unitScores": unit_scores, "unitRows": rows, "idf": idf,
+    }
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*[?!]?")
+
+
+def _named_symbols(graph: Any, task: str) -> List[Dict[str, Any]]:
+    """Source definitions of the identifiers a task names outright: words with an
+    underscore or an inner capital (``record_sync_state``, ``useMatchPreview``),
+    never plain English. Skipped when a name is defined in more than three files."""
+    out: List[Dict[str, Any]] = []
+    for word in dict.fromkeys(_IDENTIFIER.findall(task)):
+        bare = word.rstrip("?!")
+        if len(bare) < 4 or not ("_" in bare.strip("_") or re.search(r"[a-z][A-Z]", bare)):
+            continue
+        try:
+            rows = [row for row in graph.find_symbol(word) if not _is_test_path(row.get("path", ""))]
+        except Exception:
+            continue
+        if rows and len({row["path"] for row in rows}) <= 3:
+            out.extend(rows)
+    return out
+
+
+def _is_test_path(path: str) -> bool:
+    lowered = path.lower()
+    return "/test/" in lowered or "/tests/" in lowered or "__tests__" in lowered or bool(_TEST_AFFIX.search(path.rsplit("/", 1)[-1].split(".", 1)[0]))
+
+
+def _regions(units: Sequence[int], rows: Mapping[int, Mapping[str, Any]], scores: Mapping[int, float]) -> List[Dict[str, Any]]:
+    """Merge matching functions that sit near each other into one line range:
+    the code a task is about is usually a run of neighbouring helpers."""
+    ordered = sorted(units, key=lambda u: rows[u].get("unitStart") or rows[u]["startLine"] or 0)
+    regions: List[Dict[str, Any]] = []
+    for unit in ordered:
+        # A unit's own range starts at the comment above its def.
+        first = rows[unit].get("unitStart") or rows[unit]["startLine"] or 0
+        last = max(rows[unit].get("unitEnd") or 0, rows[unit]["endLine"] or 0)
+        current = regions[-1] if regions else None
+        if current and first - current["lines"][1] <= _REGION_GAP and max(last, current["lines"][1]) - current["lines"][0] <= _REGION_SPAN:
+            current["units"].append(unit)
+            current["lines"][1] = max(last, current["lines"][1])
+        else:
+            regions.append({"units": [unit], "lines": [first, last]})
+    for region in regions:
+        ranked = sorted((scores[u] for u in region["units"]), reverse=True)
+        region["score"] = ranked[0] + 0.3 * sum(ranked[1:])
+    return sorted(regions, key=lambda r: -r["score"])
+
+
+
+def _hit_window(graph: Any, repo_root: Any, path: str, row: Mapping[str, Any], wanted: Set[str], idf: Mapping[str, float]):
+    """The densest run of lines (at most ``_WINDOW``) where a container's own
+    lines match the task, as ``[first, last]``; None when the file can't be read."""
+    from pathlib import Path
+
+    from . import terms as _terms
+
+    if repo_root is None or not wanted:
+        return None
+    try:
+        lines = (Path(repo_root) / path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    if row.get("unitStart"):  # a run of a container's own lines holds no def
+        first, last, nested = row["unitStart"], row.get("unitEnd") or row["unitStart"], []
+    else:
+        first = row.get("startLine") or 1
+        last = row.get("endLine") or len(lines)
+        nested = [
+            (s.get("startLine") or 0, s.get("endLine") or 0)
+            for s in graph.symbols_in_file(path)
+            if (s.get("startLine"), s.get("endLine")) != (row.get("startLine"), row.get("endLine"))
+            and first <= (s.get("startLine") or 0) <= last
+        ]
+
+    def own(number: int) -> bool:
+        return not any(start <= number <= end for start, end in nested)
+
+    hits: List[Tuple[int, Set[str]]] = []
+    for number in range(first, min(last, len(lines)) + 1):
+        if not own(number):
+            continue
+        found = set(_terms.tokens(lines[number - 1])) & wanted
+        if found:
+            hits.append((number, found))
+    if not hits:
+        return None
+    best: Tuple[float, int, int] = (-1.0, hits[0][0], hits[0][0])
+    for i, (start_line, _found) in enumerate(hits):
+        covered: Set[str] = set()
+        end_line = start_line
+        for number, found in hits[i:]:
+            if number - start_line >= _WINDOW:
+                break
+            covered |= found
+            end_line = number
+        score = sum(idf.get(term, 0.0) for term in covered)
+        if score > best[0]:
+            best = (score, start_line, end_line)
+    return [best[1], best[2]]
+
+
+_PART = re.compile(r"(?:^|(?<=\s))\((\d)\)\s+")
+_PER_PART = 2
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z`#\"(])")
+_MIN_SENTENCES = 3
+_PER_SENTENCE = 2  # each sentence's top starts get a vote
+_WHOLE_WEIGHT = 3.0  # the whole task's starts outweigh any one sentence's
+
+
+def task_sentences(task: str) -> List[str]:
+    """The sentences of a task that hold at least one query term (instructions
+    such as "Keep the change minimal." hold none)."""
+    pieces = (piece.strip() for piece in _SENTENCE_END.split(task.strip()))
+    return [piece for piece in pieces if piece and _terms_mod.query_terms(piece)]
+
+
+def _fuse_sentences(whole: Dict[str, Any], ranked: Sequence[Optional[Mapping[str, Any]]]) -> Dict[str, Any]:
+    """``whole`` with its starts re-ranked by reciprocal-rank votes: its own starts
+    at ``_WHOLE_WEIGHT``, each sentence's top ``_PER_SENTENCE`` at 1. Starts that
+    overlap pool their votes. A start one sentence ranks first does not displace
+    any of the whole task's; one that two sentences rank first displaces the
+    whole task's last start when no sentence holds that one."""
+    lists = [(_WHOLE_WEIGHT, list(zip(whole["startHere"], whole["startIds"])))]
+    lists += [(1.0, list(zip(code["startHere"], code["startIds"]))[:_PER_SENTENCE]) for code in ranked if code]
+    picks: List[List[Any]] = []
+    for weight, entries in lists:
+        for rank, (entry, entry_ids) in enumerate(entries):
+            vote = weight / (_RRF_K + 1 + rank)
+            for pick in picks:
+                if _overlaps(pick[0], entry):
+                    pick[2] += vote
+                    break
+            else:
+                picks.append([entry, list(entry_ids), vote])
+    picks.sort(key=lambda pick: -pick[2])
+    keep = picks[: len(whole["startHere"]) or _START_FILES + 1]
+    start = [pick[0] for pick in keep]
+    files = _unique([entry["path"] for entry in start] + list(whole["files"]))[:20]
+    return {**whole, "files": files, "startHere": start, "startIds": [pick[1] for pick in keep]}
+
+
+def task_parts(task: str) -> List[str]:
+    """The numbered parts of a request for several changes ("(1) ... (2) ..."),
+    without the text before "(1)". [] for a single request.
+
+    A bug report with two problems ranks as one bag of words, and the problem
+    with the rarer words takes every start. Ranked one at a time, each problem
+    gets its own. The preamble is left out: it is usually the incident's story,
+    and repeated in every part it pulls them all back to the same code."""
+    run: List[Any] = []
+    for mark in _PART.finditer(task):
+        if int(mark.group(1)) == len(run) + 1:
+            run.append(mark)
+    if len(run) < 2:
+        return []
+    parts = []
+    for index, mark in enumerate(run):
+        end = run[index + 1].start() if index + 1 < len(run) else len(task)
+        parts.append(task[mark.end():end].strip())
+    return parts
+
+
+def _merge_parts(whole: Dict[str, Any], parts: Sequence[Optional[Mapping[str, Any]]]) -> Dict[str, Any]:
+    """``whole`` with its starts replaced by each part's own: up to ``_PER_PART``
+    per part, taken in turn, labelled with the part's number, never repeating a
+    range another part already holds."""
+    queues = [list(zip(code["startHere"], code["startIds"])) if code else [] for code in parts]
+    start: List[Dict[str, Any]] = []
+    ids: List[List[int]] = []
+    for _round in range(_PER_PART):
+        for number, queue in enumerate(queues, start=1):
+            while queue:
+                entry, entry_ids = queue.pop(0)
+                if not any(_overlaps(entry, kept) for kept in start):
+                    start.append({**entry, "part": number})
+                    ids.append(list(entry_ids))
+                    break
+    if not start:
+        return whole
+    files = _unique([entry["path"] for entry in start] + list(whole["files"]))[:20]
+    return {**whole, "files": files, "startHere": start, "startIds": ids}
+
+
+def _overlaps(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    if a["path"] != b["path"]:
+        return False
+    la, lb = a.get("lines"), b.get("lines")
+    return not la or not lb or (la[0] <= lb[1] and lb[0] <= la[1])
+
+
+def _start_symbol_ids(code: Mapping[str, Any]) -> List[int]:
+    return [sid for ids in code.get("startIds") or [] for sid in ids]
+
+
+def _reach_within(graph: Any, seeds: Sequence[int], depth: int = 2) -> List[int]:
+    """``seeds`` plus the symbols that call them, up to ``depth`` hops, staying in
+    source files: a private helper is reached through its public callers."""
+    reached = list(dict.fromkeys(seeds))
+    frontier = list(reached)
+    for _ in range(depth):
+        if not frontier or len(reached) > 200:
+            break
+        nxt = []
+        for edge in graph.callers_of_ids(frontier):
+            caller = edge.get("callerId")
+            if caller and not edge.get("isTest") and caller not in reached:
+                reached.append(caller)
+                nxt.append(caller)
+        frontier = nxt
+    return reached
+
+
+def _tests_for(graph: Any, code: Mapping[str, Any], seeds: Sequence[int], targets: Sequence[str], limit: int = 6) -> List[str]:
+    """Tests most likely to exercise the start symbols: test files whose calls
+    reach them (directly or through a caller), test code that matches the task,
+    and the test named after a target, fused by rank."""
+    by_edges: List[str] = []
+    if seeds:
+        direct: Dict[str, int] = {}
+        reach = _reach_within(graph, seeds)
+        for edge in graph.callers_of_ids(reach):
+            if edge.get("isTest"):
+                weight = 3 if edge["target"] in seeds else 1
+                direct[edge["path"]] = direct.get(edge["path"], 0) + weight
+        by_edges = sorted(direct, key=lambda p: (-direct[p], p))
+    scores = code.get("unitScores") or {}
+    rows = code.get("unitRows") or {}
+    best: Dict[str, float] = {}
+    for unit, score in scores.items():
+        row = rows.get(unit)
+        if row and row["isTest"]:
+            best[row["path"]] = max(best.get(row["path"], 0.0), score)
+    by_words = sorted(best, key=lambda p: (-best[p], p))[:50]
+    paired: List[str] = []
+    try:
+        test_paths = graph.test_files()
+    except Exception:
+        test_paths = []
+    subjects = {_subject(t) for t in targets[:_START_FILES]}
+    paired = [p for p in test_paths if _subject(p) in subjects]
+    return _rrf(by_edges, by_words, paired)[:limit]
+
+
+def _external_callers(graph: Any, code: Mapping[str, Any], limit: int = 4) -> Dict[str, List[str]]:
+    """Other files' code that reaches the top start regions, precise edges first,
+    keyed by ``path:first-last``."""
+    out: Dict[str, List[str]] = {}
+    for entry, ids in list(zip(code.get("startHere") or [], code.get("startIds") or []))[:2]:
+        if not ids:
+            continue
+        reach = _reach_within(graph, ids)
+        seen: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for edge in graph.callers_of_ids(reach):
+            if edge.get("isTest") or edge["path"] == entry["path"]:
+                continue
+            key = (edge["path"], edge.get("name") or "")
+            if key not in seen or (seen[key]["approximate"] and not edge["approximate"]):
+                seen[key] = edge
+        ranked = sorted(seen.values(), key=lambda e: (e["approximate"], e["path"], e.get("line") or 0))
+        labels = [f"{e['path']}:{e.get('line') or '?'} {e.get('name') or '(top level)'}" for e in ranked[:limit]]
+        if labels:
+            out[_entry_label(entry)] = labels
+    return out
+
+
+def _entry_label(entry: Mapping[str, Any]) -> str:
+    lines = entry.get("lines")
+    return f"{entry['path']}:{lines[0]}-{lines[1]}" if lines else str(entry["path"])
 
 
 def _graph_enrichment(graph: Any, symbols, likely_edits, matched_names: Sequence[str] = ()) -> Dict[str, Any]:

@@ -37,11 +37,22 @@ class McpServerTests(unittest.TestCase):
         resolve_calls(store)
         return store
 
+    def test_a_client_sees_only_the_core_tools_by_default(self):
+        from skyhook.mcp_server import CORE_TOOLS, build_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = build_server(self._store(tmp))
+
+            async def run():
+                return {t.name for t in await server.list_tools()}
+
+            self.assertEqual(asyncio.run(run()), set(CORE_TOOLS))
+
     def test_tools_register_and_query(self):
         from skyhook.mcp_server import build_server
 
         with tempfile.TemporaryDirectory() as tmp:
-            server = build_server(self._store(tmp))
+            server = build_server(self._store(tmp), tools="all")
 
             async def run():
                 tools = {t.name for t in await server.list_tools()}
@@ -87,7 +98,7 @@ class McpServerTests(unittest.TestCase):
                 pack = json.loads(content[0].text)
                 self.assertEqual(pack["task"], "fix the helper")
                 self.assertEqual(pack["profile"], "bug_hunt")
-                self.assertIn("profileGuidance", pack)
+                self.assertTrue(pack["startHere"][0].startswith("a.py:"), pack)
 
             asyncio.run(run())
 
