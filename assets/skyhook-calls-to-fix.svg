@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 550" role="img" aria-labelledby="t d">
+<title id="t">Calls before the first fix edit, per bug</title>
+<desc id="d">Median tool calls before the first edit of a fix file, 4 runs per bug. sc-captainrerun: 12 without Skyhook, 5.5 with; sc-silence: 10.5 without Skyhook, 7.5 with; tw-logkeys: 10.5 without Skyhook, 3 with; sc-zombie: 9.5 without Skyhook, 4 with; sc-blocking: 8.5 without Skyhook, 6.5 with; sc-faultpr: 8 without Skyhook, 7 with; sc-recoverybrief: 7.5 without Skyhook, 7 with; sc-wip: 7 without Skyhook, 3.5 with; tw-xdf: 6 without Skyhook, 5.5 with; sc-mergeddep: 5.5 without Skyhook, 4 with; tw-revnum: 5.5 without Skyhook, 3.5 with; sc-ghost: 5.5 without Skyhook, 3 with; tw-ecudef: 5 without Skyhook, 3 with; sc-pathident: 5 without Skyhook, 2 with; sc-testmjs: 4 without Skyhook, 2 with; sc-override: 3.5 without Skyhook, 1 with; bw-prefs: 3 without Skyhook, 1 with.</desc>
+<style>@font-face{font-family:"Instrument Sans";font-weight:400 700;src:url(data:font/woff2;base64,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) format("woff2")}text{font-family:"Instrument Sans",-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#8ea0b8;font-size:12px}.h{fill:#e6eef8;font-size:18px;font-weight:600}.s{font-size:13px}.k{fill:#e6eef8;font-size:12px}.b{font-size:12px}</style>
+<rect width="680" height="550" rx="12" fill="#0b1220"/>
+<text class="h" x="24" y="38">Calls before the first fix edit, per bug</text>
+<text class="s" x="24" y="60">Median of 4 runs each, Claude Code on Sonnet. Lower is better: lower on all 17 bugs.</text>
+<circle cx="29" cy="84" r="5" fill="#e76624"/><text class="k" x="40" y="88">Without Skyhook</text>
+<circle cx="160" cy="84" r="5" fill="#00a888"/><text class="k" x="171" y="88">With Skyhook (route in the prompt + Stop hook)</text>
+<line x1="176.0" y1="104" x2="176.0" y2="487.0" stroke="#1c2a40" stroke-width="1"/>
+<text x="176.0" y="503.0" text-anchor="middle">0</text>
+<line x1="248.6" y1="104" x2="248.6" y2="487.0" stroke="#1c2a40" stroke-width="1"/>
+<text x="248.6" y="503.0" text-anchor="middle">2</text>
+<line x1="321.2" y1="104" x2="321.2" y2="487.0" stroke="#1c2a40" stroke-width="1"/>
+<text x="321.2" y="503.0" text-anchor="middle">4</text>
+<line x1="393.8" y1="104" x2="393.8" y2="487.0" stroke="#1c2a40" stroke-width="1"/>
+<text x="393.8" y="503.0" text-anchor="middle">6</text>
+<line x1="466.5" y1="104" x2="466.5" y2="487.0" stroke="#1c2a40" stroke-width="1"/>
+<text x="466.5" y="503.0" text-anchor="middle">8</text>
+<line x1="539.1" y1="104" x2="539.1" y2="487.0" stroke="#1c2a40" stroke-width="1"/>
+<text x="539.1" y="503.0" text-anchor="middle">10</text>
+<line x1="611.7" y1="104" x2="611.7" y2="487.0" stroke="#1c2a40" stroke-width="1"/>
+<text x="611.7" y="503.0" text-anchor="middle">12</text>
+<text x="648" y="523.0" text-anchor="end">tool calls before the first edit of a file the real fix changed</text>
+<g><title>sc-captainrerun: 12 calls without Skyhook, 5.5 with</title>
+<text class="b" x="162" y="122" text-anchor="end">sc-captainrerun</text>
+<line x1="375.7" y1="118" x2="611.7" y2="118" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="611.7" cy="118" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="375.7" cy="118" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-silence: 10.5 calls without Skyhook, 7.5 with</title>
+<text class="b" x="162" y="144" text-anchor="end">sc-silence</text>
+<line x1="448.3" y1="140" x2="557.2" y2="140" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="557.2" cy="140" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="448.3" cy="140" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>tw-logkeys: 10.5 calls without Skyhook, 3 with</title>
+<text class="b" x="162" y="166" text-anchor="end">tw-logkeys</text>
+<line x1="284.9" y1="162" x2="557.2" y2="162" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="557.2" cy="162" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="284.9" cy="162" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-zombie: 9.5 calls without Skyhook, 4 with</title>
+<text class="b" x="162" y="188" text-anchor="end">sc-zombie</text>
+<line x1="321.2" y1="184" x2="520.9" y2="184" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="520.9" cy="184" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="321.2" cy="184" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-blocking: 8.5 calls without Skyhook, 6.5 with</title>
+<text class="b" x="162" y="210" text-anchor="end">sc-blocking</text>
+<line x1="412.0" y1="206" x2="484.6" y2="206" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="484.6" cy="206" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="412.0" cy="206" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-faultpr: 8 calls without Skyhook, 7 with</title>
+<text class="b" x="162" y="232" text-anchor="end">sc-faultpr</text>
+<line x1="430.2" y1="228" x2="466.5" y2="228" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="466.5" cy="228" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="430.2" cy="228" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-recoverybrief: 7.5 calls without Skyhook, 7 with</title>
+<text class="b" x="162" y="254" text-anchor="end">sc-recoverybrief</text>
+<line x1="430.2" y1="250" x2="448.3" y2="250" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="448.3" cy="250" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="430.2" cy="250" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-wip: 7 calls without Skyhook, 3.5 with</title>
+<text class="b" x="162" y="276" text-anchor="end">sc-wip</text>
+<line x1="303.1" y1="272" x2="430.2" y2="272" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="430.2" cy="272" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="303.1" cy="272" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>tw-xdf: 6 calls without Skyhook, 5.5 with</title>
+<text class="b" x="162" y="298" text-anchor="end">tw-xdf</text>
+<line x1="375.7" y1="294" x2="393.8" y2="294" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="393.8" cy="294" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="375.7" cy="294" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-mergeddep: 5.5 calls without Skyhook, 4 with</title>
+<text class="b" x="162" y="320" text-anchor="end">sc-mergeddep</text>
+<line x1="321.2" y1="316" x2="375.7" y2="316" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="375.7" cy="316" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="321.2" cy="316" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>tw-revnum: 5.5 calls without Skyhook, 3.5 with</title>
+<text class="b" x="162" y="342" text-anchor="end">tw-revnum</text>
+<line x1="303.1" y1="338" x2="375.7" y2="338" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="375.7" cy="338" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="303.1" cy="338" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-ghost: 5.5 calls without Skyhook, 3 with</title>
+<text class="b" x="162" y="364" text-anchor="end">sc-ghost</text>
+<line x1="284.9" y1="360" x2="375.7" y2="360" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="375.7" cy="360" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="284.9" cy="360" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>tw-ecudef: 5 calls without Skyhook, 3 with</title>
+<text class="b" x="162" y="386" text-anchor="end">tw-ecudef</text>
+<line x1="284.9" y1="382" x2="357.5" y2="382" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="357.5" cy="382" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="284.9" cy="382" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-pathident: 5 calls without Skyhook, 2 with</title>
+<text class="b" x="162" y="408" text-anchor="end">sc-pathident</text>
+<line x1="248.6" y1="404" x2="357.5" y2="404" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="357.5" cy="404" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="248.6" cy="404" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-testmjs: 4 calls without Skyhook, 2 with</title>
+<text class="b" x="162" y="430" text-anchor="end">sc-testmjs</text>
+<line x1="248.6" y1="426" x2="321.2" y2="426" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="321.2" cy="426" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="248.6" cy="426" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>sc-override: 3.5 calls without Skyhook, 1 with</title>
+<text class="b" x="162" y="452" text-anchor="end">sc-override</text>
+<line x1="212.3" y1="448" x2="303.1" y2="448" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="303.1" cy="448" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="212.3" cy="448" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<g><title>bw-prefs: 3 calls without Skyhook, 1 with</title>
+<text class="b" x="162" y="474" text-anchor="end">bw-prefs</text>
+<line x1="212.3" y1="470" x2="284.9" y2="470" stroke="#3a4a62" stroke-width="2" stroke-linecap="round"/>
+<circle cx="284.9" cy="470" r="5" fill="#e76624" stroke="#0b1220" stroke-width="2"/>
+<circle cx="212.3" cy="470" r="5" fill="#00a888" stroke="#0b1220" stroke-width="2"/>
+</g>
+<text class="k" x="567.2" y="166">10.5</text>
+<text class="k" x="274.9" y="166" text-anchor="end">3</text>
+</svg>

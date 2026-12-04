@@ -103,25 +103,13 @@ The method, the earlier audit that found the MCP-only version cost 16% *more*, a
 does not do (it does not change correctness, and a report whose words point elsewhere can send
 the agent to the wrong file first) are in [docs/benchmarking.md](docs/benchmarking.md).
 
-The two charts below come from an earlier, smaller measurement on a ~594k-line, 24-module
-production monorepo.
+Bug by bug, the agent reached a file the real fix changed sooner on all 17:
 
-`skyhook bench` measures the artifact: a task-scoped route pack is a fraction
-of the tokens an agent would read to orient by hand.
+<img src="assets/skyhook-calls-to-fix.svg" alt="Dot plot, one row per bug: median tool calls before the first edit of a file the real fix changed, without and with Skyhook. Skyhook is lower on all 17 bugs, from 10.5 to 3 on tw-logkeys and 12 to 5.5 on sc-captainrerun down to 6 to 5.5 on tw-xdf." width="680">
 
-<img src="assets/skyhook-bench-reduction.svg" alt="Bar chart: on a real production monorepo, the route pack was 3.4–4.6k tokens against 14–18k to read the relevant files. That is 3.8× smaller on a bug task, 3.9× on a feature, and 5.4× on planning." width="680">
-
-What that buys a real agent is more modest. On a real, non-obvious concurrency
-bug, graded by the bug's own test, Skyhook did not change correctness; both
-conditions fixed it every run. It changed the variance. Baseline runs scattered
-from 10 to 65 turns, and with Skyhook they clustered between 13 and 18, which
-works out to roughly a quarter to a third cheaper on average.
-
-<img src="assets/skyhook-turns-variance.svg" alt="Dot plot of turns to fix per run. With Skyhook the four runs took 13, 15, 16 and 18 turns, average 15.5. Without Skyhook they took 10, 11, 35 and 65 turns, average 30.25." width="680">
-
-Four runs per side, Claude Code on Sonnet, so treat it as consistent rather
-than precise. The full methodology and caveats are in
-[docs/benchmarking.md](docs/benchmarking.md).
+The route costs little to carry. With the hooks wired, the agent's first prompt was about 1,100
+tokens longer (median 43,781 against 42,678): the route brief plus Skyhook's lines in
+`CLAUDE.md`. Four runs per bug per side, so treat each row as consistent rather than precise.
 
 ## Agent Setup
 
@@ -402,7 +390,11 @@ Files are ranked over the whole graph by fusing two signals: BM25 over each
 file's code (the words a bug report uses are in its strings and comments more
 often than in its names) and whole-term matches on paths and symbol names. A
 symbol the task names outright (`record_sync_state`) wins. Inside the top files,
-neighbouring functions that match become one line range. `graph.db` is gitignored, so the first
+each function is scored on its own lines plus the comment above it, and the best
+become the `startHere` line ranges; neighbouring functions that match become one
+range. The task is ranked whole and one sentence at a time: a start that two
+sentences rank first can take the last slot, so a sentence that states the cause
+is not outvoted by the rarer words of the incident around it. `graph.db` is gitignored, so the first
 `skyhook route` in a fresh clone or worktree builds it.
 
 After that the graph follows the working tree. Each `route`, `graph query`
@@ -600,7 +592,7 @@ jobs:
 ## Development
 
 ```sh
-python3 -m unittest
+python3 -m unittest discover -s tests
 python3 -m skyhook init --provider static --dry-run
 python3 -m skyhook route --profile implementation --task "add retry handling to sync failures"
 ```
