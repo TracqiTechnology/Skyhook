@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, List, Mapping, Sequence
 
 
 def render_map_markdown(data: Mapping[str, Any]) -> str:
@@ -384,3 +384,51 @@ def _slug(value: str) -> str:
     while "--" in slug:
         slug = slug.replace("--", "-")
     return slug or "area"
+
+
+def start_label(entry: Mapping[str, Any]) -> str:
+    """``(part) path:first-last sym1, sym2 (matched: a, b)``."""
+    lines = entry.get("lines")
+    label = f"{entry['path']}:{lines[0]}-{lines[1]}" if lines else str(entry["path"])
+    if entry.get("part"):
+        label = f"(part {entry['part']}) {label}"
+    if entry.get("symbols"):
+        label += " " + ", ".join(entry["symbols"])
+    if entry.get("matched"):
+        label += f" (matched: {', '.join(entry['matched'])})"
+    return label
+
+
+def render_route_brief(route: Mapping[str, Any]) -> str:
+    """The route as a few lines of plain text, for an agent's context: where to
+    start, a few more files, tests, and callers elsewhere. Empty without a start."""
+    start = list(route.get("startHere") or [])
+    if not start:
+        return ""
+    lines = [
+        "Skyhook route: where this request's words appear in this repo's code "
+        "(a starting point to verify, not an answer). Open these before searching:"
+    ]
+    lines += [f"{index}. {start_label(entry)}" for index, entry in enumerate(start, start=1)]
+    shown = {entry["path"] for entry in start}
+    also = [path for path in route.get("likelyEditTargets") or [] if path not in shown][:3]
+    at = route.get("alsoLikelyAt") or {}
+    if also:
+        lines.append("Also likely: " + ", ".join(f"{path}:{at[path][0]}-{at[path][1]}" if path in at else path for path in also))
+    tests = list(route.get("relevantTests") or [])[:4]
+    if tests:
+        lines.append("Tests that reach them: " + ", ".join(tests))
+    for key, callers in (route.get("callers") or {}).items():
+        lines.append(f"Called from other files ({key}): " + "; ".join(callers[:4]))
+    for quote in route.get("quoted") or []:
+        lines.append(f"Quoted text `{quote['text']}` appears at: " + ", ".join(_grouped(quote["at"])))
+    return "\n".join(lines)
+
+
+def _grouped(places: Sequence[str]) -> List[str]:
+    """``a.py:3, a.py:9, b.sh:2`` as ``a.py:3,9``, ``b.sh:2``."""
+    by_path: Dict[str, List[str]] = {}
+    for place in places:
+        path, _sep, line = place.rpartition(":")
+        by_path.setdefault(path, []).append(line)
+    return [f"{path}:{','.join(lines)}" for path, lines in by_path.items()]

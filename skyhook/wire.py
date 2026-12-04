@@ -18,17 +18,27 @@ from typing import Callable, List, Optional
 MARK_START = "skyhook:start"
 MARK_END = "skyhook:end"
 
-# Canonical agent-facing protocol. Kept in sync with route._GRAPH_FIRST and the INDEX
-# "How To Work Here" block; this is the always-on-context version.
+# Agent-facing protocol for clients that reach Skyhook through MCP (Codex, Cursor,
+# and Claude Code with --mcp). Short: it is in the agent's context on every turn.
 PROTOCOL = (
-    "This repository is indexed by Skyhook, a real tree-sitter AST symbol + call graph exposed "
-    "as MCP tools. For any coding task, call the `route` tool FIRST (or run "
-    "`skyhook route --task \"...\"`) to get where to start, the likely edit targets, the tests "
-    "that matter, and the blast radius, instead of grepping to find them. Then use `callers_of` "
-    "/ `callees_of` / `blast_radius` to trace the code paths. Trust precise edges "
-    "(same_file/qualified/imported/same_package); grep only for edges marked global/approximate "
-    "or that the graph does not return. `.skyhook/INDEX.md` is the repo map to start from."
+    "Skyhook indexes this repository's code. For a coding task, call the `route` tool before "
+    "grepping: it names the file:lines and functions where the task's words appear in the code, "
+    "the tests that reach them, and their callers in other files. Before finishing a change, call "
+    "`impact` to see the callers and tests it reaches; `callers_of` lists who calls a symbol."
 )
+
+# Claude Code with hooks: the route arrives with the prompt and impact runs at the stop,
+# so the protocol only says what those are and how to ask again.
+HOOK_PROTOCOL = (
+    "Skyhook indexes this repository's code. A coding request may arrive with a \"Skyhook route\" "
+    "block: the file:lines and functions where the request's words appear in the code, the tests "
+    "that reach them, and their callers in other files. Open those before searching. If you stop "
+    "with uncommitted changes and no test has run since your last edit, Skyhook lists the tests "
+    "and callers your change reaches (`skyhook impact` shows it any time; `skyhook graph query "
+    "callers <name>` lists a symbol's callers)."
+)
+
+PROMPT_HOOK_COMMAND = "skyhook hook prompt"
 
 AGENTS = ("claude", "codex", "cursor")
 
@@ -111,6 +121,31 @@ def merge_json_mcp(path: Path, server_obj: dict, key: str = "skyhook") -> str:
     return "created" if not existing_text else "updated"
 
 
+STOP_HOOK_COMMAND = "skyhook hook stop"
+
+
+def merge_claude_hook(path: Path, event: str = "Stop", command: str = STOP_HOOK_COMMAND) -> str:
+    """Add ``command`` as a ``hooks.<event>`` command hook in a Claude Code
+    settings file, keeping every other setting and hook. Idempotent.
+    Returns ``created`` | ``updated`` | ``unchanged``."""
+    existing_text = path.read_text(encoding="utf-8") if path.exists() else ""
+    data: dict = {}
+    if existing_text.strip():
+        try:
+            data = json.loads(existing_text)
+        except Exception:
+            return "unchanged"  # never rewrite a settings file we cannot parse
+    entries = data.setdefault("hooks", {}).setdefault(event, [])
+    for entry in entries:
+        for hook in entry.get("hooks") or []:
+            if hook.get("command") == command:
+                return "unchanged"
+    entries.append({"hooks": [{"type": "command", "command": command}]})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_format_json(data), encoding="utf-8")
+    return "created" if not existing_text else "updated"
+
+
 _SCALAR_ARRAY = re.compile(r'^( *)("[^"\n]*": )?\[\n((?: *(?:"(?:[^"\\\n]|\\.)*"|-?[0-9.eE+-]+|true|false|null),?\n)+) *\]', re.M)
 
 
@@ -177,7 +212,10 @@ def build_plan(
     agents: List[str],
     home: Optional[Path] = None,
     codex_config: Optional[Path] = None,
+    mcp: bool = False,
 ) -> List[Action]:
+    """The writes ``skyhook wire`` makes. Claude Code gets hooks (route with the
+    prompt, impact at the stop) and, with ``mcp``, the MCP server too."""
     home = home or Path.home()
     codex_config = codex_config or (home / ".codex" / "config.toml")
     repo_root = Path(repo_root).resolve()
@@ -187,12 +225,19 @@ def build_plan(
     actions: List[Action] = []
 
     if "claude" in agents:
-        mcp = repo_root / ".mcp.json"
-        actions.append(Action("claude", "register MCP server (alwaysLoad)", str(mcp),
-                              lambda p=mcp: merge_json_mcp(p, srv)))
+        if mcp:
+            mcp_json = repo_root / ".mcp.json"
+            actions.append(Action("claude", "register MCP server (alwaysLoad)", str(mcp_json),
+                                  lambda p=mcp_json: merge_json_mcp(p, srv)))
         cmd = repo_root / "CLAUDE.md"
-        actions.append(Action("claude", "query-first protocol", str(cmd),
-                              lambda p=cmd: upsert_marked_block(p, PROTOCOL, "md")))
+        protocol = PROTOCOL if mcp else HOOK_PROTOCOL
+        actions.append(Action("claude", "Skyhook protocol", str(cmd),
+                              lambda p=cmd, text=protocol: upsert_marked_block(p, text, "md")))
+        settings = repo_root / ".claude" / "settings.json"
+        actions.append(Action("claude", "route added to coding prompts (UserPromptSubmit hook)", str(settings),
+                              lambda p=settings: merge_claude_hook(p, "UserPromptSubmit", PROMPT_HOOK_COMMAND)))
+        actions.append(Action("claude", "impact check when the agent stops (Stop hook)", str(settings),
+                              lambda p=settings: merge_claude_hook(p)))
 
     if "cursor" in agents:
         mcp = repo_root / ".cursor" / "mcp.json"

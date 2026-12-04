@@ -91,6 +91,7 @@ class McpConfig:
     # How often a running server re-checks the working tree for changed files.
     # 0 checks on every call.
     refresh_seconds: float = 10.0
+    tools: str = "core"  # "core" (route, callers_of, impact) or "all"
 
 
 @dataclass
@@ -162,6 +163,8 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
         cfg.mcp.refresh_seconds = float(
             mcp.get("refreshSeconds", mcp.get("refresh_seconds", cfg.mcp.refresh_seconds))
         )
+        tools = str(mcp.get("tools", cfg.mcp.tools)).strip().lower()
+        cfg.mcp.tools = tools if tools in ("core", "all") else "core"
     docs = data.get("docs", {})
     if isinstance(docs, dict):
         cfg.docs.extra_globs = _string_list(docs.get("extraGlobs", docs.get("extra_globs")), cfg.docs.extra_globs)

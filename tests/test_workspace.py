@@ -207,7 +207,7 @@ class MapFallbackTests(unittest.TestCase):
                 content = res[0] if isinstance(res, tuple) else res
                 pack = json.loads(content[0].text)
                 self.assertNotIn("error", pack)
-                return pack["likelyEditTargets"]
+                return [entry.split(" ", 1)[0].split(":", 1)[0] for entry in pack["startHere"]]
 
             try:
                 self.assertEqual(asyncio.run(targets("Fix InvoiceService totals"))[0], "src/billing/invoice_service.py")

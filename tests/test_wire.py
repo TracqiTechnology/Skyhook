@@ -80,7 +80,7 @@ class WirePlanTests(unittest.TestCase):
             home = root / "home"
             home.mkdir()
             codex = home / ".codex" / "config.toml"
-            for action in wire.build_plan(repo, ["claude", "codex", "cursor"], home=home, codex_config=codex):
+            for action in wire.build_plan(repo, ["claude", "codex", "cursor"], home=home, codex_config=codex, mcp=True):
                 action.run()
 
             # Claude Code
@@ -102,6 +102,33 @@ class WirePlanTests(unittest.TestCase):
             self.assertIn("skyhook:start:myrepo", ctxt)
             self.assertIn("skyhook:start", (repo / "AGENTS.md").read_text())
 
+    def test_claude_gets_the_stop_hook_once_and_keeps_other_hooks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            settings = repo / ".claude" / "settings.json"
+            settings.parent.mkdir()
+            other = {"type": "command", "command": "lint-on-stop"}
+            settings.write_text(json.dumps({"permissions": {"allow": ["Bash(ls)"]}, "hooks": {"Stop": [{"hooks": [other]}]}}))
+            for _ in range(2):
+                for action in wire.build_plan(repo, ["claude"], home=repo):
+                    action.run()
+            data = json.loads(settings.read_text())
+            commands = [h["command"] for entry in data["hooks"]["Stop"] for h in entry["hooks"]]
+            self.assertEqual(commands, ["lint-on-stop", "skyhook hook stop"])
+            prompt = [h["command"] for entry in data["hooks"]["UserPromptSubmit"] for h in entry["hooks"]]
+            self.assertEqual(prompt, ["skyhook hook prompt"])
+            self.assertEqual(data["permissions"], {"allow": ["Bash(ls)"]})
+
+    def test_claude_defaults_to_hooks_without_an_mcp_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for action in wire.build_plan(repo, ["claude"], home=repo):
+                action.run()
+            self.assertFalse((repo / ".mcp.json").exists())
+            claude_md = (repo / "CLAUDE.md").read_text()
+            self.assertIn("Skyhook route", claude_md)
+            self.assertNotIn("`route` tool", claude_md)
+
     def test_claude_registration_is_the_same_in_every_checkout(self):
         # .mcp.json is committed, so every clone and worktree of the repo reads the
         # same file. It must not name the checkout it happened to be generated in.
@@ -113,7 +140,7 @@ class WirePlanTests(unittest.TestCase):
             for checkout in ("Projects/shop", "worktrees/shop/task-0050d279"):
                 repo = root / checkout
                 repo.mkdir(parents=True)
-                for action in wire.build_plan(repo, ["claude"], home=home):
+                for action in wire.build_plan(repo, ["claude"], home=home, mcp=True):
                     action.run()
                 text = (repo / ".mcp.json").read_text()
                 self.assertNotIn(str(repo.resolve()), text)

@@ -67,14 +67,257 @@ own unit tests. Agent: Claude Code on Sonnet.
 - **Adoption: reliable once connected.** With `alwaysLoad`, the agent called `route` first
   on every Skyhook run.
 
+## Second audit: what changed and what it measured (2026-11)
+
+A larger rerun (9 bugs across three repos, 4–6 runs per side, 135 runs) contradicted the result
+above. The agent called `route` first in 36 of 39 runs, and the Skyhook runs still cost **1.16×**
+baseline (p=0.007) with more slow outliers (10 vs 4). The transcripts showed why:
+
+- The pack named files, not places. The fix files ran 1k–7k lines, and after `route` the agent
+  grepped five more times to find the function. It reached the fix file one call sooner and paid
+  for the pack, the nine tool schemas and the protocol on every turn after.
+- Most of the pack was noise: 20 edit targets, tests paired by file name (missing the ones agents
+  ran), generic docs, constraints and search terms.
+- Route ranked only paths and symbol names, so a report whose words live in string literals and
+  comments ("force-approved", "no commits from this cycle") missed the fix file entirely.
+- `callers_of`, `callees_of` and `blast_radius` were called **0 times in 39 runs**. Asking for
+  impact analysis in CLAUDE.md does not get it done.
+
+What changed:
+
+1. **Route answers "where in the file"**: BM25 over each function's own words (strings, comments,
+   atoms, names), fused with the path/name ranking; neighbouring matches merge into one line range;
+   tests are found through call edges; callers in other files are listed. The MCP pack for an edit
+   task is about 1k characters.
+2. **Impact runs at the stop, not on request**: a Stop hook maps the diff to changed functions,
+   follows callers into other files, finds the tests that reach them, and blocks once if the agent
+   never looked at those callers or ran those tests.
+3. **The route arrives with the prompt**: a `UserPromptSubmit` hook adds the route to the context of
+   a coding request. No MCP server, no tool schemas, no round trip. MCP keeps three tools by default.
+4. **The bench measures what Skyhook can change**: 8 new bugs (cross-module fixes, or reports whose
+   words do not name the fix file), and per-run exploration calls and calls to the first edit of a
+   fix file, which test waiting cannot swamp.
+
+Results, 4 runs per bug per arm, same Claude Code version and day, Sonnet, graded by each fix's own
+tests (effect = geometric-mean ratio to baseline within each bug; p from a within-bug permutation test).
+Pass counts include the sc-testmjs regrade described in the next section.
+
+| arm | bugs | pass | cost | turns | exploration calls | calls to first fix edit |
+|---|---|---|---|---|---|---|
+| route + Stop hook, via MCP | 9 original | 35/36 vs 30/36 | 0.95× (p=0.21) | 0.92× (p=0.14) | **0.77×** (p<0.001) | **0.82×** (p=0.001) |
+| route in the prompt + Stop hook | 9 original | 32/36 vs 30/36 | **0.88×** (p=0.001) | **0.75×** (p<0.001) | **0.57×** (p<0.001) | **0.59×** (p<0.001) |
+| route in the prompt + Stop hook | 8 new, harder | 24/32 vs 24/32 | 0.97× (p=0.50) | 0.92× (p=0.14) | **0.79×** (p<0.001) | **0.74×** (p<0.001) |
+| route in the prompt + Stop hook | all 17 | 56/68 vs 54/68 | **0.92×** (p=0.005) | **0.83×** (p<0.001) | **0.66×** (p<0.001) | **0.66×** (p<0.001) |
+
+The MCP arm's 35/36 vs 30/36 (p=0.04) rests mostly on one bug (sc-zombie, 0/4 at baseline) and is
+one comparison among many; the prompt-hook arms show no pass-rate change.
+
+The prompt hook adds about 900 tokens to the first prompt, against 3,500 for the MCP tools.
+"Exploration calls" counts tool calls that neither edit nor run or wait on tests; a single shell
+command that edits and then runs the tests counts as neither.
+
+What the second audit reported it did not do (the third pass below revisits the last two):
+
+- **Correctness did not change.** No arm's pass rate differs from baseline beyond noise.
+- **The Stop hook verifies; it has not caught anything.** It blocked 65 of 104 Skyhook runs. The
+  agent then made about one more call, usually running the listed tests, and edited the fix
+  afterwards in 1 of 65.
+- **Lexical routing can point the wrong way.** On sc-mergeddep, whose report talks about
+  dependencies while the fix is in the evidence checks, the hooks arm reached the fix later than
+  baseline (8.5 vs 5.5 calls) and cost more. It also reported that fixes outside the indexed
+  languages are invisible to route and impact, citing sc-testmjs; that was wrong.
+
+## Third pass: what the second audit got wrong, and a cheaper Stop hook (2026-11)
+
+The second audit listed three open problems. Checking each against the transcripts changed two of
+them.
+
+- **sc-testmjs was a grading artifact, not a blind spot.** Every sc-testmjs failure, in every arm and
+  in the first audit, failed one assertion: that the generated hook script's regex contains the
+  literal text `[mc][jt]s`. Agents that wrote `[cm]?[tj]sx?` or listed the extensions fixed the bug
+  and failed. Every run had found and edited the Elixir generator that renders the script. The bench
+  now grades that test by behaviour (the script's grep must accept `.test.mjs`, `.spec.cts` and
+  friends and reject `src/a.mjs`); the override fails on the pre-fix code and passes all 12 runs.
+- **The Stop hook was the largest remaining cost.** About 10% of the hooks arm's spend came after a
+  block, which fired in 42 of 68 runs and changed a fix once. Replaying the transcripts: agents had
+  run a test after their last edit in 67 of those 68 runs before the hook fired; it blocked because
+  they ran a different test file than the one Skyhook listed, or had not opened a caller. The hook
+  now blocks only when no test runner came back after the newest changed file was written (tool
+  result timestamps against file modification times). Callers it lists, but no longer demands.
+  A check that the code a diff replaced still appears unchanged elsewhere was tried and dropped: on
+  172 final diffs it fired 37 times, almost all on passing runs.
+- **Lexical misroutes are real.** sc-mergeddep's report tells the incident (a work item parked at
+  `captain_required`) before the cause (the dependency check), and the narrative's rarer words win.
+
+Route changes, scored offline first (an evaluator that checks whether each bug's fix lines fall
+inside a start range, no agent runs):
+
+- A request numbered "(1) ... (2) ..." is routed one part at a time, without the shared preamble
+  (repeated in every part, the incident story pulled them all to the same code). On sc-faultpr the
+  PR-closer fix moved from fourth start to first.
+- Text the request quotes is looked up verbatim with `git grep` over every tracked text file,
+  ignoring backslashes, retried at its longest prefix ending on punctuation (`.test.mjs` is quoted
+  because the code lacks it; `.test.` is there), and listed when it appears in at most eight
+  places outside tests and docs. On sc-captainrerun the quoted refusal message points at the fix
+  line; on sc-testmjs `.spec.` lists all three fix sites, none of which a start range covered.
+- Tried and not kept, because none beat the current ranking on the 17 bugs: query term frequency,
+  keeping repeated template words, up-weighting "must/should" sentences, file scores from the best
+  units instead of whole-file BM25, and a best-line-window proximity score.
+
+Results (the p3 build, 68 runs, against the same baseline):
+
+| bugs | pass | cost | turns | exploration calls | calls to first fix edit |
+|---|---|---|---|---|---|
+| 9 original | 31/36 vs 30/36 | **0.81×** (p<0.001) | **0.66×** (p<0.001) | **0.58×** (p<0.001) | **0.58×** (p<0.001) |
+| 8 new, harder | 24/32 vs 24/32 | 1.00× (p=0.96) | 0.91× (p=0.19) | **0.75×** (p=0.001) | **0.74×** (p<0.001) |
+| all 17 | 55/68 vs 54/68 | **0.89×** (p=0.001) | **0.77×** (p<0.001) | **0.65×** (p<0.001) | **0.65×** (p<0.001) |
+
+Against the previous build directly, cost is 0.97× (p=0.27) and turns 0.93× (p=0.13): in the right
+direction, not significant. The Stop hook fired in 6 of 68 runs; each time the agent had edited after
+its last test run, ran the tests once, and finished.
+
+Still open:
+
+- **Misroutes still cost.** sc-mergeddep reaches the fix later than baseline (7.0 vs 5.5 calls to
+  the first fix edit), and one sc-blocking run followed a start into `station.ex` and edited the
+  wrong file. The harder 8 bugs show no cost saving.
+- **Two bugs fail in every arm** on hidden tests that pin choices the report does not state:
+  sc-recoverybrief (a brief must not follow its stage into a later generation) and tw-revnum (the
+  test expects a particular mocked call). They still count for cost and turns.
+
+Bench changes that matter for anyone rerunning it: run mix with `MIX_ENV=test` (an exported
+`MIX_ENV=dev` hides `test/support` and fails some graders before and after the fix), count an
+ungraded run as missing, not failed, and replace a hidden test that checks a fix's spelling with
+one that checks its behaviour (`grade-overrides/`).
+
+## Fourth pass: the two always-failing bugs, misroutes, and the test that pins a change (2026-12)
+
+- **Both always-failing bugs were graders.** tw-revnum's hidden test served a car's existing
+  revisions only through the sync store; runs that read them from the API (`fetchTuneRevisions`)
+  fixed the bug and failed. The override serves the same revisions through both, keeping the
+  API's contract (a full fetch drops soft-deleted rows). sc-recoverybrief's fix shipped a test that
+  pins what a per-task brief does when a later operator retry regenerates its stage; the report
+  never says, and no run in any arm chose what it pins. The override drops that one test. Both
+  overrides fail on the pre-fix code and pass on the fix. Regraded, tw-revnum passes every run in
+  every arm, and sc-recoverybrief passes 1/4 baseline, 3/4 hooks, 2/4 p3, 2/4 p4. Earlier tables
+  in this file predate the regrade (p3 is 61/68 against 59/68 after it).
+- **Ranking units v2.** A function's unit now includes the comment, doc or decorator block above
+  it, which says what the function is for. A module's or class's own lines split into runs between
+  its functions (at most 40 lines, split at blank lines), each scored alone, so one commented
+  module attribute is not diluted by the rest of a long module. Offline, fix sites inside a start
+  range went from 16 to 19 of 61.
+- **Files past the starts carry their best lines.** "Also likely" in the brief and the MCP route
+  lists `path:first-last` for the best unit in each file, not just the path.
+- **Cost is now also reported as wcost.** A run's first model call writes the prompt cache
+  ($4/M) unless an identical prompt was cached moments before, which depends on queue order, not on
+  the arm. wcost bills that first write as a read ($0.10/M).
+
+Results (the p4 build, 68 runs, against the same baseline, after the regrade):
+
+| bugs | pass | cost | wcost | turns | exploration calls | calls to first fix edit |
+|---|---|---|---|---|---|---|
+| 9 original | 30/36 vs 30/36 | **0.78×** (p<0.001) | **0.67×** (p<0.001) | **0.64×** (p<0.001) | **0.54×** (p<0.001) | **0.55×** (p<0.001) |
+| 8 new, harder | 30/32 vs 29/32 | 0.94× (p=0.15) | 0.89× (p=0.06) | **0.80×** (p=0.001) | **0.74×** (p<0.001) | **0.73×** (p<0.001) |
+| all 17 | 60/68 vs 59/68 | **0.85×** (p<0.001) | **0.76×** (p<0.001) | **0.71×** (p<0.001) | **0.62×** (p<0.001) | **0.63×** (p<0.001) |
+
+Against p3 directly the gains are in the right direction (turns 0.93×, p=0.10) and not
+significant. sc-mergeddep reaches the fix in 6.0 calls (p3 7.0, baseline 5.5).
+
+**sc-blocking failed on a test the agent never ran.** All four p4 runs failed it; three had edited
+the right file (`evidence.ex`, adding a kind to `@blocking_kinds`) and broke route handling that
+the existing `evidence_preflight_test.exs` already checks. No failing run in any arm ran that test.
+Two changes:
+
+- `skyhook impact` treats a changed constant or module attribute as a change to the functions in
+  its file that read it. Before, an edit to `@blocking_kinds` reached only tests that name the
+  module. Reaching tests that mention what changed are listed first; on these diffs that is
+  `evidence_preflight_test.exs`.
+- The Stop hook also blocks once when tests ran after the last edit but none of them was a listed
+  test that mentions what changed. Running the whole suite, the file, or a folder holding it
+  counts; a helper module beside the tests is not a test to run; a run counts as after the edit by
+  the file's clock or by the transcript's order (a `git stash` / `git stash pop` comparison rewrites
+  the file without editing it). Replayed over all 204 recorded p4, p3 and baseline runs, this
+  fires 5 times, all on failing sc-blocking runs, and on no passing run. The broader rule the third
+  pass removed (block when none of the listed tests ran) would fire on 17 passing runs.
+
+Eight sc-blocking runs on the build with both changes (p5):
+
+| arm | pass | median cost | calls to first fix edit |
+|---|---|---|---|
+| baseline | 3/4 | $0.26 | 8.5 |
+| p3 | 1/4 | $0.22 | 5.5 |
+| p4 | 0/4 | $0.18 | 4.5 |
+| p5 | **7/8** | $0.35 | 5.0 |
+
+The hook blocked 6 of the 8. Two agents ran `evidence_preflight_test.exs`, saw it fail and changed
+their fix; three had a right fix already and paid one more test run (one of them the `git stash`
+case above, fixed after this run); one still failed. Passing costs more here: 1.35× baseline
+(p=0.03). The full 17-bug bench was not rerun on p5; the route is unchanged from p4 and the replay
+above is how the new block would have behaved on every recorded run.
+
+## Fifth pass: the cause sentence, and a Stop-hook timestamp bug (2026-12)
+
+- **sc-mergeddep's route was pulled by the incident, not the cause.** It passed in every arm; the
+  cost was reaching the fix later (p4 6.0 calls against baseline's 5.5). The fix adds `"MERGED"`
+  next to `"CLOSED"` in `evidence.ex`. The report's cause sentence ("The dependency check listed
+  #542 as an open dependency with state MERGED") ranks the fix's function first of 3,791 units on
+  its own, but in the whole report the incident sentence's rarer words (captain_required, sat,
+  behind, park) win, and `evidence.ex` fell to eighth.
+- **The route now also ranks each sentence on its own.** Each sentence's top two starts vote
+  alongside the whole report's starts, which count three times as much (reciprocal-rank votes;
+  starts that overlap pool them). A start two sentences rank first displaces the whole report's
+  last start when no sentence holds that one; one sentence alone displaces nothing. Offline, fix
+  sites in a start range went from 19 to 20 of 61 and no other bug's coverage changed. The
+  weighting was picked from six tried on these same 17 bugs. It adds 100–160 ms to the prompt hook
+  (sc-mergeddep: 461 → 612 ms).
+- **The Stop hook misread untimed transcript copies.** A Claude Code transcript repeats a turn
+  later as an `api-request-blob` entry with no timestamp. The hook took that copy's missing time as
+  the test result's, so a test run after the edit read as untimed, and the hook blocked with "you
+  changed this code after your last test run". Of the "no test since the edit" blocks, this made 4
+  of 6 false in p3, 2 of 2 in p4 and 6 of 9 in p6 (block counts in the passes above include them).
+  A result's first timestamp now stands.
+
+Results (p6 = p5 + sentence ranking, still with the timestamp bug; 68 runs, after the regrade):
+
+| bugs | pass | cost | wcost | turns | exploration calls | calls to first fix edit |
+|---|---|---|---|---|---|---|
+| 9 original | 32/36 vs 30/36 | **0.87×** (p=0.004) | **0.72×** (p<0.001) | **0.69×** (p<0.001) | **0.56×** (p<0.001) | **0.59×** (p<0.001) |
+| 8 new, harder | 29/32 vs 29/32 | **0.90×** (p=0.01) | **0.82×** (p=0.001) | **0.77×** (p<0.001) | **0.65×** (p<0.001) | **0.63×** (p<0.001) |
+| all 17 | 61/68 vs 59/68 | **0.88×** (p<0.001) | **0.76×** (p<0.001) | **0.72×** (p<0.001) | **0.60×** (p<0.001) | **0.61×** (p<0.001) |
+
+Against p4 directly nothing moves significantly (wcost 1.00×, turns 1.02×, exploration calls
+0.97×; every p ≥ 0.19). sc-mergeddep reaches the fix in 4.0 calls (p4 6.0, baseline 5.5) and
+explores 4.0 (p4 6.5, baseline 5.5). tw-xdf's cost rose to $0.28 from $0.16 on the same number of
+calls: it ran first, on a cold prompt cache, which wcost removes.
+
+sc-blocking on p6 passed 1/4. Two failing runs got the false block, then ran `mix test` from
+`apps/crew_core`, where this umbrella app does not boot (every arm hits that; all four baseline
+runs did), and stopped. Eight runs on the fixed build (p7):
+
+| arm | pass | median cost | calls to first fix edit |
+|---|---|---|---|
+| baseline | 3/4 | $0.26 | 8.5 |
+| p4 | 0/4 | $0.18 | 4.5 |
+| p5 | 7/8 | $0.35 | 5.0 |
+| p6 | 1/4 | $0.21 | 6.5 |
+| p7 | **6/8** | $0.21 | 7.0 |
+
+The hook blocked 4 of the 8, every one on the named test, and none false. The two failing runs
+edited `station.ex`, the brief's first start, instead of `evidence.ex`; their test runs did not
+boot, and no listed test names the function they changed, so there was nothing to block on.
+
+Still open: that `station.ex` misroute (2 of 8 on p7), and the sentence weighting, which has been
+measured only on the bugs it was tuned on.
+
 ## The honest takeaway
 
 Skyhook's measured value is not correctness, and not a headline token multiplier. It is
-**efficiency and predictability**: on the order of a quarter to a third less cost, roughly
-half the turns, and — most usefully — it clamps the worst-case exploration that otherwise
-makes agent cost unpredictable. Per task that is modest. Across many tasks, a consistent
-cost reduction plus a tighter variance is a real, defensible win, and it is one you can
-reproduce with the method above rather than take on faith.
+**less searching**: with the route in the prompt, agents made about 40% fewer exploration calls
+and reached the fix 39% sooner, for 12% less cost (24% with the first cache write billed as a
+read) and 28% fewer turns across 17 bugs (13% less cost and 31% fewer turns on the original 9;
+10% less cost and 23% fewer turns on the harder 8). Per task that is modest.
+Across many tasks, a consistent cost reduction plus a tighter variance is a real, defensible win,
+and it is one you can reproduce with the method above rather than take on faith.
 
 Caveats: both bugs were ultimately solvable by the baseline agent, so a bug the baseline
 genuinely cannot locate might still show a correctness benefit — these did not produce one.

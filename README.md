@@ -5,15 +5,17 @@
 # Skyhook
 
 Skyhook builds a small, readable map of a repository — backed by a tree-sitter
-**AST symbol + call graph** — and uses it to create task-specific route packs for
-coding agents, answer structural queries (callers, callees, blast radius), and
-serve those queries over MCP.
+**AST symbol + call graph** and an index of the words in the code — and uses it
+to tell a coding agent where a task lands (file, lines, functions), what calls
+that code, and which tests reach it. It hands that to the agent with the prompt,
+checks what the agent's change reaches before it finishes, and answers the same
+questions on the command line and over MCP.
 
 It is not a vector database or full semantic index. It is a fast wayfinding
 layer backed with a structural graph. It helps agents know where to start reading, which docs and tests matter, which files an edit impacts, and what calls what. And it can do it without the
 agent grep-exploring the repo.
 
-A Skyhook route pack is a fraction of the size of reading the relevant files by hand (`skyhook bench` measures that ratio for your repo). For some tasks, Skyhook can reduce token usage by more than 25% and use about half the turns. This is achieved mostly by clamping the worst-case exploration without degrading the quality of the outputs.
+On 17 real bugs across three repositories, with the route in the prompt, agents made 40% fewer exploration calls and reached the fix 39% sooner, for 12% less cost and 28% fewer turns. Correctness did not change. See [Benchmarks](#benchmarks).
 
 ## The Problem
 
@@ -50,7 +52,7 @@ query` answers structural questions (`callers`, `callees`, `blast-radius`,
 `exists`, `symbols-in-file`, `search`, `defs`); `skyhook mcp` serves the same as
 read-only MCP tools for any agent/editor.
 
-`skyhook route` takes a task, issue, review note, or bug report and builds a smaller route pack from the map. Route packs are shaped by profile:
+`skyhook route` takes a task, issue, review note, or bug report and builds a smaller route pack from the map. For an edit task it starts with `startHere`: the file, line range and functions where the task's words appear in the code (string literals, comments, atoms and names, which is where a bug report's words live), the tests whose calls reach them, and their callers in other files. A request numbered "(1) ... (2) ..." gets starts for each part. Each sentence is also ranked on its own, so a report whose incident has rarer words than its cause still gets a start where the cause sentence lands. Text the request quotes (an error atom, a log line, a file pattern) is looked up verbatim in every tracked text file, parsed or not, and listed with its `file:line` when it appears in only a few places. Route packs are shaped by profile:
 
 - `product_planning`
 - `requirements_planning`
@@ -87,7 +89,22 @@ Model usage is optional. With an OpenAI-compatible provider, Skyhook can produce
 
 ## Benchmarks
 
-Both charts come from a real ~594k-line, 24-module production monorepo.
+17 real, already-fixed bugs in three production repositories (Elixir and TypeScript), 4 runs
+per bug per arm, Claude Code on Sonnet, graded by each fix's own tests. Ratios are Skyhook
+(route in the prompt + Stop-hook impact check) against the same agent without it:
+
+| bugs | pass | cost | turns | exploration calls | calls to first fix edit |
+|---|---|---|---|---|---|
+| all 17 | 61/68 vs 59/68 | 0.88× (p<0.001) | 0.72× (p<0.001) | 0.60× (p<0.001) | 0.61× (p<0.001) |
+| 9 original | 32/36 vs 30/36 | 0.87× (p=0.004) | 0.69× (p<0.001) | 0.56× (p<0.001) | 0.59× (p<0.001) |
+| 8 cross-module / mismatched-wording bugs | 29/32 vs 29/32 | 0.90× (p=0.01) | 0.77× (p<0.001) | 0.65× (p<0.001) | 0.63× (p<0.001) |
+
+The method, the earlier audit that found the MCP-only version cost 16% *more*, and what Skyhook
+does not do (it does not change correctness, and a report whose words point elsewhere can send
+the agent to the wrong file first) are in [docs/benchmarking.md](docs/benchmarking.md).
+
+The two charts below come from an earlier, smaller measurement on a ~594k-line, 24-module
+production monorepo.
 
 `skyhook bench` measures the artifact: a task-scoped route pack is a fraction
 of the tokens an agent would read to orient by hand.
@@ -117,8 +134,9 @@ Set up Skyhook in this repository so agent sessions start from a task-scoped
 route pack and structural queries instead of grep-exploring the repo.
 
 Done means `.skyhook/INDEX.md` exists, `skyhook check` passes, `skyhook route
---task "<a real task for this repo>"` names files that exist, and the skyhook
-MCP tools show up in the agent's toolset after a session restart.
+--task "<a real task for this repo>" --format brief` names files and lines that
+exist, and `skyhook wire --dry-run` lists the hooks (Claude Code) or the MCP
+server (Codex, Cursor) it will install.
 
 Work from the README at https://github.com/TracqiTechnology/Skyhook and `skyhook --help`:
 
@@ -130,8 +148,10 @@ Work from the README at https://github.com/TracqiTechnology/Skyhook and `skyhook
 3. In a monorepo, add include/exclude entries to `.skyhook/config.yaml` so the
    scan stays focused, then rerun `skyhook init`.
 4. Run `skyhook wire --dry-run`, show the user what it would change, then run
-   `skyhook wire`. Keep `alwaysLoad: true` in the MCP entry. Without it the
-   server connects after the session starts and the tools never appear.
+   `skyhook wire`. Claude Code gets a prompt hook and a Stop hook. For an MCP
+   entry (Codex, Cursor, or Claude Code with `--mcp`), keep `alwaysLoad: true`:
+   without it the server connects after the session starts and the tools never
+   appear.
 5. Verify with observable state: `skyhook check` exits 0, `skyhook route`
    points at real files, and `skyhook graph query callers <a symbol you know>`
    matches what the code says.
@@ -196,12 +216,24 @@ After this, point agents at `.skyhook/INDEX.md` first. For task-specific work, u
 
 ## Wire It Into Your Agent
 
-Connecting the tools is not enough on its own. The agent also has to be told
-to reach for them, in context it will read, or it falls back to grep.
-`skyhook wire` does both. It registers the MCP server and writes the
-query-first protocol into your agent's always-on context. It detects Claude
-Code, Codex, and Cursor, shows exactly what it will change, and asks before
-writing:
+An agent told to call a tool first calls it, then greps anyway, and never asks
+who calls the code it changed. So for Claude Code, `skyhook wire` does not rely
+on the agent remembering. It installs two hooks:
+
+- **UserPromptSubmit** (`skyhook hook prompt`): a coding request arrives with a
+  few lines of route (start here, file:lines, tests, callers, where quoted text appears) in its context.
+  Short follow-ups, slash commands and prompts with no match in the code get
+  nothing.
+- **Stop** (`skyhook hook stop`): when the agent stops with uncommitted changes
+  and no test has run since its last edit, Skyhook maps the diff to the
+  functions it touched, follows their callers into other files, finds the
+  tests that reach them, and blocks the stop once with that list. A test run
+  after the last edit lets the stop through, unless a listed test mentions the
+  function or constant that changed and that run did not include it.
+
+Codex and Cursor get the MCP server and a short protocol instead. Claude Code
+gets the MCP server too with `--mcp`. `wire` detects the agents, shows exactly
+what it will change, and asks before writing:
 
 ```sh
 skyhook wire                        # detect agents, confirm, write (project scope)
@@ -211,7 +243,7 @@ skyhook wire --agent cursor --yes   # one agent, no prompt
 
 Writes are idempotent (re-run to update) and never touch content outside their own markers:
 
-- **Claude Code**: `skyhook` in the repo's `.mcp.json` (with `alwaysLoad`) + a marked block in `CLAUDE.md`. The entry names no checkout path, so commit it and every clone and worktree shares it.
+- **Claude Code**: the two hooks in `.claude/settings.json` (other settings and hooks are kept) + a marked block in `CLAUDE.md`. With `--mcp`, also `skyhook` in the repo's `.mcp.json` (with `alwaysLoad`). Nothing names a checkout path, so commit them and every clone and worktree shares them.
 - **Cursor**: `skyhook` in `.cursor/mcp.json` + a `.cursor/rules/skyhook.mdc` rule.
 - **Codex**: a per-repo `[mcp_servers.skyhook-<repo>]` in the global `~/.codex/config.toml` (the one global write, flagged before it happens) + a marked block in the repo's `AGENTS.md`.
 
@@ -248,6 +280,7 @@ graph:
 mcp:
   maxResultChars: 8000
   refreshSeconds: 10
+  tools: core  # route, callers_of, impact; "all" adds the other graph queries
 docs:
   extraGlobs:
     - "docs/**/*.md"
@@ -352,10 +385,11 @@ skyhook route --profile code_review --task-file pr-notes.md
 skyhook route --profile bug_hunt --task "diagnose empty dashboard cards"
 ```
 
-Emit JSON for a harness:
+Emit JSON for a harness, or the few lines the prompt hook adds to an agent's context:
 
 ```sh
 skyhook route --task-file issue.md --format json
+skyhook route --task-file issue.md --format brief
 ```
 
 Persist the route under `.skyhook/routes/`:
@@ -364,8 +398,11 @@ Persist the route under `.skyhook/routes/`:
 skyhook route --task-file issue.md --save
 ```
 
-Likely edit targets are ranked over every file in the graph, matching whole
-terms from paths and symbol names. `graph.db` is gitignored, so the first
+Files are ranked over the whole graph by fusing two signals: BM25 over each
+file's code (the words a bug report uses are in its strings and comments more
+often than in its names) and whole-term matches on paths and symbol names. A
+symbol the task names outright (`record_sync_state`) wins. Inside the top files,
+neighbouring functions that match become one line range. `graph.db` is gitignored, so the first
 `skyhook route` in a fresh clone or worktree builds it.
 
 After that the graph follows the working tree. Each `route`, `graph query`
@@ -417,12 +454,15 @@ stats` breaks resolution down by stage.
 Serve the graph as read-only MCP tools for any MCP client. Requires the `mcp`
 extra (`pip install 'skyhook-graph[mcp]'`, Python >= 3.10).
 
-- `route`: turns a task into an orientation pack (where to start, likely edit
-  targets, tests, call chains, blast radius). Call this **first** for a coding
-  task, instead of grepping to find where to work.
-- `find_symbol`, `search`, `symbols_in_file`: locate definitions.
-- `callers_of`, `callees_of`, `blast_radius`: trace structure and impact.
-- `file_exists`, `graph_stats`: coverage checks.
+Every tool's schema sits in the agent's prompt on every turn, so a client sees
+three by default:
+
+- `route`: where a task lands (file:lines and functions, tests, callers).
+- `callers_of`: who calls or uses a symbol, precise edges first.
+- `impact`: what the uncommitted change reaches (callers in other files, tests).
+
+`mcp.tools: all` adds `find_symbol`, `search`, `symbols_in_file`,
+`callees_of`, `blast_radius`, `file_exists` and `graph_stats`.
 
 ```sh
 skyhook mcp
@@ -459,6 +499,39 @@ session before the stdio server finishes connecting, so Skyhook's tools never
 enter the agent's toolset. The server stays `pending` and the agent silently
 falls back to grep. With it, the client waits for the connection and every tool
 is present from the first turn.
+
+### `skyhook impact`
+
+What your uncommitted change reaches:
+
+```sh
+skyhook impact                 # working tree against HEAD
+skyhook impact --base main     # against another ref
+skyhook impact --json
+```
+
+It maps each hunk of `git diff` to the function around it (a closure counts as
+its enclosing function), follows callers inside that file to the functions
+other files use, and lists the code in other files that calls them and the
+tests whose calls reach them. A changed constant or module attribute counts as
+a change to the functions in its file that read it; a comment between functions
+lists only the tests that name the module. Tests that mention what changed are
+listed first.
+
+### `skyhook hook`
+
+The entry points `skyhook wire` installs for Claude Code. Each reads the hook
+payload on stdin, prints its decision, and never fails the session:
+
+- `skyhook hook prompt`: adds the route to a coding prompt's context.
+- `skyhook hook stop`: blocks the stop once when the change reaches tests and no
+  test runner has come back since the newest changed file was written, or when
+  the runs since then left out a listed test that mentions what changed (a run
+  of the whole suite, the file or a folder holding it counts). Reading a test
+  file is not running it.
+
+Neither builds a graph from scratch inside the hook. In a fresh worktree the
+prompt hook starts a background build and adds nothing until it is ready.
 
 ### `skyhook bench`
 

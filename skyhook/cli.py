@@ -35,6 +35,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return cmd_bench(args)
         if args.command == "wire":
             return cmd_wire(args)
+        if args.command == "impact":
+            return cmd_impact(args)
+        if args.command == "hook":
+            return cmd_hook(args)
     except KeyboardInterrupt:
         print("skyhook: interrupted", file=sys.stderr)
         return 130
@@ -65,7 +69,8 @@ def build_parser() -> argparse.ArgumentParser:
     route.add_argument("--task", default=None, help="task or issue text to route")
     route.add_argument("--task-file", default=None, help="file containing task or issue text")
     route.add_argument("--profile", default=DEFAULT_PROFILE, help="route profile: " + ", ".join(profile_names()))
-    route.add_argument("--format", choices=["markdown", "json"], default="markdown", help="output format")
+    route.add_argument("--format", choices=["markdown", "json", "brief"], default="markdown",
+                       help="output format (brief: the few lines the prompt hook adds to an agent's context)")
     route.add_argument("--save", action="store_true", help="write route artifacts under .skyhook/routes")
 
     graph = sub.add_parser("graph", help="build or query the AST symbol+call graph")
@@ -99,12 +104,27 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--task", required=True, help="task text to route + measure")
     bench.add_argument("--profile", default="implementation")
 
+    impact = sub.add_parser("impact", help="what your uncommitted change reaches: callers in other files and tests")
+    add_common_args(impact, provider=False)
+    impact.add_argument("--base", default="HEAD", help="compare the working tree against this ref (default HEAD)")
+    impact.add_argument("--json", action="store_true", help="emit JSON")
+
+    hook = sub.add_parser("hook", help="agent hooks (reads the hook payload on stdin)")
+    hook.add_argument(
+        "event",
+        choices=["prompt", "stop"],
+        help="prompt: add the route for a coding request to its context; "
+        "stop: block once when a change reaches tests and none ran after the last edit",
+    )
+
     wire = sub.add_parser("wire", help="register Skyhook with your coding agent(s) and add the query-first protocol")
     add_common_args(wire, provider=False)
     wire.add_argument("--agent", action="append", choices=["claude", "codex", "cursor"],
                       help="target agent (repeatable); default: all detected")
     wire.add_argument("--yes", action="store_true", help="apply without confirmation")
     wire.add_argument("--dry-run", action="store_true", help="preview changes, write nothing")
+    wire.add_argument("--mcp", action="store_true",
+                      help="Claude Code: also register the MCP server (hooks alone are the default)")
     return parser
 
 
@@ -165,7 +185,7 @@ def cmd_wire(args: argparse.Namespace) -> int:
         )
         return 0
 
-    actions = build_plan(repo_root, agents, home=home)
+    actions = build_plan(repo_root, agents, home=home, mcp=getattr(args, "mcp", False))
     print("skyhook wire will make these changes (project scope):")
     for action in actions:
         tag = "  [GLOBAL ~/.codex]" if action.global_ else ""
@@ -353,6 +373,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             refresh_interval=cfg.mcp.refresh_seconds,
             repo_root=repo_root,
             max_result_chars=cfg.mcp.max_result_chars,
+            tools=cfg.mcp.tools,
         )
     except mcp_server.McpUnavailable as exc:
         print(f"skyhook: {exc}", file=sys.stderr)
@@ -460,6 +481,103 @@ def _emit_graph(result, args: argparse.Namespace) -> None:
             print(f"  {item}")
 
 
+def cmd_impact(args: argparse.Namespace) -> int:
+    import json as _json
+
+    from .graphstore import GraphStore
+    from .impact import diff_hunks, diff_impact, render_impact
+
+    repo_root, cfg, out_dir = load_runtime(args)
+    root = _git_toplevel(repo_root) or repo_root
+    db_path = _ensure_graph(root, cfg, out_dir)
+    store = GraphStore(str(db_path), read_only=True)
+    try:
+        impact = diff_impact(store, diff_hunks(root, args.base), root)
+    finally:
+        store.close()
+    if args.json:
+        print(_json.dumps(impact, indent=2))
+    elif not impact["changed"]:
+        print("skyhook impact: no changed source symbols")
+    else:
+        print(render_impact(impact))
+    return 0
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    """Agent hook entry point. Never fails the session: any error means no decision."""
+    import json as _json
+
+    try:
+        payload = _json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return 0
+    try:
+        if args.event == "stop":
+            from .impact import stop_hook
+
+            decision = stop_hook(payload, _hook_store)
+        else:
+            from .hooks import prompt_hook
+
+            decision = prompt_hook(payload, _hook_graph)
+        if decision:
+            print(_json.dumps(decision))
+    except Exception:
+        return 0
+    return 0
+
+
+def _hook_store(root: Path):
+    """The repo's graph, refreshed, or None when Skyhook has not built one here.
+    A hook must stay fast, so it never builds a graph from scratch."""
+    from .graphstore import GraphStore
+    from .workspace import exclude_output_dir, refresh_graph
+
+    cfg = load_config(root, None)
+    out_dir = output_dir(root, cfg.output_dir, None)
+    exclude_output_dir(root, cfg, out_dir)
+    db_path = out_dir / "graph.db"
+    from .graphstore import SCHEMA_VERSION, graph_db_version
+
+    if not db_path.exists() or graph_db_version(db_path) != str(SCHEMA_VERSION):
+        return None
+    refresh_graph(root, cfg, db_path)
+    return GraphStore(str(db_path), read_only=True)
+
+
+def _hook_graph(root: Path):
+    """``(graph, map)`` for the prompt hook, or None. With no graph yet, start
+    building one in the background so the next prompt has it, and add nothing now."""
+    from .graphstore import SCHEMA_VERSION, graph_db_version
+
+    cfg = load_config(root, None)
+    out_dir = output_dir(root, cfg.output_dir, None)
+    db_path = out_dir / "graph.db"
+    if not db_path.exists() or graph_db_version(db_path) != str(SCHEMA_VERSION):
+        try:
+            subprocess.Popen(
+                [sys.executable, "-m", "skyhook", "graph", "stats", "--repo", str(root)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+        return None
+    store = _hook_store(root)
+    if store is None:
+        return None
+    from .workspace import load_map
+
+    data = load_map(root, out_dir)
+    if data is None or validate_map(data):
+        data = store.static_map()
+    if data is None:
+        store.close()
+        return None
+    return store, data
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     repo_root, cfg, out_dir = load_runtime(args)
     scan = scan_repo(repo_root, cfg)
@@ -527,7 +645,7 @@ def cmd_route(args: argparse.Namespace) -> int:
         raise ModelError("map failed validation: " + "; ".join(errors))
     graph = _open_graph(out_dir)
     try:
-        route = build_route(data, _read_task(args), profile=args.profile, graph=graph)
+        route = build_route(data, _read_task(args), profile=args.profile, graph=graph, repo_root=repo_root)
     finally:
         if graph is not None:
             graph.close()
@@ -538,6 +656,10 @@ def cmd_route(args: argparse.Namespace) -> int:
             print(f"- {path}", file=sys.stderr)
     if getattr(args, "format", "markdown") == "json":
         print(canonical_json(route), end="")
+    elif args.format == "brief":
+        from .render import render_route_brief
+
+        print(render_route_brief(route) or "skyhook route: no confident starting point for this task")
     else:
         print(render_route_markdown(route), end="")
     return 0
