@@ -161,8 +161,11 @@ def normalize_profile(profile: str | None) -> str:
 
 
 def build_route(
-    data: Mapping[str, Any], task: str, profile: str | None = None, graph: Any = None, repo_root: Any = None
+    data: Mapping[str, Any], task: str, profile: str | None = None, graph: Any = None, repo_root: Any = None,
+    wide: int = 0,
 ) -> Dict[str, Any]:
+    """The route pack for ``task``. ``wide`` > 0 adds ``footprint``: up to that
+    many files a large change (a refactor, a plan member) is likely to touch."""
     cleaned_task = task.strip()
     if not cleaned_task:
         raise ValueError("skyhook route requires non-empty task text")
@@ -277,6 +280,23 @@ def build_route(
             route["callChains"] = enrichment["callChains"]
         if enrichment.get("blastRadius"):
             route["blastRadius"] = enrichment["blastRadius"]
+        if wide > 0 and profile_cfg["includeEdits"]:
+            from pathlib import Path as _Path
+
+            from .footprint import wide_files
+
+            start = [entry["path"] for entry in route.get("startHere") or []] + list(route["likelyEditTargets"])
+            try:
+                files = wide_files(graph, _Path(repo_root) if repo_root is not None else None, cleaned_task, start, wide)
+            except Exception:
+                files = []
+            if files:
+                route["footprint"] = {
+                    "files": files,
+                    "note": "Files a change this size is likely to touch: the route's files, then the task's words "
+                            "across the repo fused with files history changed alongside them. Expect about one in "
+                            "five to change; files the change creates are not listed.",
+                }
     return route
 
 
@@ -464,6 +484,52 @@ def _rank_code(graph: Any, task: str, repo_root: Any = None) -> Optional[Dict[st
     return _fuse_sentences(whole, [_rank_text(graph, sentence, repo_root) for sentence in sentences])
 
 
+def _files_by_code(graph: Any, query: Sequence[str], postings: Mapping[str, Sequence[Tuple[int, int]]],
+                   rows: Mapping[int, Mapping[str, Any]]) -> List[str]:
+    """Source files by BM25 over their code. A bug report has several facets,
+    and a file that holds all of them beats a one-line function that holds one."""
+    from . import terms as _terms
+
+    file_postings: Dict[str, Dict[int, int]] = {}
+    file_path: Dict[int, str] = {}
+    for term, posting in postings.items():
+        per_file = file_postings.setdefault(term, {})
+        for unit, tf in posting:
+            row = rows.get(unit)
+            if row is None or row["isTest"]:
+                continue
+            per_file[row["fileId"]] = per_file.get(row["fileId"], 0) + tf
+            file_path[row["fileId"]] = row["path"]
+    file_len = graph.source_file_lengths()
+    avg_file = (sum(file_len.values()) / len(file_len)) if file_len else 1.0
+    file_scores, _m, _i = _terms.bm25(
+        query, {t: list(p.items()) for t, p in file_postings.items()}, file_len, max(len(file_len), 1), avg_file
+    )
+    return [file_path[f] for f in sorted(file_scores, key=lambda f: (-file_scores[f], file_path[f]))]
+
+
+def rank_files(graph: Any, task: str) -> List[str]:
+    """Every source file the task's words reach, best first, with no cap: BM25
+    over the code fused with the path and symbol-name index. ``[]`` without a
+    term index."""
+    from . import terms as _terms
+
+    if not hasattr(graph, "term_postings"):
+        return []
+    try:
+        indexes = _file_indexes(graph)
+    except Exception:
+        indexes = None
+    query = _terms.query_terms(task)
+    if not query:
+        return []
+    postings, _lengths = graph.term_postings(query)
+    units = {unit for posting in postings.values() for unit, _tf in posting}
+    rows = graph.unit_rows(units)
+    by_name = [path for path, _names in indexes[0].rank(task, limit=len(indexes[0].paths))] if indexes else []
+    return _rrf(_files_by_code(graph, query, postings, rows), by_name)
+
+
 def _rank_text(graph: Any, task: str, repo_root: Any = None) -> Optional[Dict[str, Any]]:
     """Where a task lands, from the words in the code and the names of things.
 
@@ -489,25 +555,7 @@ def _rank_text(graph: Any, task: str, repo_root: Any = None) -> Optional[Dict[st
     postings, lengths = graph.term_postings(query)
     unit_scores, matched, idf = _terms.bm25(query, postings, lengths, total_units, avg_units)
     rows = graph.unit_rows(unit_scores)
-
-    # File-level BM25 over source files: a bug report has several facets, and a
-    # file that holds all of them beats a one-line function that holds one.
-    file_postings: Dict[str, Dict[int, int]] = {}
-    file_path: Dict[int, str] = {}
-    for term, posting in postings.items():
-        per_file = file_postings.setdefault(term, {})
-        for unit, tf in posting:
-            row = rows.get(unit)
-            if row is None or row["isTest"]:
-                continue
-            per_file[row["fileId"]] = per_file.get(row["fileId"], 0) + tf
-            file_path[row["fileId"]] = row["path"]
-    file_len = graph.source_file_lengths()
-    avg_file = (sum(file_len.values()) / len(file_len)) if file_len else 1.0
-    file_scores, _m, _i = _terms.bm25(
-        query, {t: list(p.items()) for t, p in file_postings.items()}, file_len, max(len(file_len), 1), avg_file
-    )
-    by_code = [file_path[f] for f in sorted(file_scores, key=lambda f: (-file_scores[f], file_path[f]))][:200]
+    by_code = _files_by_code(graph, query, postings, rows)[:200]
     by_name = [path for path, _names in (_rank_graph_files(graph, task) or [])]
     files = _rrf(by_code, by_name)[:20]
 
