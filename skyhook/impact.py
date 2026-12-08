@@ -272,6 +272,18 @@ def render_impact(impact: Mapping[str, Any], callers: Optional[Sequence[Mapping[
     return "\n".join(lines)
 
 
+_NEXT_SHOWN = 20
+
+
+def render_next(files: Sequence[str], shown: int = _NEXT_SHOWN) -> str:
+    """The files that usually change with the diff, as plain text."""
+    lines = ["Files that usually change with these:"]
+    lines.extend(f"  - {path}" for path in files[:shown])
+    if len(files) > shown:
+        lines.append(f"  - and {len(files) - shown} more (--json lists them)")
+    return "\n".join(lines)
+
+
 # --- Stop hook ------------------------------------------------------------------
 
 _RUNNERS = re.compile(

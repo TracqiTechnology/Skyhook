@@ -380,6 +380,23 @@ skyhook route --task-file issue.md --format json
 skyhook route --task-file issue.md --format brief
 ```
 
+For a change wider than one bug (a refactor, a restyle, a plan member), add
+`--wide` to also list the files it is likely to touch, 100 by default:
+
+```sh
+skyhook route --task-file plan-member.md --wide        # 100 files
+skyhook route --task-file plan-member.md --wide 50 --format json
+```
+
+`footprint.files` starts with the route's own files, then fuses the task's
+words across every file (no 20-file cap) with the files that past commits
+changed alongside the route's. A commit that touched more than 40 files is a
+sweep and does not count. On four MxT plan members that changed 25 to 81
+existing files each, the plain route found 18% of those files. The footprint
+found 34% in 50 files and 44% in 100, at about one file in five correct.
+Files the change creates are not listed: they were a quarter to half of each
+member's files.
+
 Persist the route under `.skyhook/routes/`:
 
 ```sh
@@ -450,8 +467,10 @@ Every tool's schema sits in the agent's prompt on every turn, so a client sees
 three by default:
 
 - `route`: where a task lands (file:lines and functions, tests, callers).
+  `wide: true` adds the footprint of a large change.
 - `callers_of`: who calls or uses a symbol, precise edges first.
-- `impact`: what the uncommitted change reaches (callers in other files, tests).
+- `impact`: what the uncommitted change reaches (callers in other files, tests),
+  and the files that usually change with it.
 
 `mcp.tools: all` adds `find_symbol`, `search`, `symbols_in_file`,
 `callees_of`, `blast_radius`, `file_exists` and `graph_stats`.
@@ -500,6 +519,7 @@ What your uncommitted change reaches:
 skyhook impact                 # working tree against HEAD
 skyhook impact --base main     # against another ref
 skyhook impact --json
+skyhook impact --next 20       # list at most 20 files that usually change with it (default 50, 0 skips)
 ```
 
 It maps each hunk of `git diff` to the function around it (a closure counts as
@@ -509,6 +529,14 @@ tests whose calls reach them. A changed constant or module attribute counts as
 a change to the functions in its file that read it; a comment between functions
 lists only the tests that name the module. Tests that mention what changed are
 listed first.
+
+It also lists the files that usually change with the ones you changed
+(`alsoChange`): files that past commits changed alongside them, fused with
+files whose code calls into them or imports from their package. Once a large
+change is under way, this list is sharper than the route's prediction from the task text. On the
+same four MxT plan members, five changed files found 46% of the remaining
+changed files in 50, with 37% of the 50 correct. The Stop hook does not show
+this list.
 
 ### `skyhook hook`
 
