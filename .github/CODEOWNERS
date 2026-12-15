@@ -1,0 +1,4 @@
+# Agent instructions, hooks and MCP servers are read or executed by maintainers' coding agents,
+# so changes to them need owner review.
+
+/.github/CODEOWNERS @kaleb-tracqi
