@@ -37,7 +37,7 @@ docs:
             cfg = load_config(root)
 
             self.assertEqual(cfg.output_dir, "out")
-            self.assertEqual(cfg.model.provider, "static")
+            self.assertEqual(cfg.model.provider, "not-static")
             self.assertEqual(cfg.model.model, "test-model")
             self.assertEqual(cfg.model.timeout_seconds, 180)
             self.assertEqual(cfg.model.max_prompt_bytes, 64000)
