@@ -17,7 +17,7 @@ this file before they plan, implement or review.
 | Design handoffs and parity references | none | |
 | Testing guide | none | No testing guide. Tests are `unittest` modules in `tests/`, named for the area they cover; [README.md](../README.md#development) has the command. Most tests build a throwaway git repository in a temporary directory |
 | Fast loop (build or typecheck, targeted tests, lint) | `python3 -m unittest discover -s tests` | 185 tests in about 18 s, all pass on `main` (Python 3.12). Install first with `pip install -e '.[mcp]'`: without the `mcp` extra the MCP tests skip. One module: `python3 -m unittest tests.test_route`. No linter or type checker is configured |
-| Full gate | `python3 -m unittest discover -s tests` | The same command. The repository has no CI workflow, so this is the only gate |
+| Full gate | `python3 -m unittest discover -s tests` | The same command. CI ([ci.yml](../.github/workflows/ci.yml)) runs it with the `mcp` extra on Python 3.10 and 3.12 on `ubuntu-latest`, fails if any test is skipped, and reports one `ci-ok` check for the whole workflow |
 | Architecture and fitness checks | `python3 -m unittest tests.test_no_local_paths` | Nothing Skyhook writes into a repo, or sends to a model, names the machine it ran on. It also runs in the full suite. `skyhook check` is the user-facing check that committed `.skyhook/` artifacts are current |
 | Mutation tool | none | |
 | Bug-fix revert check | Revert the production change in a throwaway worktree | The new test must fail: `python3 -m unittest tests.<module>.<Class>.<test>` |
