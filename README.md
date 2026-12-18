@@ -339,6 +339,18 @@ is exposed as `skyhook.model.resolve_provider(config, provider_override=None)`.
 
 ## Commands
 
+### `skyhook --version`
+
+```sh
+$ skyhook --version
+skyhook 0.4.0 (graph schema 6)
+```
+
+The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
+in another schema from a full scan when it reads it, so a tool that keeps maps
+(Skeleton Crew's server does) compares this number with its maps' and rebuilds
+them ahead of time.
+
 ### `skyhook init`
 
 Generate or refresh the map:

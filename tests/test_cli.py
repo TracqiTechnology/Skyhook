@@ -14,6 +14,19 @@ from skyhook.schema import empty_map
 
 
 class CliTests(unittest.TestCase):
+    def test_version_names_the_graph_schema_maps_are_written_in(self):
+        import re
+
+        from skyhook.graphstore import SCHEMA_VERSION
+
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as exit_:
+            main(["--version"])
+        self.assertEqual(exit_.exception.code, 0)
+        line = out.getvalue().strip()
+        self.assertRegex(line, r"^skyhook \S+ \(graph schema \d+\)$")
+        self.assertEqual(int(re.search(r"graph schema (\d+)", line).group(1)), SCHEMA_VERSION)
+
     def test_generated_area_outputs_are_reconciled_safely(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / ".skyhook"

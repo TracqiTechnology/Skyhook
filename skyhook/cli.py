@@ -53,8 +53,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 2
 
 
+def _version() -> str:
+    """``skyhook 0.4.0 (graph schema 6)``: a tool that keeps maps built by
+    Skyhook reads the schema here to rebuild a map written in another one."""
+    from importlib import metadata
+
+    from . import __version__
+    from .graphstore import SCHEMA_VERSION
+
+    try:
+        version = metadata.version("skyhook-graph")
+    except metadata.PackageNotFoundError:
+        version = __version__
+    return f"skyhook {version} (graph schema {SCHEMA_VERSION})"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="skyhook", description="Generate lightweight code and documentation maps for agents.")
+    parser.add_argument(
+        "--version", action="version", version=_version(),
+        help="print the version and the graph schema its maps are written in (a map in another schema is rebuilt)",
+    )
     sub = parser.add_subparsers(dest="command")
 
     init = sub.add_parser("init", help="scan a repo and generate Skyhook map artifacts")
