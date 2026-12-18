@@ -7,3 +7,5 @@
 (lexical_declaration (variable_declarator name: (identifier) @name value: (call_expression arguments: (arguments [(arrow_function) (function_expression)])))) @definition.function
 (type_alias_declaration name: (type_identifier) @name) @definition.type
 (enum_declaration name: (identifier) @name) @definition.enum
+(program (lexical_declaration (variable_declarator name: (identifier) @name value: [(call_expression) (satisfies_expression (call_expression)) (as_expression (call_expression))])) @definition.constant)
+(program (export_statement (lexical_declaration (variable_declarator name: (identifier) @name value: [(call_expression) (satisfies_expression (call_expression)) (as_expression (call_expression))])) @definition.constant))

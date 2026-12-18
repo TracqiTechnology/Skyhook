@@ -108,6 +108,9 @@ class SkyhookConfig:
     graph: GraphConfig = field(default_factory=GraphConfig)
     mcp: McpConfig = field(default_factory=McpConfig)
     docs: DocsConfig = field(default_factory=DocsConfig)
+    # Sibling repositories whose maps `impact` joins for wire edges: name -> a
+    # path (relative to this repo) to the repo, its .skyhook/ or a map directory.
+    peers: Dict[str, str] = field(default_factory=dict)
 
 
 def default_config() -> SkyhookConfig:
@@ -168,6 +171,9 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
     docs = data.get("docs", {})
     if isinstance(docs, dict):
         cfg.docs.extra_globs = _string_list(docs.get("extraGlobs", docs.get("extra_globs")), cfg.docs.extra_globs)
+    peers = data.get("peers", {})
+    if isinstance(peers, dict):
+        cfg.peers = {str(name): str(path) for name, path in peers.items() if str(path).strip()}
     return cfg
 
 

@@ -269,6 +269,8 @@ mcp:
   maxResultChars: 8000
   refreshSeconds: 10
   tools: core  # route, callers_of, impact; "all" adds the other graph queries
+peers:  # sibling repositories for impact's wire edges (see skyhook impact)
+  web: ../web
 docs:
   extraGlobs:
     - "docs/**/*.md"
@@ -450,6 +452,8 @@ skyhook graph query blast-radius src/billing.py      # what an edit impacts
 skyhook graph query exists src/billing.py            # does this path exist?
 skyhook graph query symbols-in-file src/billing.py
 skyhook graph query search Billing
+skyhook graph query consumers BillDetailDto --peer web=../web   # clients that call its routes
+skyhook graph query producers /bills/prioritized --peer api=../api  # the route that answers
 skyhook graph stats
 ```
 
@@ -470,7 +474,8 @@ three by default:
   `wide: true` adds the footprint of a large change.
 - `callers_of`: who calls or uses a symbol, precise edges first.
 - `impact`: what the uncommitted change reaches (callers in other files, tests),
-  and the files that usually change with it.
+  and the files that usually change with it; with `peers` in the config, the
+  other side of each changed HTTP route or call (`wire`).
 
 `mcp.tools: all` adds `find_symbol`, `search`, `symbols_in_file`,
 `callees_of`, `blast_radius`, `file_exists` and `graph_stats`.
@@ -537,6 +542,62 @@ change is under way, this list is sharper than the route's prediction from the t
 same four MxT plan members, five changed files found 46% of the remaining
 changed files in 50, with 37% of the 50 correct. The Stop hook does not show
 this list.
+
+#### The other side of the wire
+
+A response DTO, a serializer setting or a client's schema is a contract with
+another repository, and one repository's call graph cannot see it. Name the
+sibling repositories and `impact` lists the other side of each changed HTTP
+route or call:
+
+```sh
+skyhook impact --peer web=../billfold-web --peer ios=../billfold-ios
+```
+
+(a relative path is from the working directory), or once, in
+`.skyhook/config.yaml` (relative to the repo; `--peer` wins for the same name):
+
+```yaml
+peers:
+  web: ../billfold-web        # the repo, its .skyhook/, or a map directory
+  ios: ../billfold-ios
+```
+
+Each map keeps the routes its repository serves (Spring mapping annotations in
+Kotlin and Java, Phoenix router scopes, verbs and `resources`) and the paths it
+calls (string and template literals passed to a call, path constants passed by
+name, segment lists such as `listOf("admiral", "plans", id)`, in TypeScript,
+JavaScript, Kotlin, Swift and Java). Security matchers, navigation and string
+tests are not calls. `impact` opens each peer's map read-only and joins them by path:
+
+- A changed handler, or a changed type its response holds (up to three levels
+  down), lists the peer's calls to that route, with the schema each parses with
+  and the peer's tests that reach the call.
+- A changed calling function, or a changed schema it parses with (and the
+  schemas in its file built from it), lists the route that answers, with its
+  response type and the types that type holds.
+- A changed JSON library dependency, or a line that configures the app's
+  serializer (`setSerializationInclusion`, `SerializationFeature`,
+  `registerTypeAdapter`, `default-property-inclusion`, ...) in application
+  config or in a configuration class, converter or content-negotiation setup,
+  is reported against every route, with how many peer calls reach them
+  (`wireWide`). Tests, test-scoped dependencies, docs, comments, imports, a
+  class's private mapper, a mapper built for an HTTP client the app calls, and
+  XML, CSV or YAML mappers never are.
+
+Paths match from the end, segment by segment, so a client's own prefix
+(`/api` added by its HTTP helper, `/api/billfold` behind a proxy) does not
+stop a match; such a match, or one through a route parameter, is marked
+`approximate` (`~` in the text). A client's interpolated segment never matches
+a literal route segment. When a call fits several routes, a literal route wins
+over a parameter one beside it, a route whose extra prefix holds a parameter the
+call never fills loses, and a route the call spells in full wins over one with
+an extra prefix; routes left tied (`/admin/x` and `/api/x` for a call to `/x`)
+are all listed. A peer with no map, or a map from another Skyhook version, is a note in
+`wireNotes`, never an error. Without peers, the output has no `wire` keys.
+
+The match says where to look, not what crosses: confirm a field against the
+serializer's real output (null omission, naming strategy) before you rely on it.
 
 ### `skyhook hook`
 

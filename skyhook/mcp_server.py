@@ -552,21 +552,36 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
     def impact() -> str:
         """What your uncommitted change reaches: the functions it touches, code in
         other files that calls them, the tests that exercise them, and the files
-        that usually change with the ones you changed (alsoChange)."""
+        that usually change with the ones you changed (alsoChange). With peers in
+        the config, also the other side of each changed HTTP route or call (wire)."""
         if repo_root is None:
             return _dumps({"error": "impact needs the repository root; start the server with --repo."})
+        from .config import load_config
         from .footprint import next_files
-        from .impact import diff_hunks, diff_impact
+        from .impact import diff_hunks, diff_impact, render_wire
+        from .wirelink import close_peers, open_peers
 
-        hunks = diff_hunks(Path(repo_root))
-        result = diff_impact(store, hunks, Path(repo_root))
+        root = Path(repo_root)
+        specs = load_config(root, None).peers
+        peers = open_peers(specs, base=root) if specs else None
+        try:
+            hunks = diff_hunks(root)
+            result = diff_impact(store, hunks, root, peers=peers)
+        finally:
+            close_peers(peers or ())
         out = {
             "changed": [f"{c['path']}:{c['lines'][0]} {c['name']}" for c in result["changed"]],
             "callers": [f"{c['path']}:{c['line'] or '?'} {c['name']} -> {c['reaches']}" for c in result["callers"]],
             "tests": result["tests"],
-            "alsoChange": next_files(store, Path(repo_root), list(hunks)),
+            "alsoChange": next_files(store, root, list(hunks)),
         }
-        return _fit(out, [(out, "alsoChange", 5), (out, "callers", 3), (out, "changed", 3)])
+        wire_text = render_wire(result) if peers is not None else ""
+        if wire_text:
+            out["wire"] = wire_text.splitlines()
+        shrink = [(out, "alsoChange", 5), (out, "callers", 3), (out, "changed", 3)]
+        if "wire" in out:
+            shrink.append((out, "wire", 6))
+        return _fit(out, shrink)
 
     return server
 

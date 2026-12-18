@@ -89,9 +89,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_args(gquery, provider=False)
     gquery.add_argument(
         "kind",
-        choices=["defs", "callers", "callees", "blast-radius", "exists", "symbols-in-file", "search"],
+        choices=["defs", "callers", "callees", "blast-radius", "exists", "symbols-in-file", "search",
+                 "consumers", "producers"],
     )
-    gquery.add_argument("arg", help="symbol name, file path, or search text")
+    gquery.add_argument("arg", help="symbol name, file path, route path, or search text")
+    gquery.add_argument("--peer", action="append", metavar="NAME=PATH",
+                        help="a sibling repository's map, for consumers/producers (repeatable; config: peers)")
     gquery.add_argument("--json", action="store_true", help="emit JSON")
     gquery.add_argument("--depth", type=int, default=3, help="blast-radius depth")
     gquery.add_argument("--strict", action="store_true", help="resolved-only (no candidate matches)")
@@ -114,6 +117,9 @@ def build_parser() -> argparse.ArgumentParser:
     impact.add_argument("--json", action="store_true", help="emit JSON")
     impact.add_argument("--next", type=int, default=NEXT_FILES, metavar="N",
                         help=f"list up to N files that usually change with the changed ones (default {NEXT_FILES}, 0 to skip)")
+    impact.add_argument("--peer", action="append", metavar="NAME=PATH",
+                        help="a sibling repository's map (its repo, .skyhook/ or map directory): list the other side "
+                             "of each changed HTTP route or call (repeatable; config: peers)")
 
     hook = sub.add_parser("hook", help="agent hooks (reads the hook payload on stdin)")
     hook.add_argument(
@@ -309,6 +315,24 @@ def cmd_graph(args: argparse.Namespace) -> int:
         if sub == "stats":
             _emit_graph(store.stats(), args)
             return 0
+        if sub == "query" and args.kind in ("consumers", "producers"):
+            from .impact import render_wire
+            from .wirelink import close_peers, lookup
+
+            peers = _open_peers(args, cfg, repo_root)
+            if not peers:
+                raise ValueError(f"graph query {args.kind} needs a sibling map: --peer NAME=PATH or peers in the config")
+            try:
+                result = lookup(store, peers, args.arg, args.kind)
+            finally:
+                close_peers(peers)
+            if getattr(args, "json", False):
+                import json as _json
+
+                print(_json.dumps(result, indent=2))
+            else:
+                print(render_wire(result) or f"no {args.kind} of {args.arg} in the peers' maps")
+            return 0
         if sub == "query":
             _emit_graph(_run_graph_query(store, args), args)
             return 0
@@ -498,20 +522,43 @@ def cmd_impact(args: argparse.Namespace) -> int:
     root = _git_toplevel(repo_root) or repo_root
     db_path = _ensure_graph(root, cfg, out_dir)
     store = GraphStore(str(db_path), read_only=True)
+    peers = _open_peers(args, cfg, repo_root)
     try:
         hunks = diff_hunks(root, args.base)
-        impact = diff_impact(store, hunks, root)
+        impact = diff_impact(store, hunks, root, peers=peers)
         impact["alsoChange"] = next_files(store, root, list(hunks), args.next) if args.next > 0 else []
     finally:
         store.close()
+        if peers:
+            from .wirelink import close_peers
+
+            close_peers(peers)
     if args.json:
         print(_json.dumps(impact, indent=2))
         return 0
+    from .impact import render_wire
+
     parts = [render_impact(impact)] if impact["changed"] else ["skyhook impact: no changed source symbols"]
+    if not impact["changed"] and render_wire(impact):
+        parts.append(render_wire(impact))
     if impact["alsoChange"]:
         parts.append(render_next(impact["alsoChange"]))
     print("\n".join(parts))
     return 0
+
+
+def _open_peers(args: argparse.Namespace, cfg, root: Path):
+    """The peers named by ``--peer`` (a relative path is from the working
+    directory, as a shell argument is) and the config's ``peers`` (relative to
+    the repo), opened read-only; None when there are none (the output then has
+    no wire keys). ``--peer`` wins over the config for the same name."""
+    from .wirelink import open_peers, parse_peer_args
+
+    given = parse_peer_args(getattr(args, "peer", None))
+    configured = {name: path for name, path in cfg.peers.items() if name not in given}
+    if not given and not configured:
+        return None
+    return open_peers(configured, base=root) + open_peers(given, base=Path.cwd())
 
 
 def cmd_hook(args: argparse.Namespace) -> int:

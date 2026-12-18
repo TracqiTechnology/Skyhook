@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from typing import Dict, List, Optional
 
+from . import endpoints as _endpoints
 from . import grammars, terms
 
 # Skyhook language string -> query subdirectory name.
@@ -121,6 +122,8 @@ class FileAST:
     # Ranking units: (index into ``defs`` or None for top-level lines, term counts,
     # token count). See :mod:`skyhook.terms`.
     units: List[tuple] = field(default_factory=list)
+    # HTTP routes the file serves and paths it calls (see skyhook.endpoints).
+    endpoints: List["_endpoints.Endpoint"] = field(default_factory=list)
     had_error: bool = False
     parsed: bool = False  # True when tree-sitter actually ran
 
@@ -234,6 +237,12 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
             if len(result.defs) >= _DEFS_CAP:
                 break
 
+    # A top-level `const x = make(() => ...)` is a function; the constant
+    # pattern matching the same declaration is dropped.
+    functions = {(d.name, d.start_byte) for d in result.defs if d.structural_kind != "constant"}
+    if functions:
+        result.defs = [d for d in result.defs if d.structural_kind != "constant" or (d.name, d.start_byte) not in functions]
+
     # Second pass: scope + method-vs-function (needs the full def set).
     for d in result.defs:
         parent = _enclosing(d.start_byte, result.defs, exclude=d)
@@ -333,6 +342,9 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
                 count += 1
             if count >= _REFS_CAP:
                 break
+
+    # --- endpoints served and called, for wire edges (see skyhook.endpoints) ---
+    result.endpoints = _endpoints.extract(language, root, source, result.defs, ext)
 
     # --- words, for ranking where a task lands (see skyhook.terms) ---
     try:
