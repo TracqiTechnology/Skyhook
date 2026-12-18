@@ -22,7 +22,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
@@ -92,7 +92,20 @@ CREATE TABLE IF NOT EXISTS terms (
     term TEXT NOT NULL,
     tf INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS endpoints (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+    role TEXT NOT NULL,
+    method TEXT,
+    path TEXT NOT NULL,
+    line INTEGER,
+    handler TEXT,
+    types TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+CREATE INDEX IF NOT EXISTS idx_endpoints_role ON endpoints(role);
+CREATE INDEX IF NOT EXISTS idx_endpoints_file ON endpoints(file_id);
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
 CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls(callee_name);
 CREATE INDEX IF NOT EXISTS idx_calls_resolved ON calls(resolved_symbol_id);
@@ -108,7 +121,7 @@ CREATE INDEX IF NOT EXISTS idx_terms_term ON terms(term);
 CREATE INDEX IF NOT EXISTS idx_terms_unit ON terms(unit_id);
 """
 
-_TABLES = ("terms", "term_units", "call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
+_TABLES = ("endpoints", "terms", "term_units", "call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
 
 
 def _symbol_uid(path: str, structural_kind: str, scope: Optional[str], name: str, occ: int) -> str:
@@ -307,6 +320,15 @@ class GraphStore:
                 (file_id, imp.target, imp.line),
             )
             summary["imports"] += 1
+
+        # Endpoints the file serves or calls (wire edges join them across repos).
+        for e in getattr(fa, "endpoints", None) or ():
+            self.conn.execute(
+                "INSERT INTO endpoints(file_id, symbol_id, role, method, path, line, handler, types)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (file_id, name_to_id.get(e.enclosing) if e.enclosing else None, e.role, e.method, e.path,
+                 e.line, e.handler, ",".join(e.types) if e.types else None),
+            )
 
         # Calls (unresolved; resolve_calls fills resolved_symbol_id later).
         for c in fa.calls:
@@ -830,6 +852,31 @@ class GraphStore:
                     }
                 )
         return out
+
+    def endpoints(self, role: Optional[str] = None) -> List[Dict]:
+        """The HTTP routes this repo serves and the paths it calls (see
+        skyhook.endpoints), with the symbol each sits in. Empty for a graph
+        built before endpoints were extracted."""
+        try:
+            rows = self.conn.execute(
+                "SELECT e.role AS role, e.method AS method, e.path AS path, e.line AS line, e.handler AS handler, "
+                "e.types AS types, e.symbol_id AS symbol_id, s.name AS name, s.structural_kind AS structural_kind, "
+                "f.path AS file, f.is_test AS is_test FROM endpoints e JOIN files f ON e.file_id=f.id "
+                "LEFT JOIN symbols s ON e.symbol_id=s.id" + (" WHERE e.role=?" if role else "")
+                + " ORDER BY f.path, e.line",
+                (role,) if role else (),
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+        return [
+            {
+                "role": r["role"], "method": r["method"], "path": r["path"], "line": r["line"],
+                "handler": r["handler"], "types": [t for t in (r["types"] or "").split(",") if t],
+                "symbolId": r["symbol_id"], "name": r["name"], "structuralKind": r["structural_kind"],
+                "file": r["file"], "isTest": bool(r["is_test"]),
+            }
+            for r in rows
+        ]
 
     def test_files(self) -> List[str]:
         return [r["path"] for r in self.conn.execute("SELECT path FROM files WHERE is_test=1 ORDER BY path")]

@@ -16,6 +16,10 @@ scan:
     - .gradle
     - .sim-worktrees
   maxFiles: 5000
+# Sibling repositories whose maps `skyhook impact` joins to list the other side
+# of a changed HTTP route or call (the repo, its .skyhook/, or a map directory).
+# peers:
+#   web: ../web
 docs:
   extraGlobs:
     - "docs/**/*.md"

@@ -62,12 +62,17 @@ def diff_hunks(repo_root: Path, base: str = "HEAD") -> Dict[str, List[int]]:
     return out
 
 
-def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[Path] = None) -> Dict[str, Any]:
+def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[Path] = None,
+                peers: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
     """Changed symbols, the other files' code that reaches them, and the tests.
 
     With ``root``, a changed constant or module attribute (``BLOCKING = ...``,
     ``@blocking_kinds ~w(...)``) also changes the functions in its file that read
-    it: that is how its change reaches callers and their tests."""
+    it: that is how its change reaches callers and their tests.
+
+    With ``peers`` (:func:`skyhook.wirelink.open_peers`), the result also has
+    ``wire``: the other side of each changed HTTP route or call in the peers'
+    maps (see :mod:`skyhook.wirelink`)."""
     from .route import _CONTAINERS, _rrf, _subject
 
     changed: List[Dict[str, Any]] = []
@@ -85,8 +90,12 @@ def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[P
             changed.extend(readers)
             defined.extend(names)
     changed = [s for s in changed if not _is_test(store, s["path"])]
+    touched = list(changed)  # types included: a changed DTO is a changed contract, whatever else changed beside it
     if not changed:
-        return {"changed": [], "callers": [], "tests": [], "naming": []}
+        empty: Dict[str, Any] = {"changed": [], "callers": [], "tests": [], "naming": []}
+        if peers is not None:
+            empty.update(_wire(store, peers, [], [], defined, hunks, root))
+        return empty
     # A line between functions (a comment, a module attribute) lands on the
     # module or class. Every user of the module is not the change's reach: when
     # a function in the same file changed too, that function speaks for it; a
@@ -153,12 +162,25 @@ def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[P
     shown: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for s in changed:
         shown.setdefault((s["path"], s["name"]), {"path": s["path"], "name": s["name"], "lines": [s["startLine"], s["endLine"]]})
-    return {
+    result: Dict[str, Any] = {
         "changed": list(shown.values()),
         "callers": ranked_callers,
         "tests": tests,
         "naming": [test for test in naming if test in tests],  # listed tests that name what changed
     }
+    if peers is not None:
+        result.update(_wire(store, peers, touched, surface, defined, hunks, root))
+    return result
+
+
+def _wire(store: Any, peers: Sequence[Any], changed: Sequence[Mapping[str, Any]], surface: Sequence[int],
+          defined: Sequence[str], hunks: Mapping[str, Sequence[int]], root: Optional[Path]) -> Dict[str, Any]:
+    from .wirelink import wire
+
+    try:
+        return wire(store, peers, changed, surface, defined, hunks, root)
+    except sqlite3.Error as exc:
+        return {"wire": [], "wireNotes": [f"wire edges unavailable: {exc}"]}
 
 
 # A line that defines a value outside any function: an Elixir/Ruby module
@@ -187,11 +209,17 @@ def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: S
         (path,),
     ).fetchall()
     leaves = [dict(r) for r in rows if (r["structuralKind"] or "") not in containers]
+    # A constant is a value, not code that runs: a change inside one reaches
+    # the code that reads it, as a module attribute's does.
+    runs = [s for s in leaves if s.get("structuralKind") != "constant"]
 
     def in_leaf(number: int) -> bool:
-        return any((s.get("startLine") or 0) <= number <= (s.get("endLine") or 0) for s in leaves)
+        return any((s.get("startLine") or 0) <= number <= (s.get("endLine") or 0) for s in runs)
 
     names: Dict[str, bool] = {}  # name -> is a module attribute
+    for s in symbols:
+        if s.get("structuralKind") == "constant" and len(s.get("name") or "") >= 3:
+            names[s["name"]] = False
     for number in lines:
         if not 1 <= number <= len(text) or in_leaf(number):
             continue
@@ -209,18 +237,27 @@ def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: S
                 break
     if not names:
         return [], []
-    patterns = [re.compile((r"@" if attr else r"(?<![\w.])") + re.escape(name) + r"\b") for name, attr in names.items()]
     taken = {s["id"] for s in symbols}
     out: List[Dict[str, Any]] = []
-    for s in leaves:
-        if s["id"] in taken:
-            continue
-        body = "\n".join(text[(s.get("startLine") or 1) - 1 : s.get("endLine") or 0])
-        if any(p.search(body) for p in patterns):
-            out.append({
-                "id": s["id"], "name": s["name"], "path": path, "structuralKind": s.get("structuralKind"),
-                "startLine": s.get("startLine"), "endLine": s.get("endLine"),
-            })
+    pending = dict(names)
+    for _ in range(3):  # a constant built from a changed one changes too: `z.array(rowSchema)`
+        patterns = [re.compile((r"@" if attr else r"(?<![\w.])") + re.escape(name) + r"\b") for name, attr in pending.items()]
+        pending = {}
+        for s in leaves:
+            if s["id"] in taken:
+                continue
+            body = "\n".join(text[(s.get("startLine") or 1) - 1 : s.get("endLine") or 0])
+            if any(p.search(body) for p in patterns):
+                taken.add(s["id"])
+                out.append({
+                    "id": s["id"], "name": s["name"], "path": path, "structuralKind": s.get("structuralKind"),
+                    "startLine": s.get("startLine"), "endLine": s.get("endLine"),
+                })
+                if s.get("structuralKind") == "constant" and s["name"] not in names:
+                    names[s["name"]] = False
+                    pending[s["name"]] = False
+        if not pending:
+            break
     return out, list(names)
 
 
@@ -269,6 +306,40 @@ def render_impact(impact: Mapping[str, Any], callers: Optional[Sequence[Mapping[
     if tests:
         lines.append("Tests that exercise it:")
         lines.extend(f"  - {t}" for t in tests)
+    wire_text = render_wire(impact)
+    if wire_text:
+        lines.append(wire_text)
+    return "\n".join(lines)
+
+
+def render_wire(impact: Mapping[str, Any]) -> str:
+    """The other side of the changed routes and calls, as plain text."""
+    lines: List[str] = []
+    for entry in impact.get("wire") or ():
+        local = entry["local"]
+        via = f" (via {', '.join(local['via'][:3])})" if local.get("via") else ""
+        who = "Clients that call" if entry["side"] == "consumers" else "Routes that answer"
+        lines.append(f"{who} {entry['endpoint']}, {local['name']} {local['path']}:{local['line']}{via}:")
+        for site in entry["sites"]:
+            mark = " ~" if site.get("approximate") else ""
+            types = site.get("types") or []
+            shown = ", ".join(f"{t['name']} {t['path']}:{t['line']}" if t.get("path") else t["name"] for t in types[:3])
+            lines.append(f"  - {site['peer']}:{site['path']}:{site['line']} {site['name']} {site['endpoint']}{mark}"
+                         + (f" [{shown}]" if shown else ""))
+            for test in site.get("tests") or ():
+                lines.append(f"      test {site['peer']}:{test}")
+        if entry.get("moreSites"):
+            lines.append(f"  - and {entry['moreSites']} more")
+    wide = impact.get("wireWide")
+    if wide:
+        reach = ", ".join(f"{p['peer']} ({p['calls']} calls in {p['files']} files)" for p in wide["peers"]) or "no peer calls them"
+        lines.append(f"{wide['at']} changes how all {wide['routes']} routes serialize their responses; their clients: {reach}.")
+    if impact.get("wireMore"):
+        lines.append(f"And {impact['wireMore']} more changed routes or calls with another side (--json lists them).")
+    for note in impact.get("wireNotes") or ():
+        lines.append(f"(wire: {note})")
+    if lines and (impact.get("wire") or wide):
+        lines.insert(0, "Other side of the wire (confirm against the serializer's real output):")
     return "\n".join(lines)
 
 
