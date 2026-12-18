@@ -309,6 +309,47 @@ boot, and no listed test names the function they changed, so there was nothing t
 Still open: that `station.ex` misroute (2 of 8 on p7), and the sentence weighting, which has been
 measured only on the bugs it was tuned on.
 
+## Sixth pass: changes wider than a route (2026-12)
+
+The bench above measures how soon an agent reaches *a* file the fix needs. A different question
+came from planning: which files will a plan member change? A route answers it poorly. On four
+MxT plan members (PRs #224 theme, #225 projects, #227 logs, #228 draft revision), each routed from
+its original brief on a graph built at its base commit, the route's 20 files held 39% of files
+that changed and found 18% of the 25 to 81 existing files each member changed. A quarter to half
+of each member's files were new, which no path prediction can name; directory-level prediction
+did no better.
+
+Two additions, scored the same way (existing changed files, tests included):
+
+| what | files listed | precision | recall |
+|---|---|---|---|
+| route (today) | ≤20 | 39% | 18% |
+| `route --wide` | 50 | 32% | 34% |
+| `route --wide` | 100 | 20% | 44% |
+| `route --wide 150` | 150 | 16% | 53% |
+| `impact` alsoChange, after 5 of the member's files changed (20 draws) | 50 | 37% | 46% |
+
+`--wide` fuses the task's words over every file (BM25 on code plus path and name matches, no cap)
+with git co-change seeded by the route's files. Text alone did as well at 100 on average but
+varied more: 88% on the theme member, 23% on #228. History alone more than doubled recall at 50 on #227
+and #228. A call-and-import fan-out from the route's files added nothing for `--wide`, so it is
+left out. For `alsoChange`, the fan-out matters: matching any import from a changed file's package, not
+only its class name, lifted recall from 36% to 46%, because Kotlin files import a package's
+classes and top-level functions by name.
+
+The ceiling: every signal together reaches 95% of the changed files, but only by listing about
+450 of the repo's 550. A brief that describes a feature rather than the code (#225's "customers,
+cars and revisions") gives the text nothing to match: 8% recall in the route, 32% at 100.
+Four members from one repository is a small sample; treat the numbers as a direction.
+
+New files were measured too, and nothing ships for them. Of the 102 code files the four members
+created, 59 went into directories that did not exist at the base commit. Naming ten directories
+(the new file's own, or the nearest existing one above it, counts as a hit) placed 36% of them when
+the directories came from the `--wide` footprint (84% on the theme member, 0% on #227). Taking
+the ten directories where the repo's recent commits added files placed 51%, but that list was the
+same for every member (the replay tests, `ui/components`): it describes the repo, not the task.
+Neither tells an agent where its new files belong.
+
 ## The honest takeaway
 
 Skyhook's measured value is not correctness, and not a headline token multiplier. It is

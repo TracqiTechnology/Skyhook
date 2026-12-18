@@ -304,10 +304,14 @@ def compact_edit_route(pack: Mapping[str, Any]) -> Dict[str, Any]:
 def compact_route(pack: Mapping[str, Any]) -> str:
     """The route pack an MCP client receives. Edit profiles with a graph get
     :func:`compact_edit_route`; planning profiles keep the map's docs and areas."""
+    footprint = list((pack.get("footprint") or {}).get("files") or [])
     if pack.get("profile") in EDIT_PROFILES and pack.get("startHere"):
         out = compact_edit_route(pack)
         shrinkable: List[Tuple[Dict[str, Any], str, int]] = [(out, "alsoLikely", 0), (out, "tests", 2)]
         shrinkable += [(out["callers"], key, 1) for key in out["callers"]]
+        if footprint:
+            out["footprint"] = footprint
+            shrinkable.insert(0, (out, "footprint", 20))
         return _fit(out, shrinkable)
     out: Dict[str, Any] = {
         "profile": pack.get("profile"),
@@ -353,6 +357,9 @@ def compact_route(pack: Mapping[str, Any]) -> str:
     coverage = pack.get("graphCoverage") or {}
     if coverage.get("precisionOfResolvedPct") is not None:
         out["graphPrecisionPct"] = coverage["precisionOfResolvedPct"]
+    if footprint:
+        out["footprint"] = footprint
+        shrinkable.insert(0, (out, "footprint", 20))
     return _fit(out, shrinkable)
 
 
@@ -397,10 +404,11 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
     extra = _tool(server) if tools == "all" else (lambda fn: fn)
 
     @core
-    def route(task: str, profile: str = "implementation") -> str:
+    def route(task: str, profile: str = "implementation", wide: bool = False) -> str:
         """Where a coding task lands: file:lines and symbols to open first, tests
         that reach them, and their callers in other files. Call it before
-        grepping. `task` is the request or bug report as given."""
+        grepping. `task` is the request or bug report as given. `wide`: also
+        list the files a large change (a refactor, a restyle) is likely to touch."""
         data = map_data
         if data is None:
             # The repo commits no map.json: use the map generated with the graph.
@@ -410,7 +418,10 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
             return _dumps({"error": "no Skyhook map found; run `skyhook init` first to "
                                     "generate .skyhook/map.json, then retry route."})
         from .route import build_route
-        return compact_route(build_route(data, task, profile=profile, graph=store, repo_root=repo_root))
+        from .footprint import WIDE_FILES
+
+        return compact_route(build_route(data, task, profile=profile, graph=store, repo_root=repo_root,
+                                         wide=WIDE_FILES if wide else 0))
 
     @extra
     def find_symbol(name: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
@@ -540,18 +551,22 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
     @core
     def impact() -> str:
         """What your uncommitted change reaches: the functions it touches, code in
-        other files that calls them, and the tests that exercise them."""
+        other files that calls them, the tests that exercise them, and the files
+        that usually change with the ones you changed (alsoChange)."""
         if repo_root is None:
             return _dumps({"error": "impact needs the repository root; start the server with --repo."})
+        from .footprint import next_files
         from .impact import diff_hunks, diff_impact
 
-        result = diff_impact(store, diff_hunks(Path(repo_root)), Path(repo_root))
+        hunks = diff_hunks(Path(repo_root))
+        result = diff_impact(store, hunks, Path(repo_root))
         out = {
             "changed": [f"{c['path']}:{c['lines'][0]} {c['name']}" for c in result["changed"]],
             "callers": [f"{c['path']}:{c['line'] or '?'} {c['name']} -> {c['reaches']}" for c in result["callers"]],
             "tests": result["tests"],
+            "alsoChange": next_files(store, Path(repo_root), list(hunks)),
         }
-        return _fit(out, [(out, "callers", 3), (out, "changed", 3)])
+        return _fit(out, [(out, "alsoChange", 5), (out, "callers", 3), (out, "changed", 3)])
 
     return server
 

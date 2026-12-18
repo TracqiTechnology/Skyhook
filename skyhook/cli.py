@@ -10,6 +10,7 @@ from typing import Any, Mapping, Optional, Sequence
 from .analysis import enrich_map
 from .artifacts import check_outputs, load_existing_map, output_dir, outputs_would_change, write_outputs, write_route
 from .config import load_config
+from .footprint import NEXT_FILES, WIDE_FILES
 from .model import ModelError, choose_orienter
 from .render import render_route_markdown
 from .route import DEFAULT_PROFILE, build_route, profile_names
@@ -72,6 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
     route.add_argument("--format", choices=["markdown", "json", "brief"], default="markdown",
                        help="output format (brief: the few lines the prompt hook adds to an agent's context)")
     route.add_argument("--save", action="store_true", help="write route artifacts under .skyhook/routes")
+    route.add_argument("--wide", nargs="?", type=int, const=WIDE_FILES, default=0, metavar="N",
+                       help=f"also list up to N files (default {WIDE_FILES}) a large change such as a refactor "
+                            "is likely to touch")
 
     graph = sub.add_parser("graph", help="build or query the AST symbol+call graph")
     gsub = graph.add_subparsers(dest="graph_command")
@@ -108,6 +112,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_args(impact, provider=False)
     impact.add_argument("--base", default="HEAD", help="compare the working tree against this ref (default HEAD)")
     impact.add_argument("--json", action="store_true", help="emit JSON")
+    impact.add_argument("--next", type=int, default=NEXT_FILES, metavar="N",
+                        help=f"list up to N files that usually change with the changed ones (default {NEXT_FILES}, 0 to skip)")
 
     hook = sub.add_parser("hook", help="agent hooks (reads the hook payload on stdin)")
     hook.add_argument(
@@ -485,22 +491,26 @@ def cmd_impact(args: argparse.Namespace) -> int:
     import json as _json
 
     from .graphstore import GraphStore
-    from .impact import diff_hunks, diff_impact, render_impact
+    from .footprint import next_files
+    from .impact import diff_hunks, diff_impact, render_impact, render_next
 
     repo_root, cfg, out_dir = load_runtime(args)
     root = _git_toplevel(repo_root) or repo_root
     db_path = _ensure_graph(root, cfg, out_dir)
     store = GraphStore(str(db_path), read_only=True)
     try:
-        impact = diff_impact(store, diff_hunks(root, args.base), root)
+        hunks = diff_hunks(root, args.base)
+        impact = diff_impact(store, hunks, root)
+        impact["alsoChange"] = next_files(store, root, list(hunks), args.next) if args.next > 0 else []
     finally:
         store.close()
     if args.json:
         print(_json.dumps(impact, indent=2))
-    elif not impact["changed"]:
-        print("skyhook impact: no changed source symbols")
-    else:
-        print(render_impact(impact))
+        return 0
+    parts = [render_impact(impact)] if impact["changed"] else ["skyhook impact: no changed source symbols"]
+    if impact["alsoChange"]:
+        parts.append(render_next(impact["alsoChange"]))
+    print("\n".join(parts))
     return 0
 
 
@@ -645,7 +655,8 @@ def cmd_route(args: argparse.Namespace) -> int:
         raise ModelError("map failed validation: " + "; ".join(errors))
     graph = _open_graph(out_dir)
     try:
-        route = build_route(data, _read_task(args), profile=args.profile, graph=graph, repo_root=repo_root)
+        route = build_route(data, _read_task(args), profile=args.profile, graph=graph, repo_root=repo_root,
+                            wide=max(0, args.wide or 0))
     finally:
         if graph is not None:
             graph.close()

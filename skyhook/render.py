@@ -302,6 +302,11 @@ def render_route_markdown(route: Mapping[str, Any]) -> str:
     _list_field(lines, "Architecture And Design", route.get("architecture", []))
     _list_field(lines, "Constraints And Gotchas", route.get("constraints", []))
     _list_field(lines, "Search Terms", route.get("searchTerms", []))
+    footprint = route.get("footprint") or {}
+    if footprint.get("files"):
+        lines.extend(["## Footprint", "", str(footprint.get("note", "")), ""])
+        lines.extend(f"- `{path}`" for path in footprint["files"])
+        lines.append("")
     _render_call_graph(lines, route)
     coverage = route.get("graphCoverage") or {}
     if coverage.get("note"):
