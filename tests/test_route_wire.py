@@ -117,6 +117,24 @@ class RouteWireTests(unittest.TestCase):
             store.close()
         self.assertEqual([e["local"]["name"] for e in ranked["wire"]], ["prioritized", "get"])
 
+    def test_a_route_reached_through_a_start_s_type_ranks_with_that_start(self):
+        # The best start is the DTO: the route that returns it comes first,
+        # though its handler sits in the controller, a later start.
+        from skyhook.graphstore import GraphStore
+        from skyhook.wirelink import close_peers, for_route, open_peers
+
+        store = GraphStore(str(self.server / ".skyhook" / "graph.db"), read_only=True)
+        peers = open_peers({"web": str(self.client)})
+        try:
+            ranked = for_route(store, peers, [
+                {"path": "src/main/kotlin/demo/api/BillDtos.kt", "lines": [22, 24]},
+                {"path": "src/main/kotlin/demo/api/BillController.kt", "lines": [6, 7]},
+            ])
+        finally:
+            close_peers(peers)
+            store.close()
+        self.assertEqual([e["local"]["name"] for e in ranked["wire"]][:2], ["prioritized", "get"])
+
     def test_a_peer_with_no_map_and_no_wire_adds_nothing_to_the_brief(self):
         # A committed config's peers may not be beside a worktree: with no
         # other side found, the brief is the plain one; JSON keeps the note.
@@ -202,6 +220,44 @@ class McpRouteWireTests(unittest.TestCase):
         self.assertNotIn("error", wired)
         self.assertEqual(wired["startHere"], json.loads(plain)["startHere"])
         self.assertLessEqual(len(json.dumps(wired, separators=(",", ":"), ensure_ascii=False)), len(plain) + 40)
+
+    def test_a_wire_cut_to_fit_keeps_its_first_entry_whole_or_is_left_out(self):
+        if importlib.util.find_spec("mcp") is None:
+            self.skipTest("mcp not installed")
+
+        from skyhook.graphstore import GraphStore
+        from skyhook.mcp_server import build_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            server_root = _commit_repo(parent / "server", SERVER)
+            client_root = _commit_repo(parent / "client", CLIENT)
+            for root in (server_root, client_root):
+                self.assertEqual(_run(["init", "--repo", str(root), "--provider", "static"])[0], 0)
+            store = GraphStore(str(server_root / ".skyhook" / "graph.db"), read_only=True)
+            try:
+                map_data = json.loads((server_root / ".skyhook" / "map.json").read_text(encoding="utf-8"))
+                server = build_server(store, map_data=map_data, repo_root=server_root)
+
+                async def call():
+                    res = await server.call_tool("route", {"task": DTO_TASK})
+                    content = res[0] if isinstance(res, tuple) else res
+                    return json.loads(content[0].text)
+
+                plain = len(json.dumps(asyncio.run(call()), separators=(",", ":"), ensure_ascii=False))
+                (server_root / ".skyhook" / "config.yaml").write_text("peers:\n  web: ../client\n", encoding="utf-8")
+                results = []
+                for extra in range(40, 600, 20):
+                    with mock.patch.dict(os.environ, {"SKYHOOK_MCP_MAX_CHARS": str(plain + extra)}):
+                        results.append(asyncio.run(call()))
+            finally:
+                store.close()
+        wired = [r["wire"] for r in results if "wire" in r]
+        self.assertTrue(wired, "the wire fits at some budget")
+        for wire in wired:
+            self.assertGreaterEqual(len(wire), 3, wire)
+            self.assertTrue(wire[1].startswith("- "), wire)
+            self.assertTrue(wire[2].startswith("  - web:"), wire)
 
 
 if __name__ == "__main__":

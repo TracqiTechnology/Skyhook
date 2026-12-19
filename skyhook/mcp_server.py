@@ -326,7 +326,7 @@ def _compact_route(pack: Mapping[str, Any], wire: List[str]) -> str:
             shrinkable.insert(0, (out, "footprint", 20))
         if wire:
             out["wire"] = wire
-            shrinkable.append((out, "wire", 2))
+            shrinkable.append((out, "wire", _first_entry_lines(wire)))
         return _fit(out, shrinkable)
     out: Dict[str, Any] = {
         "profile": pack.get("profile"),
@@ -377,8 +377,17 @@ def _compact_route(pack: Mapping[str, Any], wire: List[str]) -> str:
         shrinkable.insert(0, (out, "footprint", 20))
     if wire:
         out["wire"] = wire
-        shrinkable.append((out, "wire", 2))
+        shrinkable.append((out, "wire", _first_entry_lines(wire)))
     return _fit(out, shrinkable)
+
+
+def _first_entry_lines(wire: Sequence[str]) -> int:
+    """How many of ``wire``'s lines hold its title and first entry whole (the
+    route or call, then its indented sites): never cut below that."""
+    count = 2
+    while count < len(wire) and wire[count].startswith("  "):
+        count += 1
+    return min(count, len(wire))
 
 
 def _tool(server):

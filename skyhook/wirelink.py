@@ -596,23 +596,28 @@ def for_route(store: Any, peers: Sequence[Peer], starts: Sequence[Mapping[str, A
     changed: List[Dict[str, Any]] = []
     hunks: Dict[str, List[int]] = {}
     regions: List[Tuple[str, int, int]] = []
+    named: Dict[str, int] = {}
     for start in starts:
         lines = start.get("lines")
         if not lines or not store.file_exists(start["path"]):
             continue
         first, last = int(lines[0]), int(lines[1])
-        regions.append((start["path"], first, last))
         span = list(range(first, last + 1))
         hunks.setdefault(start["path"], []).extend(span)
-        changed.extend(store.symbols_at(start["path"], span, callable_first=True))
+        symbols = store.symbols_at(start["path"], span, callable_first=True)
+        for symbol in symbols:
+            named.setdefault(symbol.get("name"), len(regions))
+        regions.append((start["path"], first, last))
+        changed.extend(symbols)
 
     def rank(local: Mapping[str, Any]) -> int:
-        """The first start whose region holds the entry (its rank in the route)."""
+        """The best start that leads to the entry: the first whose region holds
+        it, or whose symbols it was reached through (``via``: a DTO it returns)."""
         line = local.get("line") or 0
-        for index, (path, first, last) in enumerate(regions):
-            if local.get("path") == path and first <= line <= last:
-                return index
-        return len(regions)
+        ranks = [index for index, (path, first, last) in enumerate(regions)
+                 if local.get("path") == path and first <= line <= last]
+        ranks += [named[name] for name in local.get("via") or () if name in named]
+        return min(ranks, default=len(regions))
 
     try:
         return wire(store, peers, changed, [], [], hunks, None, rank=rank)
