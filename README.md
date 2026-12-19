@@ -616,12 +616,16 @@ are all listed. A peer with no map, or a map from another Skyhook version, is a 
 `route` takes the same `--peer` and `peers`, before there is a change to
 compare: it reads its `startHere` regions as if they changed and lists the
 other side of their routes and calls (`wire`, `wireNotes`, `wireMore` in
-`--format json`; at most three of them, two sites each, in `--format brief`;
-an "Other Side Of The Wire" section in markdown). So a plan or a task can see
-that billfold-web parses the route a billfold DTO answers before anyone edits
-it. A route predicts where edits go, so it reports no serializer-wide change
-(`wireWide`); `impact` does, once the change exists. The prompt hook opens no
-peers.
+`--format json`, the best-ranked start's first; at most three of them, two
+sites each, in `--format brief`; an "Other Side Of The Wire" section in
+markdown). So a plan or a task can see that billfold-web parses the route a
+billfold DTO answers before anyone edits it. With no other side found, the
+brief and markdown are the plain route's: a peer's note (a configured `../web`
+that is not beside a worktree) stays in the JSON. The MCP `route` shortens the
+wire with the rest of the result to fit the budget, and leaves it out when the
+route and its first entry cannot both fit. A route predicts where edits go, so
+it reports no serializer-wide change (`wireWide`); `impact` does, once the
+change exists. The prompt hook opens no peers.
 
 The match says where to look, not what crosses: confirm a field against the
 serializer's real output (null omission, naming strategy) before you rely on it.

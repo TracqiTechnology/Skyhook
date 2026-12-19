@@ -2,9 +2,11 @@
 import asyncio
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_wirelink import CLIENT, SERVER, _commit_repo, _has, _run
 
@@ -96,6 +98,35 @@ class RouteWireTests(unittest.TestCase):
         self.assertIn("prioritized GET /api/bills/prioritized (approximate) returns PrioritizedPageDto", brief)
         self.assertNotIn("parses PrioritizedPageDto", brief)
 
+    def test_the_wire_follows_the_order_of_the_starts(self):
+        # The route ranks its starts; the first few entries shown are those of
+        # the best start, not the alphabetically first.
+        from skyhook.graphstore import GraphStore
+        from skyhook.wirelink import close_peers, for_route, open_peers
+
+        controller = "src/main/kotlin/demo/api/BillController.kt"
+        store = GraphStore(str(self.server / ".skyhook" / "graph.db"), read_only=True)
+        peers = open_peers({"web": str(self.client)})
+        try:
+            ranked = for_route(store, peers, [
+                {"path": controller, "lines": [9, 10]},
+                {"path": controller, "lines": [6, 7]},
+            ])
+        finally:
+            close_peers(peers)
+            store.close()
+        self.assertEqual([e["local"]["name"] for e in ranked["wire"]], ["prioritized", "get"])
+
+    def test_a_peer_with_no_map_and_no_wire_adds_nothing_to_the_brief(self):
+        # A committed config's peers may not be beside a worktree: with no
+        # other side found, the brief is the plain one; JSON keeps the note.
+        nowhere = f"web={self.server.parent / 'nowhere'}"
+        brief = self._route(self.server, DTO_TASK, "--peer", nowhere, fmt="brief")
+        self.assertEqual(brief, self._route(self.server, DTO_TASK, fmt="brief"))
+        text = self._route(self.server, DTO_TASK, "--peer", nowhere, fmt="markdown")
+        self.assertNotIn("Other Side Of The Wire", text)
+        self.assertNotIn("no Skyhook map there", text)
+
     def test_the_brief_without_peers_is_what_it_was(self):
         brief = self._route(self.server, DTO_TASK, fmt="brief")
         self.assertNotIn("Other side of the wire", brief)
@@ -138,6 +169,39 @@ class McpRouteWireTests(unittest.TestCase):
                 store.close()
         self.assertNotIn("wire", plain)
         self.assertTrue(any("web:src/features/bills/api/billApi.ts:5 fetchBill" in line for line in wired["wire"]), wired)
+
+    def test_a_route_near_the_budget_keeps_the_route_when_it_adds_the_wire(self):
+        if importlib.util.find_spec("mcp") is None:
+            self.skipTest("mcp not installed")
+
+        from skyhook.graphstore import GraphStore
+        from skyhook.mcp_server import build_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            server_root = _commit_repo(parent / "server", SERVER)
+            client_root = _commit_repo(parent / "client", CLIENT)
+            for root in (server_root, client_root):
+                self.assertEqual(_run(["init", "--repo", str(root), "--provider", "static"])[0], 0)
+            store = GraphStore(str(server_root / ".skyhook" / "graph.db"), read_only=True)
+            try:
+                map_data = json.loads((server_root / ".skyhook" / "map.json").read_text(encoding="utf-8"))
+                server = build_server(store, map_data=map_data, repo_root=server_root)
+
+                async def call():
+                    res = await server.call_tool("route", {"task": DTO_TASK})
+                    content = res[0] if isinstance(res, tuple) else res
+                    return content[0].text
+
+                plain = asyncio.run(call())
+                (server_root / ".skyhook" / "config.yaml").write_text("peers:\n  web: ../client\n", encoding="utf-8")
+                with mock.patch.dict(os.environ, {"SKYHOOK_MCP_MAX_CHARS": str(len(plain) + 40)}):
+                    wired = json.loads(asyncio.run(call()))
+            finally:
+                store.close()
+        self.assertNotIn("error", wired)
+        self.assertEqual(wired["startHere"], json.loads(plain)["startHere"])
+        self.assertLessEqual(len(json.dumps(wired, separators=(",", ":"), ensure_ascii=False)), len(plain) + 40)
 
 
 if __name__ == "__main__":

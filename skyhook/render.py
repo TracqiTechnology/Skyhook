@@ -438,11 +438,13 @@ def route_wire_lines(route: Mapping[str, Any], entries: Optional[int] = None, si
     """A route's ``wire`` as text: for each route or call in its start regions,
     the sibling repository's clients that call it (and the schema each parses
     with) or the route that answers it (and what it returns). At most
-    ``entries`` of them, ``sites`` each; nothing without wire edges."""
+    ``entries`` of them, ``sites`` each; nothing without wire edges, not even
+    a peer's note (a configured peer may not sit beside a worktree: its note
+    stays in the JSON's ``wireNotes``)."""
     wire = list(route.get("wire") or [])
     notes = [f"(wire: {note})" for note in route.get("wireNotes") or ()]
     if not wire:
-        return notes
+        return []
     shown = wire if entries is None else wire[:entries]
     lines = ["Other side of the wire (code in a sibling repository that calls or answers what these regions hold; "
              "confirm against the serializer's real output):"]

@@ -301,9 +301,21 @@ def compact_edit_route(pack: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def compact_route(pack: Mapping[str, Any]) -> str:
+def compact_route(pack: Mapping[str, Any], wire: Sequence[str] = ()) -> str:
     """The route pack an MCP client receives. Edit profiles with a graph get
-    :func:`compact_edit_route`; planning profiles keep the map's docs and areas."""
+    :func:`compact_edit_route`; planning profiles keep the map's docs and areas.
+
+    ``wire`` (lines, :func:`render.route_wire_lines`) is shortened with the
+    rest to fit the budget; when the route and its first wire entry cannot
+    both fit, the route is returned without it."""
+    if wire:
+        text = _compact_route(pack, list(wire))
+        if "error" not in json.loads(text):
+            return text
+    return _compact_route(pack, [])
+
+
+def _compact_route(pack: Mapping[str, Any], wire: List[str]) -> str:
     footprint = list((pack.get("footprint") or {}).get("files") or [])
     if pack.get("profile") in EDIT_PROFILES and pack.get("startHere"):
         out = compact_edit_route(pack)
@@ -312,6 +324,9 @@ def compact_route(pack: Mapping[str, Any]) -> str:
         if footprint:
             out["footprint"] = footprint
             shrinkable.insert(0, (out, "footprint", 20))
+        if wire:
+            out["wire"] = wire
+            shrinkable.append((out, "wire", 2))
         return _fit(out, shrinkable)
     out: Dict[str, Any] = {
         "profile": pack.get("profile"),
@@ -360,6 +375,9 @@ def compact_route(pack: Mapping[str, Any]) -> str:
     if footprint:
         out["footprint"] = footprint
         shrinkable.insert(0, (out, "footprint", 20))
+    if wire:
+        out["wire"] = wire
+        shrinkable.append((out, "wire", 2))
     return _fit(out, shrinkable)
 
 
@@ -422,12 +440,7 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
 
         pack = build_route(data, task, profile=profile, graph=store, repo_root=repo_root,
                            wide=WIDE_FILES if wide else 0)
-        wire = _route_wire(pack)
-        if not wire:
-            return compact_route(pack)
-        out = json.loads(compact_route(pack))
-        out["wire"] = wire
-        return _fit(out, [(out, "wire", 6)])
+        return compact_route(pack, wire=_route_wire(pack))
 
     def _route_wire(pack: Mapping[str, Any]) -> List[str]:
         """With peers in the config, the route's other side of the wire as

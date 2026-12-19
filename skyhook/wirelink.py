@@ -22,7 +22,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .endpoints import PARAM
 
@@ -468,13 +468,15 @@ def _label(endpoint: Mapping[str, Any]) -> str:
 
 
 def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]], reach_ids: Iterable[int],
-         names: Iterable[str], hunks: Mapping[str, Sequence[int]], root: Optional[Path]) -> Dict[str, Any]:
+         names: Iterable[str], hunks: Mapping[str, Sequence[int]], root: Optional[Path],
+         rank: Optional[Callable[[Mapping[str, Any]], int]] = None) -> Dict[str, Any]:
     """The ``wire`` part of an impact: for each changed route or call, the other
     side in the peers' maps.
 
     ``changed`` are the changed symbols (with ``id``), ``reach_ids`` the symbols
     inside the changed files that reach them, ``names`` the changed constants'
-    and values' names (a zod schema passed as ``schema:``)."""
+    and values' names (a zod schema passed as ``schema:``). ``rank`` orders the
+    entries (lowest first) before they are cut, ahead of side, path and line."""
     notes = [peer.note for peer in peers if peer.note]
     live = [peer for peer in peers if peer.store is not None]
     out: Dict[str, Any] = {"wire": [], "wireNotes": notes}
@@ -559,7 +561,8 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
             "sites": sites[:_SITE_LIMIT],
             "moreSites": max(0, len(sites) - _SITE_LIMIT),
         })
-    entries.sort(key=lambda e: (e["side"], e["local"]["path"], e["local"]["line"] or 0))
+    entries.sort(key=lambda e: (rank(e["local"]) if rank else 0, e["side"], e["local"]["path"],
+                                e["local"]["line"] or 0))
     out["wire"] = entries[:_ENDPOINT_LIMIT]
     if len(entries) > _ENDPOINT_LIMIT:
         out["wireMore"] = len(entries) - _ENDPOINT_LIMIT
@@ -592,15 +595,27 @@ def for_route(store: Any, peers: Sequence[Peer], starts: Sequence[Mapping[str, A
     go, it has no diff of a build file or a mapper."""
     changed: List[Dict[str, Any]] = []
     hunks: Dict[str, List[int]] = {}
+    regions: List[Tuple[str, int, int]] = []
     for start in starts:
         lines = start.get("lines")
         if not lines or not store.file_exists(start["path"]):
             continue
-        span = list(range(int(lines[0]), int(lines[1]) + 1))
+        first, last = int(lines[0]), int(lines[1])
+        regions.append((start["path"], first, last))
+        span = list(range(first, last + 1))
         hunks.setdefault(start["path"], []).extend(span)
         changed.extend(store.symbols_at(start["path"], span, callable_first=True))
+
+    def rank(local: Mapping[str, Any]) -> int:
+        """The first start whose region holds the entry (its rank in the route)."""
+        line = local.get("line") or 0
+        for index, (path, first, last) in enumerate(regions):
+            if local.get("path") == path and first <= line <= last:
+                return index
+        return len(regions)
+
     try:
-        return wire(store, peers, changed, [], [], hunks, None)
+        return wire(store, peers, changed, [], [], hunks, None, rank=rank)
     except sqlite3.Error as exc:
         return {"wire": [], "wireNotes": [f"wire edges unavailable: {exc}"]}
 
