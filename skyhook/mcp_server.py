@@ -420,8 +420,33 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
         from .route import build_route
         from .footprint import WIDE_FILES
 
-        return compact_route(build_route(data, task, profile=profile, graph=store, repo_root=repo_root,
-                                         wide=WIDE_FILES if wide else 0))
+        pack = build_route(data, task, profile=profile, graph=store, repo_root=repo_root,
+                           wide=WIDE_FILES if wide else 0)
+        wire = _route_wire(pack)
+        if not wire:
+            return compact_route(pack)
+        out = json.loads(compact_route(pack))
+        out["wire"] = wire
+        return _fit(out, [(out, "wire", 6)])
+
+    def _route_wire(pack: Mapping[str, Any]) -> List[str]:
+        """With peers in the config, the route's other side of the wire as
+        lines (`render.route_wire_lines`); none otherwise."""
+        if repo_root is None or not pack.get("startHere"):
+            return []
+        from .config import load_config
+        from .render import route_wire_lines
+        from .wirelink import close_peers, for_route, open_peers
+
+        root = Path(repo_root)
+        specs = load_config(root, None).peers
+        if not specs:
+            return []
+        peers = open_peers(specs, base=root)
+        try:
+            return route_wire_lines(for_route(store, peers, pack["startHere"]), entries=3, sites=2)
+        finally:
+            close_peers(peers)
 
     @extra
     def find_symbol(name: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:

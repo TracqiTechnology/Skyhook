@@ -269,7 +269,7 @@ mcp:
   maxResultChars: 8000
   refreshSeconds: 10
   tools: core  # route, callers_of, impact; "all" adds the other graph queries
-peers:  # sibling repositories for impact's wire edges (see skyhook impact)
+peers:  # sibling repositories for impact's and route's wire edges (see skyhook impact)
   web: ../web
 docs:
   extraGlobs:
@@ -394,6 +394,10 @@ skyhook route --task-file issue.md --format json
 skyhook route --task-file issue.md --format brief
 ```
 
+Name sibling repositories with `--peer NAME=PATH` (or `peers` in the config) to
+also list the other side of the HTTP routes and calls where the task lands
+(see [The other side of the wire](#the-other-side-of-the-wire)).
+
 For a change wider than one bug (a refactor, a restyle, a plan member), add
 `--wide` to also list the files it is likely to touch, 100 by default:
 
@@ -483,7 +487,8 @@ Every tool's schema sits in the agent's prompt on every turn, so a client sees
 three by default:
 
 - `route`: where a task lands (file:lines and functions, tests, callers).
-  `wide: true` adds the footprint of a large change.
+  `wide: true` adds the footprint of a large change; with `peers` in the
+  config, the other side of the routes and calls where it lands (`wire`).
 - `callers_of`: who calls or uses a symbol, precise edges first.
 - `impact`: what the uncommitted change reaches (callers in other files, tests),
   and the files that usually change with it; with `peers` in the config, the
@@ -607,6 +612,16 @@ call never fills loses, and a route the call spells in full wins over one with
 an extra prefix; routes left tied (`/admin/x` and `/api/x` for a call to `/x`)
 are all listed. A peer with no map, or a map from another Skyhook version, is a note in
 `wireNotes`, never an error. Without peers, the output has no `wire` keys.
+
+`route` takes the same `--peer` and `peers`, before there is a change to
+compare: it reads its `startHere` regions as if they changed and lists the
+other side of their routes and calls (`wire`, `wireNotes`, `wireMore` in
+`--format json`; at most three of them, two sites each, in `--format brief`;
+an "Other Side Of The Wire" section in markdown). So a plan or a task can see
+that billfold-web parses the route a billfold DTO answers before anyone edits
+it. A route predicts where edits go, so it reports no serializer-wide change
+(`wireWide`); `impact` does, once the change exists. The prompt hook opens no
+peers.
 
 The match says where to look, not what crosses: confirm a field against the
 serializer's real output (null omission, naming strategy) before you rely on it.

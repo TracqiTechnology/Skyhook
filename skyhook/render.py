@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 
 def render_map_markdown(data: Mapping[str, Any]) -> str:
@@ -308,6 +308,9 @@ def render_route_markdown(route: Mapping[str, Any]) -> str:
         lines.extend(f"- `{path}`" for path in footprint["files"])
         lines.append("")
     _render_call_graph(lines, route)
+    wire = route_wire_lines(route)
+    if wire:
+        lines.extend(["## Other Side Of The Wire", "", *wire, ""])
     coverage = route.get("graphCoverage") or {}
     if coverage.get("note"):
         lines.extend(["## Graph Coverage", "", str(coverage["note"]), ""])
@@ -427,7 +430,46 @@ def render_route_brief(route: Mapping[str, Any]) -> str:
         lines.append(f"Called from other files ({key}): " + "; ".join(callers[:4]))
     for quote in route.get("quoted") or []:
         lines.append(f"Quoted text `{quote['text']}` appears at: " + ", ".join(_grouped(quote["at"])))
+    lines += route_wire_lines(route, entries=3, sites=2)
     return "\n".join(lines)
+
+
+def route_wire_lines(route: Mapping[str, Any], entries: Optional[int] = None, sites: int = 6) -> List[str]:
+    """A route's ``wire`` as text: for each route or call in its start regions,
+    the sibling repository's clients that call it (and the schema each parses
+    with) or the route that answers it (and what it returns). At most
+    ``entries`` of them, ``sites`` each; nothing without wire edges."""
+    wire = list(route.get("wire") or [])
+    notes = [f"(wire: {note})" for note in route.get("wireNotes") or ()]
+    if not wire:
+        return notes
+    shown = wire if entries is None else wire[:entries]
+    lines = ["Other side of the wire (code in a sibling repository that calls or answers what these regions hold; "
+             "confirm against the serializer's real output):"]
+    for entry in shown:
+        local = entry["local"]
+        who = "Clients that call" if entry["side"] == "consumers" else "Routes that answer"
+        via = f", via {', '.join(local['via'][:3])}" if local.get("via") else ""
+        lines.append(f"- {who} {entry['endpoint']} ({local['name']}, {local['path']}:{local['line']}{via}):")
+        verb = "parses" if entry["side"] == "consumers" else "returns"
+        for site in entry["sites"][:sites]:
+            text = f"  - {site['peer']}:{site['path']}:{site['line']} {site['name']} {site['endpoint']}"
+            if site.get("approximate"):
+                text += " (approximate)"
+            types = [t["name"] for t in site.get("types") or ()][:2]
+            if types:
+                text += f" {verb} {', '.join(types)}"
+            tests = list(site.get("tests") or ())[:2]
+            if tests:
+                text += f"; tests: {', '.join(tests)}"
+            lines.append(text)
+        more = max(0, len(entry["sites"]) - sites) + int(entry.get("moreSites") or 0)
+        if more:
+            lines.append(f"  - and {more} more")
+    hidden = len(wire) - len(shown) + int(route.get("wireMore") or 0)
+    if hidden:
+        lines.append(f"- and {hidden} more routes or calls with another side")
+    return lines + notes
 
 
 def _grouped(places: Sequence[str]) -> List[str]:

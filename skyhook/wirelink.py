@@ -585,6 +585,26 @@ def _symbol_names(store: Any, ids: Iterable[int]) -> List[str]:
     return [row[0] for row in store.conn.execute(f"SELECT name FROM symbols WHERE id IN ({marks})", ids)]
 
 
+def for_route(store: Any, peers: Sequence[Peer], starts: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The ``wire`` part of a route: the other side of the routes and calls in
+    the regions a task likely lands on (its ``startHere``), read as if those
+    regions changed. No serializer-wide summary: a route predicts where edits
+    go, it has no diff of a build file or a mapper."""
+    changed: List[Dict[str, Any]] = []
+    hunks: Dict[str, List[int]] = {}
+    for start in starts:
+        lines = start.get("lines")
+        if not lines or not store.file_exists(start["path"]):
+            continue
+        span = list(range(int(lines[0]), int(lines[1]) + 1))
+        hunks.setdefault(start["path"], []).extend(span)
+        changed.extend(store.symbols_at(start["path"], span, callable_first=True))
+    try:
+        return wire(store, peers, changed, [], [], hunks, None)
+    except sqlite3.Error as exc:
+        return {"wire": [], "wireNotes": [f"wire edges unavailable: {exc}"]}
+
+
 def lookup(store: Any, peers: Sequence[Peer], target: str, side: str) -> Dict[str, Any]:
     """``graph query consumers|producers TARGET``: the other side of the routes
     or calls ``TARGET`` names (a symbol, a type a response holds, or a path)."""

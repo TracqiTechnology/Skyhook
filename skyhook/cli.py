@@ -95,6 +95,9 @@ def build_parser() -> argparse.ArgumentParser:
     route.add_argument("--wide", nargs="?", type=int, const=WIDE_FILES, default=0, metavar="N",
                        help=f"also list up to N files (default {WIDE_FILES}) a large change such as a refactor "
                             "is likely to touch")
+    route.add_argument("--peer", action="append", metavar="NAME=PATH",
+                       help="a sibling repository's map (its repo, .skyhook/ or map directory): list the other side "
+                            "of the HTTP routes and calls where the task likely lands (repeatable; config: peers)")
 
     graph = sub.add_parser("graph", help="build or query the AST symbol+call graph")
     gsub = graph.add_subparsers(dest="graph_command")
@@ -566,6 +569,17 @@ def cmd_impact(args: argparse.Namespace) -> int:
     return 0
 
 
+def _route_wire(graph, peers, route) -> dict:
+    """A route's ``wire`` and ``wireNotes``: the other side of its start regions'
+    routes and calls. Without a graph there are no regions to read."""
+    from .wirelink import for_route
+
+    if graph is None:
+        notes = [peer.note for peer in peers if peer.note]
+        return {"wire": [], "wireNotes": notes + ["wire edges need this repository's graph; run `skyhook graph build`"]}
+    return for_route(graph, peers, route.get("startHere") or [])
+
+
 def _open_peers(args: argparse.Namespace, cfg, root: Path):
     """The peers named by ``--peer`` (a relative path is from the working
     directory, as a shell argument is) and the config's ``peers`` (relative to
@@ -720,12 +734,19 @@ def cmd_route(args: argparse.Namespace) -> int:
     if errors:
         raise ModelError("map failed validation: " + "; ".join(errors))
     graph = _open_graph(out_dir)
+    peers = _open_peers(args, cfg, repo_root)
     try:
         route = build_route(data, _read_task(args), profile=args.profile, graph=graph, repo_root=repo_root,
                             wide=max(0, args.wide or 0))
+        if peers is not None:
+            route.update(_route_wire(graph, peers, route))
     finally:
         if graph is not None:
             graph.close()
+        if peers:
+            from .wirelink import close_peers
+
+            close_peers(peers)
     if getattr(args, "save", False):
         paths = write_route(out_dir, route)
         print(f"skyhook route: wrote {out_dir / 'routes'}", file=sys.stderr)
