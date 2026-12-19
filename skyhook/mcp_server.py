@@ -301,9 +301,21 @@ def compact_edit_route(pack: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def compact_route(pack: Mapping[str, Any]) -> str:
+def compact_route(pack: Mapping[str, Any], wire: Sequence[str] = ()) -> str:
     """The route pack an MCP client receives. Edit profiles with a graph get
-    :func:`compact_edit_route`; planning profiles keep the map's docs and areas."""
+    :func:`compact_edit_route`; planning profiles keep the map's docs and areas.
+
+    ``wire`` (lines, :func:`render.route_wire_lines`) is shortened with the
+    rest to fit the budget; when the route and its first wire entry cannot
+    both fit, the route is returned without it."""
+    if wire:
+        text = _compact_route(pack, list(wire))
+        if "error" not in json.loads(text):
+            return text
+    return _compact_route(pack, [])
+
+
+def _compact_route(pack: Mapping[str, Any], wire: List[str]) -> str:
     footprint = list((pack.get("footprint") or {}).get("files") or [])
     if pack.get("profile") in EDIT_PROFILES and pack.get("startHere"):
         out = compact_edit_route(pack)
@@ -312,6 +324,9 @@ def compact_route(pack: Mapping[str, Any]) -> str:
         if footprint:
             out["footprint"] = footprint
             shrinkable.insert(0, (out, "footprint", 20))
+        if wire:
+            out["wire"] = wire
+            shrinkable.append((out, "wire", _first_entry_lines(wire)))
         return _fit(out, shrinkable)
     out: Dict[str, Any] = {
         "profile": pack.get("profile"),
@@ -360,7 +375,19 @@ def compact_route(pack: Mapping[str, Any]) -> str:
     if footprint:
         out["footprint"] = footprint
         shrinkable.insert(0, (out, "footprint", 20))
+    if wire:
+        out["wire"] = wire
+        shrinkable.append((out, "wire", _first_entry_lines(wire)))
     return _fit(out, shrinkable)
+
+
+def _first_entry_lines(wire: Sequence[str]) -> int:
+    """How many of ``wire``'s lines hold its title and first entry whole (the
+    route or call, then its indented sites): never cut below that."""
+    count = 2
+    while count < len(wire) and wire[count].startswith("  "):
+        count += 1
+    return min(count, len(wire))
 
 
 def _tool(server):
@@ -420,8 +447,28 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
         from .route import build_route
         from .footprint import WIDE_FILES
 
-        return compact_route(build_route(data, task, profile=profile, graph=store, repo_root=repo_root,
-                                         wide=WIDE_FILES if wide else 0))
+        pack = build_route(data, task, profile=profile, graph=store, repo_root=repo_root,
+                           wide=WIDE_FILES if wide else 0)
+        return compact_route(pack, wire=_route_wire(pack))
+
+    def _route_wire(pack: Mapping[str, Any]) -> List[str]:
+        """With peers in the config, the route's other side of the wire as
+        lines (`render.route_wire_lines`); none otherwise."""
+        if repo_root is None or not pack.get("startHere"):
+            return []
+        from .config import load_config
+        from .render import route_wire_lines
+        from .wirelink import close_peers, for_route, open_peers
+
+        root = Path(repo_root)
+        specs = load_config(root, None).peers
+        if not specs:
+            return []
+        peers = open_peers(specs, base=root)
+        try:
+            return route_wire_lines(for_route(store, peers, pack["startHere"]), entries=3, sites=2)
+        finally:
+            close_peers(peers)
 
     @extra
     def find_symbol(name: str, limit: int = 20, offset: int = 0, detail: bool = False) -> str:
