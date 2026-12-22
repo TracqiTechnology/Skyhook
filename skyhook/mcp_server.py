@@ -8,7 +8,7 @@ orientation pack); the rest mirror ``skyhook graph query`` 1:1.
 Protocol for agents: for a coding task, call ``route`` FIRST to get where to start,
 likely edit targets, tests, and blast radius, instead of grepping to find them.
 Then reach for the graph tools before further grep-exploring. Trust precise edges
-(same_file/qualified/imported/same_package); a ``global`` or candidate
+(scip/same_file/qualified/imported/same_package); a ``global`` or candidate
 ``resolution`` is a heuristic guess, and an empty result means verify by hand,
 not that nothing is there.
 
@@ -508,7 +508,7 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
         grepping for the name. A row with `"kind": "ref"` names the type (as a
         parameter, property or supertype) without calling it, which is how an
         injected interface is used. Each row carries a `resolution` grade
-        (same_file, qualified, imported and same_package are precise; global and
+        (scip, same_file, qualified, imported and same_package are precise; global and
         candidate are heuristic guesses); `byResolution` counts all of them.
         `strict` drops candidate edges. `total` is every caller; when `truncated`,
         pass `nextOffset` as `offset`. No callers means verify by hand, not that

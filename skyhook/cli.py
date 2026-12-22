@@ -194,7 +194,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         print_report("init", scan, out_dir, wrote=False, would_change=outputs_would_change(out_dir, data))
         return 0
     write_outputs(out_dir, data)
-    _build_graph_artifacts(scan, out_dir, export_json=_export_json(args, cfg))
+    _build_graph_artifacts(scan, out_dir, export_json=_export_json(args, cfg), scip=cfg.graph.scip)
     _write_integration_config(out_dir)
     print_report("init", scan, out_dir, wrote=True)
     print(
@@ -275,7 +275,9 @@ def _export_json(args: argparse.Namespace, cfg) -> bool:
     return bool(getattr(args, "export_json", False) or cfg.graph.export_json)
 
 
-def _build_graph_artifacts(scan, out_dir: Path, full: bool = False, export_json: bool = False) -> None:
+def _build_graph_artifacts(
+    scan, out_dir: Path, full: bool = False, export_json: bool = False, scip: Optional[Sequence[str]] = None
+) -> None:
     """Build .skyhook/graph.db from an existing scan.
 
     graph.json, the diffable export, is written only on request, or when the
@@ -285,7 +287,7 @@ def _build_graph_artifacts(scan, out_dir: Path, full: bool = False, export_json:
     from .graphstore import build_graph
 
     export = export_json or (out_dir / "graph.json").exists()
-    build_graph(scan, out_dir / "graph.db", full=full, export_json=export)
+    build_graph(scan, out_dir / "graph.db", full=full, export_json=export, scip=scip)
     _ensure_graph_gitignore(out_dir)
 
 
@@ -327,7 +329,8 @@ def cmd_graph(args: argparse.Namespace) -> int:
 
     if sub == "build":
         scan = scan_repo(repo_root, cfg)
-        _build_graph_artifacts(scan, out_dir, full=getattr(args, "full", False), export_json=_export_json(args, cfg))
+        _build_graph_artifacts(scan, out_dir, full=getattr(args, "full", False), export_json=_export_json(args, cfg),
+                               scip=cfg.graph.scip)
         store = GraphStore(str(db_path), read_only=True)
         print(f"skyhook graph: built {db_path}")
         print(f"- {store.stats()}")
@@ -675,7 +678,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     repo_root, cfg, out_dir = load_runtime(args)
     scan = scan_repo(repo_root, cfg)
     errors = check_outputs(out_dir, scan.digest)
-    errors += _check_graph(scan, out_dir)
+    errors += _check_graph(scan, out_dir, cfg.graph.scip)
     if errors:
         print("skyhook check failed:", file=sys.stderr)
         for error in errors:
@@ -686,7 +689,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_graph(scan, out_dir: Path) -> list:
+def _check_graph(scan, out_dir: Path, scip: Optional[Sequence[str]] = None) -> list:
     """When a committed graph.json exists, verify it matches a fresh in-memory build."""
     import json as _json
 
@@ -698,7 +701,7 @@ def _check_graph(scan, out_dir: Path) -> list:
 
     store = GraphStore(":memory:")
     store.build(scan, full=True)
-    resolve_calls(store)
+    resolve_calls(store, repo_root=scan.root, scip=scip)
     fresh = store.export_dict()
     store.close()
     try:

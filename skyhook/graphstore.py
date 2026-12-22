@@ -31,8 +31,9 @@ TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "mod
 # attributed to the callable around it.
 CONTAINER_KINDS = frozenset(TYPE_KINDS) | {"impl", "trait"}
 
-# Resolution stages the resolver considers precise (vs heuristic "global").
-PRECISE_STAGES = frozenset({"same_file", "qualified", "imported", "same_package"})
+# Resolution stages the resolver considers precise (vs heuristic "global"). "scip"
+# is a binding a SCIP index gave (skyhook.scip).
+PRECISE_STAGES = frozenset({"scip", "same_file", "qualified", "imported", "same_package"})
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -103,6 +104,17 @@ CREATE TABLE IF NOT EXISTS endpoints (
     handler TEXT,
     types TEXT
 );
+-- A file a SCIP index describes: the content it saw (NULL: not known to match
+-- the index) and when the index was written.
+CREATE TABLE IF NOT EXISTS scip_docs (path TEXT PRIMARY KEY, content_hash TEXT, index_mtime INTEGER);
+CREATE TABLE IF NOT EXISTS scip_refs (
+    path TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    def_path TEXT,  -- NULL: a library symbol (the index holds no definition for it)
+    def_line INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_scip_refs_site ON scip_refs(path, line, name);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_endpoints_role ON endpoints(role);
 CREATE INDEX IF NOT EXISTS idx_endpoints_file ON endpoints(file_id);
@@ -121,7 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_terms_term ON terms(term);
 CREATE INDEX IF NOT EXISTS idx_terms_unit ON terms(unit_id);
 """
 
-_TABLES = ("endpoints", "terms", "term_units", "call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
+_TABLES = ("scip_refs", "scip_docs", "endpoints", "terms", "term_units", "call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
 
 
 def _symbol_uid(path: str, structural_kind: str, scope: Optional[str], name: str, occ: int) -> str:
@@ -971,13 +983,15 @@ def graph_db_version(db_path: Path) -> Optional[str]:
 
 
 def build_graph(
-    scan, db_path: Path, full: bool = False, resolve: bool = True, export_json: bool = True
+    scan, db_path: Path, full: bool = False, resolve: bool = True, export_json: bool = True,
+    scip: Optional[Sequence[str]] = None,
 ) -> Dict[str, int]:
     """Convenience: open/build/(resolve)/export at ``db_path`` + sibling ``graph.json``.
 
     ``export_json=False`` skips the diffable JSON export — used by transient
     self-bootstrap builds (``skyhook mcp``/``graph query``) that only need the
     queryable db and must not drop a commit-artifact into an un-adopted tree.
+    ``scip`` lists the SCIP indexes (``graph.scip``) whose references bind calls.
     """
     store = GraphStore(str(db_path))
     summary = store.build(scan, full=full)
@@ -985,7 +999,7 @@ def build_graph(
         try:
             from .resolve import resolve_calls  # Stage 3 (optional until present)
 
-            resolve_calls(store)
+            resolve_calls(store, repo_root=scan.root, scip=scip)
         except Exception:
             pass
     if export_json:
