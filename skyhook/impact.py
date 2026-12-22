@@ -360,6 +360,8 @@ def render_next(files: Sequence[str], shown: int = _NEXT_SHOWN) -> str:
 _RUNNERS = re.compile(
     r"\b(mix test|npx vitest(?: run)?|vitest(?: run)?|npx jest|jest|pytest|python3? -m (?:pytest|unittest)|"
     r"go test|cargo test|swift test|\./gradlew \S*test\S*|gradle \S*test\S*|(?:npm|pnpm|yarn)(?: run)? test)\b"
+    # Python named by a variable or a venv path: `"$py" -W error -m unittest -v test_grade`.
+    r"|(?<!\S)-m (?:pytest|unittest)\b"
 )
 
 
@@ -372,7 +374,8 @@ def _test_runs(transcript_path: Optional[str]) -> Tuple[List[Tuple[Optional[floa
     """Each test-runner command the agent ran as ``(when it came back, command,
     order)``, and the order of the last edit the transcript shows (-1 if none).
     ``when`` is epoch seconds from the tool result, None when the transcript
-    does not say; ``order`` counts tool calls."""
+    does not say; ``order`` counts tool calls. Reads Claude Code transcripts and
+    Codex rollouts."""
     if not transcript_path:
         return [], -1
     runners: Dict[str, List[Any]] = {}
@@ -390,36 +393,228 @@ def _test_runs(transcript_path: Optional[str]) -> Tuple[List[Tuple[Optional[floa
                 entry = json.loads(line)
             except ValueError:
                 continue
-            content = (entry.get("message") or {}).get("content")
-            if not isinstance(content, list):
+            if not isinstance(entry, dict):
                 continue
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "tool_use":
-                    call = block.get("id")
-                    if call in seen:
-                        continue  # transcripts echo a tool_use later
-                    order = calls
-                    calls += 1
+            for call, command, edits in _tool_calls(entry):
+                if call in seen:
+                    continue  # transcripts echo a tool_use later
+                order = calls
+                calls += 1
+                if call:
+                    seen[call] = order
+                runs = isinstance(command, str) and bool(_RUNNERS.search(command))
+                if edits or (isinstance(command, str) and _SHELL_EDIT.search(command)):
+                    last_edit = order - 0.5 if runs else order  # `write ...; mix test`: the edit comes first
+                if runs:
                     if call:
-                        seen[call] = order
-                    command = (block.get("input") or {}).get("command")
-                    runs = isinstance(command, str) and bool(_RUNNERS.search(command))
-                    if block.get("name") in _EDIT_TOOLS or (isinstance(command, str) and _SHELL_EDIT.search(command)):
-                        last_edit = order - 0.5 if runs else order  # `write ...; mix test`: the edit comes first
-                    if runs:
-                        if call:
-                            runners[call] = [None, command, order]
-                        else:
-                            untimed.append((command, order))
-                elif block.get("type") == "tool_result" and block.get("tool_use_id") in runners:
-                    # The first copy stands: transcripts repeat a turn later as an
-                    # untimed `api-request-blob`.
-                    if runners[block["tool_use_id"]][0] is None:
-                        runners[block["tool_use_id"]][0] = _epoch(entry.get("timestamp"))
+                        runners[call] = [None, command, order]
+                    else:
+                        untimed.append((command, order))
+            for result in _tool_results(entry):
+                # The first copy stands: transcripts repeat a turn later as an
+                # untimed `api-request-blob`.
+                if result in runners and runners[result][0] is None:
+                    runners[result][0] = _epoch(entry.get("timestamp"))
     runs = [(when, command, order) for when, command, order in runners.values()]
     return runs + [(None, command, order) for command, order in untimed], last_edit
+
+
+def _tool_calls(entry: Mapping[str, Any]) -> List[Tuple[Optional[str], Optional[str], bool]]:
+    """The tool calls one transcript line makes, as ``(call id, shell command,
+    whether it edits a file)``."""
+    payload = entry.get("payload")
+    if entry.get("type") == "response_item" and isinstance(payload, dict):
+        call = _codex_call(payload)
+        return [call] if call else []
+    content = (entry.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return []
+    found = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            command = (block.get("input") or {}).get("command")
+            found.append((block.get("id"), command if isinstance(command, str) else None,
+                          block.get("name") in _EDIT_TOOLS))
+    return found
+
+
+def _tool_results(entry: Mapping[str, Any]) -> List[str]:
+    """The call ids a transcript line answers."""
+    payload = entry.get("payload")
+    if entry.get("type") == "response_item" and isinstance(payload, dict):
+        call = payload.get("call_id")
+        if str(payload.get("type") or "").endswith("_call_output") and isinstance(call, str):
+            return [call]
+        return []
+    content = (entry.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return []
+    return [block["tool_use_id"] for block in content
+            if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str)]
+
+
+_PATCH = "*** Begin Patch"
+
+
+def _codex_call(payload: Mapping[str, Any]) -> Optional[Tuple[Optional[str], Optional[str], bool]]:
+    """A Codex rollout ``response_item`` as a tool call, or None.
+
+    Codex runs a shell command through ``exec_command`` (arguments ``{"cmd": ...}``),
+    the older ``shell`` (``{"command": [...]}``) or a local shell call, and edits
+    with ``apply_patch``. In code mode one ``exec`` call holds JavaScript that
+    calls those tools: ``tools.exec_command({cmd: "..."})``, ``tools.apply_patch(`...`)``.
+    """
+    kind = payload.get("type")
+    name = payload.get("name")
+    call = payload.get("call_id")
+    if kind == "function_call":
+        raw = payload.get("arguments")
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except ValueError:
+            args = {}
+        command = args.get("cmd", args.get("command")) if isinstance(args, dict) else None
+        edits = name == "apply_patch" or (isinstance(raw, str) and _PATCH in raw)
+        return call, _shell_text(command), edits
+    if kind == "custom_tool_call":
+        text = payload.get("input")
+        text = text if isinstance(text, str) else ""
+        if name == "apply_patch":
+            return call, None, True
+        commands = _js_commands(text)
+        return call, "; ".join(commands) if commands else None, "tools.apply_patch(" in text or _PATCH in text
+    if kind == "local_shell_call":
+        action = payload.get("action") or {}
+        return call, _shell_text(action.get("command") if isinstance(action, dict) else None), False
+    return None
+
+
+def _shell_text(command: Any) -> Optional[str]:
+    if isinstance(command, str):
+        return command
+    if isinstance(command, list) and all(isinstance(part, str) for part in command):
+        # ["bash", "-lc", "mix test"]: the script is the last word.
+        if len(command) >= 3 and command[1] in ("-c", "-lc"):
+            return command[-1]
+        return " ".join(command)
+    return None
+
+
+_JS_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}
+# Code-mode tools whose arguments are not shell commands: a patch, a plan, a message.
+_JS_SHELL_TOOLS = frozenset({"exec_command"})
+_JS_TOOL_CALL = re.compile(r"\btools\s*\.\s*(\w+)\s*$")
+_JS_KEY = re.compile(r"(\w+)\s*:\s*$")
+# `cmd` given by a variable or an expression, not a literal: `{cmd: c}`, `{cmd}`.
+_JS_OPAQUE_CMD = re.compile(r"\bcmd\s*:\s*(?![\"'`\s])|[{,]\s*cmd\s*[,}]")
+# After one of these a `/` starts a regular expression, not a division.
+_JS_BEFORE_REGEX = frozenset("(,=:[!&|?{};+-*%<>~^")
+_JS_REGEX_KEYWORD = re.compile(r"\b(?:return|typeof|case|do|else|in|of|void|yield|await)\s*$")
+
+
+def _js_commands(source: str) -> List[str]:
+    """The shell commands in code-mode JavaScript: the string literals passed as
+    ``cmd``, unescaped (a template literal keeps its ``${...}`` as written). When a
+    command is not all literal (``{cmd: c}``, ``cmd: `${cmd} > log```), or the code
+    runs the shell through a helper it wrote (``run(`mix test`)``), every other
+    literal that runs a test or writes a file is one too. A literal passed to
+    another tool (a patch, a plan step, a message to an agent) never is."""
+    literals, code = _js_scan(source)
+    commands = [text for text, key, other in literals if key == "cmd" and not other]
+    if commands and not _JS_OPAQUE_CMD.search(code) and not any("${" in text for text in commands):
+        return commands
+    return commands + [text for text, key, other in literals
+                       if key != "cmd" and not other and (_RUNNERS.search(text) or _SHELL_EDIT.search(text))]
+
+
+def _js_scan(source: str) -> Tuple[List[Tuple[str, Optional[str], bool]], str]:
+    """Every string literal in ``source`` as ``(text, the property it is the value
+    of, whether it is inside a call to a tool that is not a shell)``, and the code
+    with comments dropped and each literal written ``""``."""
+    literals: List[Tuple[str, Optional[str], bool]] = []
+    code: List[str] = []
+    calls: List[bool] = []  # one per open paren: whether it opens a non-shell tool call
+    previous = ""  # the last character of code, spaces aside
+    i = 0
+    while i < len(source):
+        char = source[i]
+        if source.startswith("//", i):
+            newline = source.find("\n", i)
+            i = len(source) if newline < 0 else newline + 1
+            continue
+        if source.startswith("/*", i):
+            close = source.find("*/", i + 2)
+            i = len(source) if close < 0 else close + 2
+            continue
+        if char in "\"'`":
+            literal = _js_literal(source, i + 1, char)
+            if literal is None:
+                break
+            key = _JS_KEY.search("".join(code[-40:]))
+            literals.append((literal[0], key.group(1) if key else None, any(calls)))
+            code.append('""')
+            previous, i = '"', literal[1]
+            continue
+        if char == "/" and (not previous or previous in _JS_BEFORE_REGEX or _JS_REGEX_KEYWORD.search("".join(code[-12:]))):
+            end = _js_regex_end(source, i)
+            if end is not None:
+                code.append("/./")
+                previous, i = "/", end
+                continue
+        if char == "(":
+            tool = _JS_TOOL_CALL.search("".join(code[-40:]))
+            calls.append(bool(tool) and tool.group(1) not in _JS_SHELL_TOOLS)
+        elif char == ")" and calls:
+            calls.pop()
+        code.append(char)
+        if not char.isspace():
+            previous = char
+        i += 1
+    return literals, "".join(code)
+
+
+def _js_literal(source: str, start: int, quote: str) -> Optional[Tuple[str, int]]:
+    """The string literal that opens with ``quote`` just before ``start``:
+    ``(its text, the index after its closing quote)``, or None if it never closes."""
+    out: List[str] = []
+    i = start
+    while i < len(source):
+        char = source[i]
+        if char == "\\" and i + 1 < len(source):
+            nxt = source[i + 1]
+            out.append(_JS_ESCAPES.get(nxt, nxt))
+            i += 2
+            continue
+        if char == quote:
+            return "".join(out), i + 1
+        out.append(char)
+        i += 1
+    return None
+
+
+def _js_regex_end(source: str, start: int) -> Optional[int]:
+    """The index after the regular expression literal at ``start`` and its flags,
+    or None if there is none (it would run past the line)."""
+    in_class = False
+    i = start + 1
+    while i < len(source):
+        char = source[i]
+        if char == "\\":
+            i += 2
+            continue
+        if char == "\n":
+            return None
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "/":
+            i += 1
+            while i < len(source) and (source[i].isalnum() or source[i] == "_"):
+                i += 1
+            return i
+        i += 1
+    return None
 
 
 # Runner flags whose next word is a value, not a test path.

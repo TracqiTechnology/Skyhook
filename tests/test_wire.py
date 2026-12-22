@@ -156,11 +156,49 @@ class WirePlanTests(unittest.TestCase):
             for name in ("alpha", "beta"):
                 r = root / name
                 r.mkdir()
-                for action in wire.build_plan(r, ["codex"], home=home, codex_config=codex):
+                for action in wire.build_plan(r, ["codex"], home=home, codex_config=codex, mcp=True):
                     action.run()
             ctxt = codex.read_text()
             self.assertIn("mcp_servers.skyhook-alpha", ctxt)
             self.assertIn("mcp_servers.skyhook-beta", ctxt)
+
+    def test_codex_defaults_to_project_hooks_and_writes_nothing_global(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "myrepo"
+            repo.mkdir()
+            home = root / "home"
+            codex = home / ".codex" / "config.toml"
+            hooks = repo / ".codex" / "hooks.json"
+            hooks.parent.mkdir()
+            other = {"type": "command", "command": "notify-on-stop", "timeout": 1}
+            hooks.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [other]}]}}))
+            plan = wire.build_plan(repo, ["codex"], home=home, codex_config=codex)
+            self.assertFalse(any(action.global_ for action in plan))
+            for _ in range(2):
+                for action in plan:
+                    action.run()
+            self.assertFalse(codex.exists())
+            data = json.loads(hooks.read_text())
+            stop = [h["command"] for entry in data["hooks"]["Stop"] for h in entry["hooks"]]
+            prompt = [h["command"] for entry in data["hooks"]["UserPromptSubmit"] for h in entry["hooks"]]
+            self.assertEqual(stop, ["notify-on-stop", "skyhook hook stop"])
+            self.assertEqual(prompt, ["skyhook hook prompt"])
+            agents_md = (repo / "AGENTS.md").read_text()
+            self.assertIn("Skyhook route", agents_md)
+            self.assertNotIn("`route` tool", agents_md)
+
+    def test_codex_with_mcp_also_registers_the_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "myrepo"
+            repo.mkdir()
+            codex = root / "home" / ".codex" / "config.toml"
+            for action in wire.build_plan(repo, ["codex"], home=root / "home", codex_config=codex, mcp=True):
+                action.run()
+            self.assertIn("mcp_servers.skyhook-myrepo", codex.read_text())
+            self.assertIn("`route` tool", (repo / "AGENTS.md").read_text())
+            self.assertTrue((repo / ".codex" / "hooks.json").exists())
 
     def test_cli_dry_run_writes_nothing(self):
         from skyhook.cli import main
