@@ -673,6 +673,23 @@ class TopicWireTests(unittest.TestCase):
         self.assertEqual(entry["local"]["via"], ["VehicleJson"])
         self.assertEqual([s["name"] for s in entry["sites"]], ["provideVehicleEventService"])
 
+    def test_a_changed_payload_type_is_found_among_many_mappers_of_the_same_name(self):
+        # A second toJson() in the package makes the call ambiguous by name;
+        # the parameter's type says which one onPostInsert calls.
+        self._edit(self.server, "src/main/kotlin/demo/vehicle/VehicleMapper.kt",
+                   "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid, userUid, nickname)\n",
+                   "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid, userUid, nickname)\n"
+                   "fun Trip.toJson(): TripJson = TripJson(id)\n"
+                   "class Trip(val id: String)\n"
+                   "data class TripJson(val id: String)\n")
+        self._edit(self.server, "src/main/kotlin/demo/vehicle/VehicleJson.kt",
+                   "    val nickname: String?,\n", "    val nickname: String? = null,\n")
+        [entry] = self._impact(self.server, self.android)["wire"]
+        self.assertEqual(entry["endpoint"], "topic {}/vehicle/upsert")
+        self.assertEqual((entry["local"]["name"], entry["localMore"], entry["local"]["via"]),
+                         ("onPostInsert", 1, ["VehicleJson"]))
+        self.assertEqual([s["name"] for s in entry["sites"]], ["provideVehicleEventService"])
+
     def test_an_exact_topic_meets_a_literal_and_a_wildcard_subscription(self):
         self._edit(self.server, "src/main/kotlin/demo/catalog/CatalogEngineSyncService.kt",
                    "        client.publish(TOPIC, payload)\n", "        client.publish(TOPIC, payload.copyOf())\n")

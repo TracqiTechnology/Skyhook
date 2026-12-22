@@ -22,7 +22,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS symbols (
     scope TEXT,
     start_line INTEGER,
     end_line INTEGER,
-    signature TEXT
+    signature TEXT,
+    receiver TEXT
 );
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY,
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS calls (
     src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     callee_name TEXT NOT NULL,
     qualifier TEXT,
+    qualifier_type TEXT,
     resolved_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
     resolution TEXT,
     line INTEGER,
@@ -303,10 +305,10 @@ class GraphStore:
             kind = self._record_symbol_kind(record, d.name)
             scur = self.conn.execute(
                 "INSERT OR IGNORE INTO symbols"
-                "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
+                "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature, receiver)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (uid, file_id, d.name, kind, d.structural_kind, d.scope,
-                 d.start_line, d.end_line, d.signature),
+                 d.start_line, d.end_line, d.signature, getattr(d, "receiver", None)),
             )
             sid = scur.lastrowid or self.conn.execute(
                 "SELECT id FROM symbols WHERE symbol_uid=?", (uid,)
@@ -348,12 +350,16 @@ class GraphStore:
 
         # Calls (unresolved; resolve_calls fills resolved_symbol_id later).
         for c in fa.calls:
-            src_id = name_to_id.get(c.enclosing) if c.enclosing else None
+            index = getattr(c, "enclosing_index", None)
+            if index is not None and 0 <= index < len(def_ids):
+                src_id = def_ids[index]
+            else:
+                src_id = name_to_id.get(c.enclosing) if c.enclosing else None
             self.conn.execute(
-                "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, line, kind)"
-                " VALUES(?,?,?,?,?,?)",
-                (src_id, file_id, c.callee_name, getattr(c, "qualifier", None), c.line,
-                 getattr(c, "kind", "call")),
+                "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, qualifier_type, line, kind)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (src_id, file_id, c.callee_name, getattr(c, "qualifier", None), getattr(c, "qualifier_type", None),
+                 c.line, getattr(c, "kind", "call")),
             )
             summary["calls"] += 1
 
