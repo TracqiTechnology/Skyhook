@@ -13,7 +13,10 @@ binds to nothing when the index also covers every repo symbol of that name. The 
 pool is exactly one candidate wins):
 
   same_file     defined in the call's own file (same-class methods preferred)
-  qualified     ``Foo.bar()`` -> symbols named ``bar`` scoped inside ``Foo``
+  qualified     ``Foo.bar()`` -> symbols named ``bar`` scoped inside ``Foo``; and
+                ``foo.bar()`` on a variable whose declaration gives its type
+                (``foo: Foo``, ``val foo = x as Foo``, ``val foo = Foo()``) ->
+                ``bar`` scoped inside ``Foo``, or an extension ``fun Foo.bar()``
   imported      defined in a file the caller imports
   same_package  defined in the caller's declared package/namespace
   global        unique repo-wide name match (heuristic)
@@ -70,6 +73,8 @@ class _Indexes:
         self.by_type_name: Dict[str, List[Tuple[int, int]]] = {}
         self.by_scope_name: Dict[Tuple[str, str], List[Tuple[int, int]]] = {}
         self.sym_scope: Dict[int, Optional[str]] = {}
+        # (type, name) -> extension functions of that type (`fun Vehicle.toJson()`).
+        self.by_receiver_name: Dict[Tuple[str, str], List[Tuple[int, int]]] = {}
         self.sym_name: Dict[int, str] = {}
         self.file_pkg: Dict[int, Optional[str]] = {}
         self.file_path: Dict[int, str] = {}
@@ -93,7 +98,7 @@ class _Indexes:
                 self.pkg_files.setdefault(row["package"], set()).add(row["id"])
 
         rows = conn.execute(
-            "SELECT id, name, file_id, structural_kind, scope FROM symbols"
+            "SELECT id, name, file_id, structural_kind, scope, receiver FROM symbols"
         ).fetchall()
         for row in rows:
             if row["structural_kind"] == "object" and row["scope"]:
@@ -110,6 +115,8 @@ class _Indexes:
             if row["structural_kind"] not in _CALLABLE:
                 continue
             self.by_name.setdefault(row["name"], []).append(entry)
+            if row["receiver"]:
+                self.by_receiver_name.setdefault((row["receiver"], row["name"]), []).append(entry)
             scope = row["scope"]
             if scope:
                 self.by_scope_name.setdefault((scope, row["name"]), []).append(entry)
@@ -181,7 +188,8 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
     external = 0
 
     calls = conn.execute(
-        "SELECT c.id, c.src_file_id, c.src_symbol_id, c.callee_name, c.qualifier, c.kind FROM calls c"
+        "SELECT c.id, c.src_file_id, c.src_symbol_id, c.callee_name, c.qualifier, c.qualifier_type, c.kind"
+        " FROM calls c"
     ).fetchall()
     for call in calls:
         if call["id"] in exact:
@@ -204,6 +212,23 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
         qualifier = call["qualifier"]
         pools: List[Tuple[str, List[Tuple[int, int]]]] = []
 
+        # A call on a variable of a known type can only reach that type's own
+        # `name` or an extension of it, when the repo has one: every stage picks
+        # among those. Otherwise (an inherited or a library method) the ladder
+        # runs as for any call.
+        typed = call["qualifier_type"] if call["kind"] != "ref" else None
+        of_type: List[Tuple[int, int]] = []
+        if typed:
+            production = file_id not in idx.file_test
+            # An extension declared in a class is callable only inside that class,
+            # so only from the class's own file.
+            extensions = [c for c in idx.by_receiver_name.get((typed, name), ())
+                          if idx.sym_scope.get(c[0]) is None or c[1] == file_id]
+            of_type = [c for c in dict.fromkeys(idx.by_scope_name.get((typed, name), []) + extensions)
+                       if _reachable(idx, file_id, c[1], production)]
+            if of_type:
+                candidates = of_type
+
         if call["kind"] == "ref":
             # A type written out in full, or named by an alias/import this file
             # declares, is as certain as a qualified call.
@@ -223,11 +248,15 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
                     same_file = same_class
         pools.append(("same_file", same_file))
 
-        # 2. qualified — Foo.bar() binds to `bar` scoped inside Foo/object Foo.
-        if qualifier and qualifier not in _SELF_QUALIFIERS:
-            q_last = qualifier.rsplit(".", 1)[-1]
-            # The whole qualifier first: a full module name identifies one scope.
-            qualified = idx.by_scope_name.get((qualifier, name)) or idx.by_scope_name.get((q_last, name), [])
+        # 2. qualified — Foo.bar() binds to `bar` scoped inside Foo/object Foo,
+        # and foo.bar() on a `foo: Foo` to Foo's `bar` or an extension Foo.bar().
+        if of_type or (qualifier and qualifier not in _SELF_QUALIFIERS):
+            if of_type:
+                qualified = candidates
+            else:
+                q_last = qualifier.rsplit(".", 1)[-1]
+                # The whole qualifier first: a full module name identifies one scope.
+                qualified = idx.by_scope_name.get((qualifier, name)) or idx.by_scope_name.get((q_last, name), [])
             if len(qualified) > 1:
                 # Several scopes named Foo: prefer the one this file aliases or
                 # imports by name, then any the caller can see.

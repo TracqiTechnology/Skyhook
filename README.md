@@ -81,7 +81,11 @@ using one as JSX is an edge. Calls resolve through a
 staged ladder (same file, qualifier (`Foo.bar()` resolves to `bar` inside
 `Foo`), imports, same package, then a repo-wide name match as the last resort;
 production code never binds by name into a test file, and a name match never
-crosses language families) and every edge carries its `resolution` grade, so consumers can tell a
+crosses language families). In Kotlin, a call on a variable whose declaration
+gives its type (`entity: Vehicle`, `val entity = x as? Vehicle`,
+`val gson = Gson()`) binds only to that type's own method or an extension of
+it (`fun Vehicle.toJson()`), when the repo has one, so the right `toJson()` is
+found among dozens. Every edge carries its `resolution` grade, so consumers can tell a
 scope-resolved binding from a heuristic guess instead of treating everything as
 approximate. The graph is what lets `skyhook route` embed call chains and blast
 radius so agents stop guessing about what a change touches.

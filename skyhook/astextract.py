@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from importlib import resources
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import endpoints as _endpoints
 from . import grammars, terms
@@ -92,6 +92,9 @@ class SymbolDef:
     signature: str = ""
     start_byte: int = 0
     end_byte: int = 0
+    # The type an extension function extends ("Vehicle" in `fun Vehicle.toJson()`);
+    # one declared inside a class (``scope`` set) is callable only within it.
+    receiver: Optional[str] = None
 
 
 @dataclass
@@ -99,7 +102,13 @@ class CallSite:
     callee_name: str
     line: int
     enclosing: Optional[str] = None  # name of the symbol containing the call
+    # Its index in FileAST.defs: a file may define several symbols of one name
+    # (`fun Vehicle.toJson()`, `fun Trip.toJson()`), and each keeps its own calls.
+    enclosing_index: Optional[int] = None
     qualifier: Optional[str] = None  # receiver/qualifier text ("foo" in foo.bar())
+    # The qualifier's type, when it is a variable whose declaration says it
+    # ("Vehicle" for `entity.toJson()` after `val entity = x as Vehicle`).
+    qualifier_type: Optional[str] = None
     # "call", or "ref" for a type named in a signature, property or supertype.
     # A type that is only ever injected or annotated has no call site; without
     # its references, "who uses this?" comes back empty.
@@ -180,6 +189,126 @@ def _enclosing(byte_pos: int, defs: List[SymbolDef], exclude: Optional[SymbolDef
     return best
 
 
+# Per language: the nodes a declared name is visible inside, and of those, the
+# ones whose names are visible throughout (a class's properties, a function's
+# parameters) rather than from the declaration on (a local in a block).
+_SCOPE_NODES = {
+    "Kotlin": frozenset({
+        "source_file", "class_declaration", "object_declaration", "class_body", "function_declaration",
+        "secondary_constructor", "anonymous_function", "lambda_literal", "block", "statements",
+        "for_statement", "catch_block", "control_structure_body", "when_entry", "getter", "setter",
+        "anonymous_initializer",
+    }),
+}
+_WHOLE_SCOPES = {
+    "Kotlin": frozenset({"source_file", "class_declaration", "object_declaration", "class_body",
+                         "function_declaration", "secondary_constructor", "anonymous_function"}),
+}
+_CLASS_SCOPES = frozenset({"class_declaration", "object_declaration", "class_body"})
+
+
+def _type_name(node) -> Optional[str]:
+    """The simple name of a written type: ``Vehicle`` for ``Vehicle``,
+    ``com.x.Vehicle``, ``Vehicle?`` and ``Vehicle<T>``."""
+    if node is None:
+        return None
+    if node.type == "nullable_type":
+        node = next((c for c in node.named_children if c.type == "user_type"), None)
+        if node is None:
+            return None
+    names = [c for c in node.named_children if c.type in ("identifier", "type_identifier", "simple_identifier")]
+    if not names:
+        return None
+    return names[-1].text.decode("utf-8", "replace") or None
+
+
+class _VarTypes:
+    """The declared names of one file and their types, to say what type the
+    variable a call is made on has."""
+
+    def __init__(self, language: str, root, source: bytes, query_src: Optional[str], ext: str):
+        self.scopes = _SCOPE_NODES.get(language, frozenset())
+        self.whole = _WHOLE_SCOPES.get(language, frozenset())
+        # name -> [(visible_from, scope_start, scope_end, scope_type, type)], in source order
+        self.decls: Dict[str, List[Tuple[int, int, int, str, Optional[str]]]] = {}
+        if not query_src or not self.scopes:
+            return
+        query = grammars.compile_query(language, query_src, ext)
+        found: Dict[int, list] = {}  # var node start -> [node, type]
+        for _pat, caps in grammars.run_matches(query, root):
+            var_nodes = caps.get("var") or []
+            if not var_nodes:
+                continue
+            var = var_nodes[0]
+            parent = var.parent
+            first = next((c for c in parent.named_children if c.type == var.type), None) if parent else None
+            if first is None or first.start_byte != var.start_byte:
+                continue  # an identifier in a default value or an initializer, not the name declared
+            entry = found.setdefault(var.start_byte, [var, None])
+            type_nodes = caps.get("type") or []
+            ctor_nodes = caps.get("ctor") or []
+            if type_nodes and entry[1] is None:
+                entry[1] = _type_name(type_nodes[0])
+            elif ctor_nodes and entry[1] is None:
+                ctor = ctor_nodes[0].text.decode("utf-8", "replace")
+                if ctor[:1].isupper():
+                    entry[1] = ctor
+        for var, type_name in found.values():
+            scope = var.parent
+            while scope is not None and scope.type not in self.scopes:
+                scope = scope.parent
+            # A companion object's members are visible throughout the class around
+            # it, behind the class's own members of the same name (a body property
+            # is in a narrower scope; a constructor parameter comes first).
+            while scope is not None and scope.parent is not None and scope.parent.type == "companion_object":
+                scope = scope.parent.parent
+                while scope is not None and scope.type not in ("class_declaration", "object_declaration"):
+                    scope = scope.parent
+            if scope is None:
+                continue
+            # A local is visible after its whole declaration (`val x = x.y()` uses the
+            # outer x); a lambda, loop, catch or setter parameter right after its name.
+            holder = var.parent
+            if scope.type in self.whole:
+                visible_from = scope.start_byte
+            elif holder is not None and holder.type == "variable_declaration" and holder.parent is not None \
+                    and holder.parent.type == "property_declaration":
+                visible_from = holder.parent.end_byte
+            else:
+                visible_from = var.end_byte
+            name = var.text.decode("utf-8", "replace")
+            self.decls.setdefault(name, []).append(
+                (visible_from, scope.start_byte, scope.end_byte, scope.type, type_name))
+
+    def of(self, qualifier) -> Optional[str]:
+        """The type of the variable ``qualifier`` (a call's receiver node) names
+        where it is used: ``entity``, ``entity!!`` or ``this.client``."""
+        if qualifier is None or not self.decls:
+            return None
+        members_only = False
+        node = qualifier
+        if node.type == "unary_expression" and node.named_child_count == 1 and \
+                node.text.decode("utf-8", "replace").endswith("!!"):
+            node = node.named_children[0]
+        elif node.type == "navigation_expression" and node.named_child_count == 2 and \
+                node.named_children[0].type == "this_expression":
+            node = node.named_children[1]
+            members_only = True
+        if node.type != "identifier":
+            return None
+        at = qualifier.start_byte
+        best = None
+        for visible_from, start, end, scope_type, type_name in self.decls.get(node.text.decode("utf-8", "replace"), ()):
+            if not (start <= at < end and visible_from <= at):
+                continue
+            if members_only and scope_type not in _CLASS_SCOPES:
+                continue
+            # The innermost scope declaring it wins; in a tie, the first declared.
+            if best is None or end - start < best[0]:
+                best = (end - start, type_name)
+        return best[1] if best else None
+
+
 def extract_file(path: str, language: str, source: bytes,
                  topics: Optional["_endpoints.TopicNames"] = None) -> FileAST:
     """Parse ``source`` and return a :class:`FileAST`. Never raises. ``topics``
@@ -205,6 +334,7 @@ def extract_file(path: str, language: str, source: bytes,
     # Where each definition's own name sits, so a later pass never takes the
     # name in `def run(x)` or `class Foo` for a call to, or a use of, itself.
     def_name_starts: set = set()
+    def_by_name_start: Dict[int, SymbolDef] = {}
 
     # --- definitions (tags) ---
     tags_src = _query_source(lang_dir, "tags", ext)
@@ -236,6 +366,7 @@ def extract_file(path: str, language: str, source: bytes,
                     end_byte=anchor.end_byte,
                 )
             )
+            def_by_name_start[name_node.start_byte] = result.defs[-1]
             if len(result.defs) >= _DEFS_CAP:
                 break
 
@@ -259,6 +390,17 @@ def extract_file(path: str, language: str, source: bytes,
                 "object",
             ):
                 d.structural_kind = "method"
+
+    # --- extension receivers (optional per-language query) ---
+    receivers_src = _load_query(lang_dir, "receivers")
+    if receivers_src:
+        query = grammars.compile_query(language, receivers_src, ext)
+        for _pat, caps in grammars.run_matches(query, root):
+            names = caps.get("name") or []
+            receivers = caps.get("receiver") or []
+            d = def_by_name_start.get(names[0].start_byte) if names else None
+            if d is not None and receivers:
+                d.receiver = _type_name(receivers[0])
 
     # --- package/namespace declaration (optional per-language query) ---
     package_src = _load_query(lang_dir, "package")
@@ -291,8 +433,11 @@ def extract_file(path: str, language: str, source: bytes,
                 break
 
     # --- calls ---
+    def_index = {id(d): i for i, d in enumerate(result.defs)}
+
     calls_src = _query_source(lang_dir, "calls", ext)
     if calls_src:
+        var_types = _VarTypes(language, root, source, _load_query(lang_dir, "vartypes"), ext)
         query = grammars.compile_query(language, calls_src, ext)
         matches = list(grammars.run_matches(query, root))
         skipped = {node.start_byte for _pat, caps in matches for node in caps.get("skip") or []}
@@ -315,7 +460,9 @@ def extract_file(path: str, language: str, source: bytes,
                     callee_name=node.text.decode("utf-8", "replace"),
                     line=node.start_point[0] + 1,
                     enclosing=enc.name if enc else None,
+                    enclosing_index=def_index.get(id(enc)) if enc else None,
                     qualifier=qualifier,
+                    qualifier_type=var_types.of(qual_nodes[0]) if qual_nodes else None,
                 )
             )
             if len(result.calls) >= _CALLS_CAP:
@@ -335,11 +482,12 @@ def extract_file(path: str, language: str, source: bytes,
                 name = node.text.decode("utf-8", "replace")
                 # One edge per (symbol, type): a reference outside any symbol has
                 # no source to hang an edge on, and a type naming itself is noise.
-                if enc is None or enc.name == name or (enc.name, name) in seen_refs:
+                if enc is None or enc.name == name or (id(enc), name) in seen_refs:
                     continue
-                seen_refs.add((enc.name, name))
+                seen_refs.add((id(enc), name))
                 result.calls.append(
-                    CallSite(callee_name=name, line=node.start_point[0] + 1, enclosing=enc.name, kind="ref")
+                    CallSite(callee_name=name, line=node.start_point[0] + 1, enclosing=enc.name,
+                             enclosing_index=def_index.get(id(enc)), kind="ref")
                 )
                 count += 1
             if count >= _REFS_CAP:

@@ -219,6 +219,340 @@ class KotlinResolveTests(unittest.TestCase):
             store.close()
 
 
+
+def _bound(store: GraphStore, callee: str, src_path: str, line: int):
+    """What the call to ``callee`` on ``line`` of ``src_path`` binds to: its grade
+    and the target's signature, or (None, None) when it binds to nothing."""
+    row = store.conn.execute(
+        "SELECT c.resolution, s.signature, s.scope FROM calls c LEFT JOIN symbols s ON c.resolved_symbol_id=s.id "
+        "JOIN files f ON c.src_file_id=f.id WHERE c.callee_name=? AND c.kind='call' AND f.path=? AND c.line=?",
+        (callee, src_path, line),
+    ).fetchone()
+    assert row is not None, (callee, src_path, line)
+    return row["resolution"], row["signature"]
+
+
+@unittest.skipUnless(_has("Kotlin"), "kotlin grammar not installed")
+class ReceiverTypeTests(unittest.TestCase):
+    """A call on a variable whose type its declaration gives binds to the
+    extension function or method of that type, among many of the same name."""
+
+    def _repo(self, tmp: str) -> Path:
+        root = Path(tmp)
+        _git_init(root)
+        files = {
+            "entity/Entities.kt": (
+                "package com.acme.entity\n\n"
+                "class Vehicle(val uuid: String)\n"
+                "class Trip(val id: String)\n"
+            ),
+            "mapper/VehicleMapping.kt": (
+                "package com.acme.mapper\n\n"
+                "import com.acme.entity.Vehicle\n\n"
+                "data class VehicleJson(val uuid: String)\n"
+                "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)\n"
+            ),
+            "mapper/TripMapping.kt": (
+                "package com.acme.mapper\n\n"
+                "import com.acme.entity.Trip\n\n"
+                "data class TripJson(val id: String)\n"
+                "fun Trip.toJson(): TripJson = TripJson(id)\n"
+                "fun <T> List<T>.toJson(): String = joinToString()\n"
+            ),
+            "mqtt/Publishers.kt": (
+                "package com.acme.mqtt\n\n"
+                "class SyncEventPublisher {\n    fun publish(topic: String, payload: ByteArray) {}\n}\n"
+                "class AuditPublisher {\n    fun publish(topic: String, payload: ByteArray) {}\n}\n"
+            ),
+            "sync/VehicleService.kt": (
+                "package com.acme.sync\n\n"                                              # 1-2
+                "import com.acme.entity.Trip\n"                                            # 3
+                "import com.acme.entity.Vehicle\n"                                         # 4
+                "import com.acme.mapper.toJson\n"                                          # 5
+                "import com.acme.mqtt.SyncEventPublisher\n\n"                             # 6-7
+                "class VehicleService(private val client: SyncEventPublisher, private val last: Trip, "
+                "private val spare: Trip = defaultTrip) {\n"  # 8
+                "    private val gson = Gson()\n\n"                                       # 9-10
+                "    fun onPostInsert(event: PostInsertEvent) {\n"                         # 11
+                "        val entity = event.entity as? Vehicle ?: return\n"                # 12
+                "        val json = entity.toJson()\n"                                     # 13
+                "        client.publish(\"a/b\", gson.toJson(json).toByteArray())\n"     # 14
+                "    }\n\n"                                                               # 15-16
+                "    fun onTrip(trip: Trip?) = trip!!.toJson()\n"                          # 17
+                "    fun cast(event: PostInsertEvent) = (event.entity as Trip).toJson()\n" # 18
+                "    fun typed(event: PostInsertEvent) {\n"                                # 19
+                "        val entity: Vehicle = load(event)\n"                              # 20
+                "        entity.toJson()\n"                                                # 21
+                "    }\n"                                                                  # 22
+                "    fun shadowed(entity: Vehicle, events: List<PostInsertEvent>) {\n"     # 23
+                "        events.map { entity -> entity.toJson() }\n"                       # 24
+                "    }\n"                                                                  # 25
+                "    fun local(event: PostInsertEvent) {\n"                                # 26
+                "        last.toJson()\n"                                                  # 27
+                "        val last = event.entity as Vehicle\n"                             # 28
+                "        last.toJson()\n"                                                  # 29
+                "    }\n"                                                                  # 30
+                "    fun untyped(event: PostInsertEvent) {\n"                              # 31
+                "        val client = event.publisher()\n"                                 # 32
+                "        client.publish(\"a/b\", ByteArray(0))\n"                        # 33
+                "    }\n"                                                                  # 34
+                "    fun defaulted(t: Trip = last) = last.toJson()\n"                      # 35
+                "    fun member(last: Vehicle) = this.last.toJson()\n"                     # 36
+                "    fun again() {\n"                                                      # 37
+                "        val last = last.toJson()\n"                                       # 38
+                "    }\n"                                                                  # 39
+                "    fun full(event: PostInsertEvent) {\n"                                 # 40
+                "        val entity: com.acme.entity.Vehicle = load(event)\n"              # 41
+                "        entity.toJson()\n"                                                # 42
+                "    }\n"                                                                  # 43
+                "    fun built() {\n"                                                      # 44
+                "        val t = build()\n"                                                # 45
+                "        t.toJson()\n"                                                     # 46
+                "    }\n"                                                                  # 47
+                "    fun fallback() = defaultTrip.toJson()\n"                              # 48
+                "    fun handled(failure: Vehicle) {\n"                                    # 49
+                "        try { } catch (failure: Exception) { failure.toJson() }\n"        # 50
+                "    }\n"                                                                  # 51
+                "    var current: Vehicle? = null\n"                                       # 52
+                "        set(current) { current.toJson() }\n"                              # 53
+                "    fun shared() = cached.toJson()\n"                                     # 54
+                "    companion object { private val cached: Trip = Trip(\"c\") }\n"      # 55
+                "}\n"
+                "val defaultTrip: Trip = Trip(\"x\")\n"
+            ),
+            "util/Builders.kt": (
+                "package com.acme.util\n\n"
+                "fun build(): Trip {\n"
+                "    fun toJson(): String = \"\"\n"
+                "    return Trip(\"a\")\n"
+                "}\n"
+            ),
+            "mapper/Scoped.kt": (
+                "package com.acme.mapper\n\n"
+                "import com.acme.entity.Vehicle\n\n"
+                "class JsonScope {\n    fun Vehicle.toJson(): String = \"\"\n}\n"
+                "fun Vehicle.describe(): VehicleJson = VehicleJson(uuid)\n"
+                "fun Trip.describe(): VehicleJson = VehicleJson(id)\n"
+                "fun Trip.pair(a: VehicleJson, b: VehicleJson): VehicleJson = a\n"
+            ),
+            "mapper/Labels.kt": (
+                "package com.acme.mapper\n\n"
+                "import com.acme.entity.Vehicle\n\n"
+                "fun Vehicle.label(): Int = 1\n"
+            ),
+            "sync/Labeller.kt": (
+                "package com.acme.sync\n\n"                                          # 1-2
+                "import com.acme.entity.Vehicle\n"                                     # 3
+                "import com.acme.mapper.label\n\n"                                    # 4-5
+                "class Labeller(val v: Vehicle) {\n"                                  # 6
+                "    private fun Vehicle.label(): Int = 2\n"                           # 7
+                "    fun f(v: Vehicle) = v.label()\n"                                  # 8
+                "    val first = v.label()\n"                                          # 9
+                "    init { v.label() }\n"                                             # 10
+                "    inner class Row { fun g(v: Vehicle) = v.label() }\n"              # 11
+                "    fun h() { fun local(v: Vehicle) = v.label() }\n"                  # 12
+                "}\n"                                                                 # 13
+            ),
+            "sync/Outside.kt": (
+                "package com.acme.sync\n\n"
+                "import com.acme.entity.Vehicle\n"
+                "import com.acme.mapper.label\n\n"
+                "fun outside(v: Vehicle) = v.label()\n"                                # 6
+            ),
+            "sync/Shadow.kt": (
+                "package com.acme.sync\n\n"                                          # 1-2
+                "import com.acme.entity.Trip\n"                                        # 3
+                "import com.acme.entity.Vehicle\n\n"                                  # 4-5
+                "class Shadow(val item: Trip) {\n"                                    # 6
+                "    fun f() = item.toJson()\n"                                       # 7
+                "    fun g() = only.toJson()\n"                                       # 8
+                "    companion object {\n"                                            # 9
+                "        val item: Vehicle = Vehicle(\"v\")\n"                        # 10
+                "        val only: Vehicle = Vehicle(\"o\")\n"                        # 11
+                "    }\n"                                                             # 12
+                "}\n"
+            ),
+            "web/File.ts": "export class File {\n  purge() {}\n}\n",
+            "sync/Cleaner.kt": (
+                "package com.acme.sync\n\n"
+                "import java.io.File\n\n"
+                "fun clean(f: File) {\n    f.purge()\n}\n"                               # 6
+            ),
+            "src/test/kotlin/Fakes.kt": (
+                "package com.acme.sync\n\n"
+                "import com.acme.entity.Trip\n\n"
+                "fun Trip.archive(): Int = 0\n"
+            ),
+            "sync/Archiver.kt": (
+                "package com.acme.sync\n\n"
+                "import com.acme.entity.Trip\n\n"
+                "fun archiveAll(t: Trip) {\n    t.archive()\n}\n"                         # 6
+            ),
+        }
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        return root
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = _build(self._repo(self._tmp.name))
+        resolve_calls(self.store)
+
+    def tearDown(self):
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_a_cast_local_binds_to_the_extension_of_its_type(self):
+        # `val entity = event.entity as? Vehicle ?: return` then `entity.toJson()`.
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 13),
+                         ("qualified", "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)"))
+
+    def test_a_parameter_binds_to_the_extension_of_its_type(self):
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 17),
+                         ("qualified", "fun Trip.toJson(): TripJson = TripJson(id)"))
+
+    def test_a_declared_local_binds_to_the_extension_of_its_type(self):
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 21),
+                         ("qualified", "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)"))
+
+    def test_a_constructor_property_binds_to_the_method_of_its_type(self):
+        # SyncEventPublisher and AuditPublisher both have publish(); the package import sees both.
+        row = self.store.conn.execute(
+            "SELECT c.resolution, s.scope FROM calls c JOIN symbols s ON c.resolved_symbol_id=s.id "
+            "JOIN files f ON c.src_file_id=f.id WHERE c.callee_name='publish' AND f.path='sync/VehicleService.kt' "
+            "AND c.line=14").fetchone()
+        self.assertEqual((row["resolution"], row["scope"]), ("qualified", "SyncEventPublisher"))
+
+    def test_a_local_declared_later_does_not_type_an_earlier_call(self):
+        # `last.toJson()` before `val last = ... as Vehicle` is the Trip property.
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 27),
+                         ("qualified", "fun Trip.toJson(): TripJson = TripJson(id)"))
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 29),
+                         ("qualified", "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)"))
+
+    def test_a_library_type_or_an_untyped_name_binds_to_nothing(self):
+        # gson is a Gson (no extension here); a lambda parameter hides the typed
+        # `entity`; a local with no type hides the typed property `client`.
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 14)[0], None)
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 24)[0], None)
+        self.assertEqual(_bound(self.store, "publish", "sync/VehicleService.kt", 33)[0], None)
+
+    def test_a_call_inside_one_of_several_same_named_functions_comes_from_that_one(self):
+        # TripMapping.kt holds Trip.toJson and List<T>.toJson: TripJson(id) is Trip.toJson's call.
+        row = self.store.conn.execute(
+            "SELECT s.signature FROM calls c JOIN symbols s ON c.src_symbol_id=s.id JOIN files f ON c.src_file_id=f.id "
+            "WHERE c.callee_name='TripJson' AND c.kind='call' AND f.path='mapper/TripMapping.kt'").fetchone()
+        self.assertEqual(row["signature"], "fun Trip.toJson(): TripJson = TripJson(id)")
+        row = self.store.conn.execute(
+            "SELECT s.signature FROM calls c JOIN symbols s ON c.src_symbol_id=s.id JOIN files f ON c.src_file_id=f.id "
+            "WHERE c.callee_name='joinToString' AND f.path='mapper/TripMapping.kt'").fetchone()
+        self.assertEqual(row["signature"], "fun <T> List<T>.toJson(): String = joinToString()")
+
+    def test_a_typed_call_in_a_same_named_method_binds_to_the_type_not_the_caller(self):
+        # PerformanceVeSummary.cacheParts() calls veMean.cacheParts() on a
+        # PerformanceMetricSummary: that type's method, not itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            (root / "Summaries.kt").write_text(
+                "package a\n\n"                                                      # 1-2
+                "class PerformanceMetricSummary(val rawCount: Int = 0) {\n"           # 3
+                "    fun cacheParts(): List<Any?> = listOf(rawCount)\n"               # 4
+                "}\n"                                                                # 5
+                "class PerformanceVeSummary(val veMean: PerformanceMetricSummary) {\n"  # 6
+                "    fun cacheParts(): List<Any?> = listOf(\n"                        # 7
+                "        veMean.cacheParts(),\n"                                      # 8
+                "    )\n"                                                             # 9
+                "    fun rows(): List<Any?> = cacheParts()\n"                         # 10
+                "}\n"
+            )
+            store = _build(root)
+            resolve_calls(store)
+            rows = {r["line"]: (r["resolution"], r["scope"]) for r in store.conn.execute(
+                "SELECT c.line, c.resolution, s.scope FROM calls c JOIN symbols s ON c.resolved_symbol_id=s.id "
+                "WHERE c.callee_name='cacheParts' AND c.kind='call'")}
+            store.close()
+        self.assertEqual(rows[8], ("same_file", "PerformanceMetricSummary"))
+        self.assertEqual(rows[10], ("same_file", "PerformanceVeSummary"))
+
+    def test_a_name_in_a_default_value_or_an_initializer_is_not_a_declaration(self):
+        # `t: Trip = last` declares t, not last; `val last = last.toJson()` reads the outer last.
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 35),
+                         ("qualified", "fun Trip.toJson(): TripJson = TripJson(id)"))
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 38),
+                         ("qualified", "fun Trip.toJson(): TripJson = TripJson(id)"))
+
+    def test_this_names_the_property_not_a_parameter_of_the_same_name(self):
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 36),
+                         ("qualified", "fun Trip.toJson(): TripJson = TripJson(id)"))
+
+    def test_a_type_written_in_full_is_its_simple_name(self):
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 42),
+                         ("qualified", "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)"))
+
+    def test_a_function_call_is_not_a_constructor(self):
+        # `val t = build()` says nothing of t's type: not build()'s local toJson().
+        self.assertNotEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 46)[1], 'fun toJson(): String = ""')
+
+    def test_an_extension_inside_a_class_is_not_the_type_s_own(self):
+        # JsonScope's member `fun Vehicle.toJson()` is no rival to the top-level one.
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 13),
+                         ("qualified", "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)"))
+        self.assertEqual(self.store.conn.execute(
+            "SELECT receiver FROM symbols WHERE scope='JsonScope' AND name='toJson'").fetchone()["receiver"], "Vehicle")
+
+    def test_each_same_named_function_keeps_its_own_type_references(self):
+        rows = self.store.conn.execute(
+            "SELECT s.signature FROM calls c JOIN symbols s ON c.src_symbol_id=s.id JOIN files f ON c.src_file_id=f.id "
+            "WHERE c.kind='ref' AND c.callee_name='VehicleJson' AND f.path='mapper/Scoped.kt' AND s.name='describe' "
+            "ORDER BY s.start_line").fetchall()
+        self.assertEqual([r["signature"] for r in rows], ["fun Vehicle.describe(): VehicleJson = VehicleJson(uuid)",
+                                                          "fun Trip.describe(): VehicleJson = VehicleJson(id)"])
+
+    def test_a_constructor_parameter_s_default_value_is_not_a_declaration(self):
+        # `spare: Trip = defaultTrip` declares spare; defaultTrip stays the top-level Trip.
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 48),
+                         ("qualified", "fun Trip.toJson(): TripJson = TripJson(id)"))
+
+    def test_a_catch_or_setter_parameter_hides_the_name_outside(self):
+        # `catch (failure: Exception)` and `set(current)` are not the Vehicle outside.
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 50)[0], None)
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 53)[0], None)
+
+    def test_a_companion_property_is_visible_to_the_class(self):
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 54),
+                         ("qualified", "fun Trip.toJson(): TripJson = TripJson(id)"))
+
+    def test_a_member_extension_wins_inside_its_class_only(self):
+        # In a method, a property initializer, an init block, an inner class and a local function.
+        for line in (8, 9, 10, 11, 12):
+            self.assertEqual(_bound(self.store, "label", "sync/Labeller.kt", line),
+                             ("same_file", "private fun Vehicle.label(): Int = 2"), line)
+        self.assertEqual(_bound(self.store, "label", "sync/Outside.kt", 6),
+                         ("qualified", "fun Vehicle.label(): Int = 1"))
+
+    def test_an_instance_property_hides_a_companion_one_of_the_same_name(self):
+        self.assertEqual(_bound(self.store, "toJson", "sync/Shadow.kt", 7),
+                         ("qualified", "fun Trip.toJson(): TripJson = TripJson(id)"))
+        self.assertEqual(_bound(self.store, "toJson", "sync/Shadow.kt", 8),
+                         ("qualified", "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)"))
+
+    def test_a_type_match_stays_in_the_language_and_out_of_tests(self):
+        # java.io.File is not web/File.ts; production code does not call a test extension.
+        self.assertEqual(_bound(self.store, "purge", "sync/Cleaner.kt", 6)[0], None)
+        self.assertEqual(_bound(self.store, "archive", "sync/Archiver.kt", 6)[0], None)
+
+    def test_one_function_naming_a_type_twice_has_one_reference_to_it(self):
+        count = self.store.conn.execute(
+            "SELECT count(*) n FROM calls c JOIN symbols s ON c.src_symbol_id=s.id "
+            "WHERE c.kind='ref' AND c.callee_name='VehicleJson' AND s.name='pair'").fetchone()["n"]
+        self.assertEqual(count, 1)
+
+    def test_a_call_on_an_expression_keeps_its_old_grade(self):
+        # `(event.entity as Trip).toJson()` names no variable: nothing to type it by.
+        self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 18)[0], None)
+
 class NameGuessScopeTests(unittest.TestCase):
     """The rungs that bind by name alone keep a call within reach: production
     code does not call into a test file, and a TypeScript call does not land in
