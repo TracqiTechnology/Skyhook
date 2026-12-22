@@ -93,7 +93,7 @@ What changed:
    follows callers into other files, finds the tests that reach them, and blocks once if the agent
    never looked at those callers or ran those tests.
 3. **The route arrives with the prompt**: a `UserPromptSubmit` hook adds the route to the context of
-   a coding request. No MCP server, no tool schemas, no round trip. MCP keeps three tools by default.
+   a coding request. No MCP server, no tool schemas, no round trip. MCP keeps four tools by default.
 4. **The bench measures what Skyhook can change**: 8 new bugs (cross-module fixes, or reports whose
    words do not name the fix file), and per-run exploration calls and calls to the first edit of a
    fix file, which test waiting cannot swamp.

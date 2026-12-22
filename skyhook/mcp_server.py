@@ -118,6 +118,11 @@ class LazyGraphStore:
             self._store.close()
             self._store = GraphStore(str(self._db_path), read_only=True)
 
+    def refresh(self) -> None:
+        """Follow the working tree now, for an answer about the edit just made."""
+        self._resolve()
+        self._refresh()
+
     def close(self) -> None:
         if self._started:
             self._thread.join()
@@ -400,8 +405,8 @@ def _tool(server):
 
 
 #: The tools a client sees by default. Every tool's schema is in the agent's
-#: prompt on every turn, so the default set is the three an edit task uses.
-CORE_TOOLS = ("route", "callers_of", "impact")
+#: prompt on every turn, so the default set is the four an edit task uses.
+CORE_TOOLS = ("route", "callers_of", "impact", "affected")
 
 
 def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
@@ -628,6 +633,57 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
         shrink = [(out, "alsoChange", 5), (out, "callers", 3), (out, "changed", 3)]
         if "wire" in out:
             shrink.append((out, "wire", 6))
+        return _fit(out, shrink)
+
+    @core
+    def affected(base: str = "") -> str:
+        """What to build and which tests to run to verify your change: the working
+        tree against the default branch, or against `base`. Call it when an edit is
+        done, instead of running a whole suite; `run` does all of it. No build means
+        running the tests compiles everything. `untested`: changed code no test was
+        found for."""
+        import shlex
+
+        from . import affected as affected_
+
+        if repo_root is None:
+            return _dumps({"error": "affected needs the repository root; start the server with --repo."})
+        root = Path(repo_root)
+        try:
+            commit, described = affected_.find_base(root, base or None)
+            changes = affected_.change_set(root, commit)
+        except affected_.NoBase as error:
+            return _dumps({"error": str(error)})
+        usable, warning = store, ""
+        try:
+            if changes and hasattr(store, "refresh"):
+                store.refresh()
+        except Exception as error:  # no map: whole suites
+            usable, warning = None, str(error)
+        result = affected_.affected(root, usable, commit, changes)
+        out: Dict[str, Any] = {"changed": len(changes), "since": f"{commit[:9]}, {described}"}
+        if any(p["build_commands"] or p["test_commands"] for p in result["projects"]):
+            out["run"] = "skyhook affected --run" + (f" --base {shlex.quote(base)}" if base else "")
+        if warning:
+            out["warning"] = warning
+        out["projects"] = []
+        shrink = []
+        for project in result["projects"]:
+            row = {key: project[key] for key in ("tool", "root", "scope", "reason") if project[key]}
+            for key in ("build", "test"):
+                shown = [shlex.join(command) for command in project[f"{key}_commands"]]
+                if shown:
+                    row[key] = shown if len(shown[0]) <= 1500 else ["too long to show; use `run`"]
+            if not project["known"]:
+                row["note"] = "build and run these yourself: the scheme and the device are yours to choose"
+            row["testFiles"] = f"{len(project['tests'])} of {project['total']}"
+            if project["scope"] != "all":
+                row["tests"] = [f"{t['path']} ({t['why']})" for t in project["tests"]]
+                shrink.append((row, "tests", 3))
+            out["projects"].append(row)
+        if result["untested"]:
+            out["untested"] = result["untested"]
+            shrink.append((out, "untested", 5))
         return _fit(out, shrink)
 
     return server

@@ -1,0 +1,666 @@
+"""`skyhook affected`: which tests a change needs, and the commands that run them."""
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from skyhook import grammars
+from skyhook.affected import NoBase, change_set, find_base
+from skyhook.cli import main
+from skyhook.config import default_config
+from skyhook.impact import diff_hunks
+from skyhook.runners import find_projects
+from skyhook.workspace import seed_graph
+
+try:
+    import mcp  # noqa: F401
+
+    _HAS_MCP = True
+except Exception:
+    _HAS_MCP = False
+
+GRADLE = {
+    ".gitignore": ".skyhook/\n",
+    "gradlew": "",
+    "settings.gradle.kts": 'include(":core", ":app")\n',
+    "core/build.gradle.kts": 'plugins { kotlin("jvm") }\n',
+    "app/build.gradle.kts": 'plugins { id("com.android.application") }\n',
+    "core/src/main/kotlin/shop/Money.kt": "package shop\n\nclass Money {\n    fun rounded(): Int {\n        return 1\n    }\n}\n",
+    "core/src/main/kotlin/shop/Tax.kt": "package shop\n\nobject Tax {\n    fun of(m: Money): Int {\n        return m.rounded()\n    }\n}\n",
+    "core/src/main/kotlin/shop/Cart.kt": "package shop\n\nobject Cart {\n    fun total(): Int {\n        return Tax.of(Money())\n    }\n}\n",
+    "core/src/main/kotlin/shop/Bill.kt": "package shop\n\nobject Bill {\n    fun due(): Int {\n        return Cart.total()\n    }\n}\n",
+    "core/src/main/kotlin/shop/Clock.kt": "package shop\n\nobject Clock {\n    fun now(): Int {\n        return 5\n    }\n}\n",
+    "core/src/main/resources/db/V1__a.sql": "select 1;\n",
+    "core/src/test/kotlin/shop/BillTest.kt": "package shop\n\nclass BillTest {\n    @Test\n    fun `adds tax`() {\n        Bill.due()\n    }\n}\n",
+    "core/src/test/kotlin/shop/ClockTest.kt": "package shop\n\nclass ClockTest {\n    @Test\n    fun ticks() {\n        Clock.now()\n    }\n}\n",
+    "core/src/test/kotlin/shop/OtherTest.kt": "package shop\n\nclass OtherTest {\n    @Test\n    fun x() {}\n}\n",
+    "core/src/test/kotlin/shop/MoreTest.kt": "package shop\n\nclass MoreTest {\n    @Test\n    fun x() {}\n}\n",
+    "core/src/test/kotlin/shop/Fixtures.kt": "package shop\n\nobject Fixtures {\n    fun cart() = 1\n}\n",
+    "app/src/main/kotlin/ui/Screen.kt": "package ui\n\nclass Screen\n",
+    "app/src/test/kotlin/ui/ScreenTest.kt": "package ui\n\nclass ScreenTest {\n    @Test\n    fun x() {}\n}\n",
+    "app/src/androidTest/kotlin/ui/TapTest.kt": "package ui\n\nclass TapTest {\n    @Test\n    fun x() { Screen() }\n}\n",
+}
+WEB = {
+    ".gitignore": ".skyhook/\n",
+    "package.json": json.dumps({"scripts": {"test": "vitest run"}, "devDependencies": {"vitest": "1"}}),
+    "Dockerfile": "FROM node\n",
+    ".github/workflows/ci.yml": "run: npm test\n",
+    "src/price.ts": "export function price(n: number) {\n  return n\n}\n",
+    "src/menu.ts": "export function menu() {\n  return 1\n}\n",
+    "src/price.test.ts": "import { price } from './price'\nit('x', () => { price(1) })\n",
+    "src/menu.test.ts": "import { menu } from './menu'\nit('x', () => { menu() })\n",
+    "src/docker.test.ts": "it('x', () => { read('Dockerfile') })\n",
+    "src/tree.test.ts": "it('x', () => { readdirSync('src') })\n",
+    "src/plain.test.ts": "it('x', () => {})\n",
+    "e2e/shop.spec.ts": "import { test } from '@playwright/test'\nimport { price } from '../src/price'\n",
+}
+
+
+def git(root, *args):
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
+
+
+class Case(unittest.TestCase):
+    def repo(self, files):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve() / "repo"
+        root.mkdir()
+        git(root, "init", "-q", "-b", "main")
+        git(root, "config", "user.email", "t@example.com")
+        git(root, "config", "user.name", "t")
+        self.write(root, files)
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "init")
+        git(root, "switch", "-qc", "work")
+        return root
+
+    def write(self, root, files):
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+
+    def edit(self, root, path, old, new):
+        text = (root / path).read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        (root / path).write_text(text.replace(old, new), encoding="utf-8")
+
+    def report(self, root, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(main(["affected", "--repo", str(root), "--json", *args]), 0, err.getvalue())
+        return json.loads(out.getvalue())
+
+    def text(self, root):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            main(["affected", "--repo", str(root)])
+        return out.getvalue()
+
+    def run_it(self, root, *args):
+        return subprocess.run([sys.executable, "-m", "skyhook", "affected", "--repo", str(root), "--run", *args],
+                              capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)})
+
+    def affected(self, root, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(["affected", "--repo", str(root), "--json", *args])
+        self.assertEqual(code, 0, err.getvalue())
+        return json.loads(out.getvalue())["projects"]
+
+    def picked(self, root, *args):
+        return {Path(t["path"]).name.partition(".")[0]: t["why"] for p in self.affected(root, *args) for t in p["tests"]}
+
+
+@unittest.skipUnless(grammars.get_language("Kotlin", ""), "needs the Kotlin grammar")
+class GradleChanges(Case):
+    def test_callers_are_followed_three_files_away(self):
+        root = self.repo(GRADLE)
+        self.edit(root, "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2")
+        [project] = self.affected(root)
+        self.assertEqual([t["path"].rpartition("/")[2] for t in project["tests"]], ["BillTest.kt"])
+        self.assertEqual(project["test_commands"], [["./gradlew", ":core:test", "--tests", "shop.BillTest", "--continue"]])
+
+    def test_committed_and_uncommitted_work_count_alike(self):
+        root = self.repo(GRADLE)
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        before = self.picked(root)
+        git(root, "commit", "-qam", "work")
+        self.assertEqual(self.picked(root), before)
+        self.assertEqual(before, {"ClockTest": "calls now"})
+
+    def test_a_new_file_and_a_deleted_one(self):
+        root = self.repo(GRADLE)
+        (root / "core/src/main/kotlin/shop/Clock.kt").unlink()
+        self.assertEqual(self.picked(root), {"ClockTest": "it names Clock"})
+        git(root, "checkout", "-q", ".")
+        self.write(root, {"core/src/test/kotlin/shop/NewTest.kt": "package shop\n\nclass NewTest {\n    @Test\n    fun x() {}\n}\n"})
+        self.assertEqual(self.picked(root), {"NewTest": "changed"})
+
+    def test_code_no_test_reaches_runs_its_module(self):
+        root = self.repo(GRADLE)
+        self.edit(root, "app/src/main/kotlin/ui/Screen.kt", "class Screen", "class Page")
+        self.write(root, {"app/src/test/kotlin/ui/ScreenTest.kt": GRADLE["app/src/test/kotlin/ui/ScreenTest.kt"].replace("Screen", "Any")})
+        git(root, "commit", "-qam", "base")
+        git(root, "branch", "-f", "main")
+        self.edit(root, "app/src/main/kotlin/ui/Screen.kt", "class Page", "open class Page")
+        [project] = self.affected(root)
+        self.assertEqual((project["scope"], project["test_commands"]), ("module", [["./gradlew", ":app:testDebugUnitTest", "--continue"]]))
+
+    def test_a_migration_no_test_names_runs_its_module(self):
+        root = self.repo(GRADLE)
+        self.write(root, {"core/src/main/resources/db/V2__b.sql": "select 2;\n"})
+        [project] = self.affected(root)
+        self.assertEqual((project["scope"], project["test_commands"]), ("module", [["./gradlew", ":core:test", "--continue"]]))
+        self.assertIn("V2__b.sql", project["reason"])
+
+    def test_a_build_file_runs_everything(self):
+        root = self.repo(GRADLE)
+        self.edit(root, "core/build.gradle.kts", "jvm", "jvm ")
+        [project] = self.affected(root)
+        self.assertEqual((project["scope"], len(project["tests"])), ("all", 5))
+        self.assertEqual(project["test_commands"], [["./gradlew", ":app:testDebugUnitTest", ":core:test", "--continue"]])
+
+    def test_a_module_without_tests_runs_the_modules_that_use_it(self):
+        files = {k: v for k, v in GRADLE.items() if not k.startswith("core/src/test/")}
+        files["app/build.gradle.kts"] += 'dependencies { implementation(project(":core")) }\n'
+        files["settings.gradle.kts"] = 'include(":core", ":app", ":tools")\n'
+        files["tools/build.gradle.kts"] = 'plugins { kotlin("jvm") }\n'
+        files["tools/src/test/kotlin/t/ToolTest.kt"] = "package t\n\nclass ToolTest {\n    @Test\n    fun x() {}\n}\n"
+        root = self.repo(files)
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        [project] = self.affected(root)
+        self.assertEqual((project["scope"], project["test_commands"]), ("module", [["./gradlew", ":app:testDebugUnitTest", "--continue"]]))
+        self.edit(root, "app/build.gradle.kts", 'dependencies { implementation(project(":core")) }\n', "")
+        git(root, "commit", "-qam", "base")
+        git(root, "branch", "-f", "main")
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 6", "return 7")
+        [project] = self.affected(root)
+        self.assertEqual((project["scope"], len(project["tests"])), ("all", 2), "nobody says who uses it")
+
+    LAYERS = {**GRADLE, "settings.gradle.kts": 'include(":core", ":app", ":cli")\n',
+              "app/build.gradle.kts": 'plugins { id("com.android.application") }\ndependencies { implementation(project(":core")) }\n',
+              "cli/build.gradle.kts": 'plugins { kotlin("jvm") }\ndependencies { implementation(projects.core) }\n',
+              "cli/src/main/kotlin/c/Main.kt": "package c\n\nfun main() {\n    println(1)\n}\n"}
+
+    def test_the_build_is_the_changed_module_and_its_users(self):
+        root = self.repo(self.LAYERS)
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        [project] = self.affected(root)
+        self.assertEqual(project["test_commands"], [["./gradlew", ":core:test", "--tests", "shop.ClockTest", "--continue"]])
+        self.assertEqual(project["build_commands"], [["./gradlew", ":app:compileDebugUnitTestSources", ":app:compileDebugAndroidTestSources",
+                                                      ":cli:testClasses", "--continue"]], "the tests already compile :core")
+
+    def test_a_module_nobody_uses_is_built_and_reported_when_it_has_no_tests(self):
+        root = self.repo(self.LAYERS)
+        self.edit(root, "cli/src/main/kotlin/c/Main.kt", "1", "2")
+        report = self.report(root)
+        [project] = report["projects"]
+        self.assertEqual((project["scope"], project["test_commands"]), ("none", []))
+        self.assertEqual(project["build_commands"], [["./gradlew", ":cli:testClasses", "--continue"]])
+        self.assertEqual(report["untested"], ["cli/src/main/kotlin/c/Main.kt"])
+        self.assertIn("Build: ./gradlew :cli:testClasses", self.text(root))
+
+    def test_a_module_build_file_concerns_that_module_and_its_users(self):
+        root = self.repo(self.LAYERS)
+        self.edit(root, "app/build.gradle.kts", "dependencies", "\ndependencies")
+        [project] = self.affected(root)
+        self.assertEqual((project["scope"], project["test_commands"]), ("module", [["./gradlew", ":app:testDebugUnitTest", "--continue"]]))
+        self.assertEqual(project["reason"], "app/build.gradle.kts changed")
+        self.assertEqual(project["build_commands"], [["./gradlew", ":app:compileDebugAndroidTestSources", "--continue"]])
+        self.edit(root, "core/build.gradle.kts", "jvm", "jvm ")
+        self.assertEqual(self.affected(root)[0]["scope"], "all")
+
+    def test_everything_can_be_asked_for_without_a_base(self):
+        root = self.repo(self.LAYERS)
+        git(root, "branch", "-m", "main", "trunk")
+        [project] = self.affected(root, "--all")
+        self.assertEqual((project["scope"], project["reason"]), ("all", "--all was given"))
+        self.assertEqual(project["test_commands"], [["./gradlew", ":app:testDebugUnitTest", ":core:test", "--continue"]])
+        self.assertEqual(project["build_commands"], [["./gradlew", ":app:compileDebugAndroidTestSources", ":cli:testClasses", "--continue"]])
+
+    def test_a_job_can_ask_for_one_build_tool(self):
+        root = self.repo({**self.LAYERS, "requirements.txt": "", "tests/test_a.py": "import os\nimport unittest\n\n\nclass A(unittest.TestCase):\n    def test_a(self):\n        os.walk('.')\n",
+                          "tools/run_test.go": "package tools\n", "tools/run.go": "package tools\n"})
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        self.write(root, {"tools/run.go": "package tools\n\n"})
+        self.assertEqual([p["tool"] for p in self.affected(root)], ["gradle", "python"])
+        self.assertEqual([p["tool"] for p in self.affected(root, "--tool", "gradle")], ["gradle"])
+        self.assertEqual([p["tool"] for p in self.affected(root, "--tool", "python", "--tool", "gradle")], ["gradle", "python"])
+        self.assertEqual(self.run_it(root, "--tool", "python").returncode, 0, "the Go tests are another job's")
+        self.assertEqual(self.run_it(root, "--tool", "mix").returncode, 0)
+
+    def test_a_device_test_is_compiled(self):
+        root = self.repo(self.LAYERS)
+        self.edit(root, "app/src/androidTest/kotlin/ui/TapTest.kt", "Screen()", "Screen();")
+        self.assertIn(":app:compileDebugAndroidTestSources", self.affected(root)[0]["build_commands"][0])
+
+    @unittest.skipUnless(_HAS_MCP, "mcp extra not installed")
+    def test_an_agent_can_ask(self):
+        import asyncio
+
+        from skyhook.cli import _ensure_graph
+        from skyhook.mcp_server import LazyGraphStore, build_server
+
+        root = self.repo(self.LAYERS)
+
+        store = LazyGraphStore(lambda: _ensure_graph(root, default_config(), root / ".skyhook"), refresh_interval=3600)
+        self.addCleanup(store.close)
+        server = build_server(store, repo_root=root)
+
+        def ask(**arguments):
+            result = asyncio.run(server.call_tool("affected", arguments))
+            return json.loads((result[0] if isinstance(result, tuple) else result)[0].text)
+
+        self.assertEqual(ask()["projects"], [])
+        self.assertNotIn("run", ask())
+        # Lines added above the edit: a map from before it would point at the wrong function.
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "    fun now", "    fun a() = 1\n\n    fun b() = 2\n\n    fun now")
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        answer = ask()
+        self.assertEqual((answer["changed"], answer["run"]), (1, "skyhook affected --run"))
+        [project] = answer["projects"]
+        self.assertEqual(project["test"], ["./gradlew :core:test --tests shop.ClockTest --continue"])
+        self.assertEqual(project["build"], ["./gradlew :app:compileDebugUnitTestSources :app:compileDebugAndroidTestSources :cli:testClasses --continue"])
+        self.assertEqual((project["testFiles"], len(project["tests"])), ("1 of 5", 1))
+        self.assertIn("no such commit", ask(base="nope")["error"])
+        with patch.object(store, "refresh", side_effect=RuntimeError("disk full")):
+            answer = ask()
+        self.assertEqual((answer["projects"][0]["reason"], answer["warning"]), ("there is no map of the code", "disk full"))
+
+    def test_no_map_runs_everything(self):
+        root = self.repo(GRADLE)
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        with patch("skyhook.cli._ensure_graph", side_effect=sqlite3.OperationalError("disk I/O error")):
+            [project] = self.affected(root)
+        self.assertEqual((project["scope"], project["reason"]), ("all", "there is no map of the code"))
+
+    def test_a_test_picked_in_one_module_does_not_excuse_another(self):
+        root = self.repo({**GRADLE, "app/src/main/kotlin/ui/Fmt.kt": "package ui\n\nobject Fmt {\n    fun sep() = 1\n}\n"})
+        self.edit(root, "app/src/main/kotlin/ui/Fmt.kt", "= 1", "= 2")
+        self.edit(root, "core/src/test/kotlin/shop/MoreTest.kt", "fun x", "fun y")
+        [project] = self.affected(root)
+        self.assertEqual(project["test_commands"], [["./gradlew", ":app:testDebugUnitTest", ":core:test", "--tests", "shop.MoreTest", "--continue"]])
+
+    def test_code_without_a_test_is_reported_when_its_module_is_not_run_whole(self):
+        root = self.repo(GRADLE)
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        self.write(root, {"core/src/main/kotlin/shop/Lonely.kt": "package shop\n\nobject Lonely {\n    fun x() = 1\n}\n"})
+        report = self.report(root)
+        self.assertEqual([t["path"].rpartition("/")[2] for t in report["projects"][0]["tests"]], ["ClockTest.kt"])
+        self.assertEqual(report["untested"], ["core/src/main/kotlin/shop/Lonely.kt"])
+
+    def test_calls_inside_a_file_do_not_count_as_distance(self):
+        chain = "".join(f"    fun s{n}(): Int {{\n        return s{n + 1}()\n    }}\n" for n in range(6))
+        root = self.repo({**GRADLE, "core/src/main/kotlin/shop/Deep.kt": f"package shop\n\nobject Deep {{\n{chain}    fun s6(): Int {{\n        return 1\n    }}\n}}\n",
+                          "core/src/main/kotlin/shop/Api.kt": "package shop\n\nobject Api {\n    fun get(): Int {\n        return Deep.s0()\n    }\n}\n",
+                          "core/src/test/kotlin/shop/ApiTest.kt": "package shop\n\nclass ApiTest {\n    @Test\n    fun x() {\n        Api.get()\n    }\n}\n"})
+        self.edit(root, "core/src/main/kotlin/shop/Deep.kt", "return 1", "return 2")
+        self.assertEqual(self.picked(root), {"ApiTest": "reaches s6"})
+
+    def test_a_readme_beside_code_is_documentation(self):
+        root = self.repo({**GRADLE, "core/src/main/kotlin/shop/README.md": "a\n"})
+        self.write(root, {"core/src/main/kotlin/shop/README.md": "b\n"})
+        self.assertEqual(self.affected(root), [])
+
+    def test_an_edited_base_test_picks_the_tests_that_extend_it(self):
+        root = self.repo({**GRADLE, "core/src/test/kotlin/shop/BaseRepoTest.kt": "package shop\n\nabstract class BaseRepoTest {\n    @Test\n    fun x() {}\n}\n",
+                          "core/src/test/kotlin/shop/SqlRepoTest.kt": "package shop\n\nclass SqlRepoTest : BaseRepoTest()\n",
+                          "core/src/test/kotlin/shop/MemRepoTest.kt": "package shop\n\nclass MemRepoTest : BaseRepoTest() {\n    @Test\n    fun y() {}\n}\n"})
+        self.edit(root, "core/src/test/kotlin/shop/BaseRepoTest.kt", "fun x", "fun z")
+        [project] = self.affected(root)
+        self.assertEqual(project["test_commands"], [["./gradlew", ":core:test", "--tests", "shop.MemRepoTest", "--tests", "shop.SqlRepoTest", "--continue"]])
+
+    def test_a_resource_picks_the_tests_of_the_code_that_reads_it(self):
+        root = self.repo({**GRADLE, "core/src/main/resources/hours.json": "{}\n", "core/src/main/kotlin/shop/Clock.kt":
+                          GRADLE["core/src/main/kotlin/shop/Clock.kt"].replace("return 5", 'return read("/hours.json")')})
+        self.write(root, {"core/src/main/resources/hours.json": '{"open": 9}\n'})
+        self.assertEqual(self.picked(root), {"ClockTest": "calls now, which reads hours.json"})
+
+    def test_other_inputs_in_a_source_folder_run_the_module(self):
+        for path in ("core/src/main/sqldelight/shop/User.sq", "core/src/main/proto/a.proto", "app/src/main/res/values/strings.xml",
+                     "app/src/main/AndroidManifest.xml", "core/src/main/resources/prompts/intro.md"):
+            root = self.repo({**GRADLE, path: "one\n"})
+            self.write(root, {path: "two\n"})
+            [project] = self.affected(root)
+            self.assertEqual((project["scope"], project["reason"]), ("module", f"no test was found for {path}"), path)
+
+    def test_a_workflow_that_does_not_run_this_tool_leaves_it_alone(self):
+        root = self.repo({**GRADLE, ".github/workflows/deploy.yml": "run: ./deploy.sh\n", ".github/workflows/test.yml": "run: ./gradlew test\n"})
+        self.write(root, {".github/workflows/deploy.yml": "run: ./deploy.sh now\n"})
+        self.assertEqual(self.affected(root), [])
+        self.write(root, {".github/workflows/test.yml": "run: ./gradlew test -i\n"})
+        self.assertEqual(self.affected(root)[0]["scope"], "all")
+
+    def test_a_shared_test_helper_picks_its_users(self):
+        root = self.repo({**GRADLE, "core/src/test/kotlin/shop/OtherTest.kt":
+                          "package shop\n\nclass OtherTest {\n    @Test\n    fun x() { Fixtures.cart() }\n}\n"})
+        self.edit(root, "core/src/test/kotlin/shop/Fixtures.kt", "= 1", "= 2")
+        self.assertEqual(list(self.picked(root)), ["OtherTest"])
+
+
+@unittest.skipUnless(grammars.get_language("TypeScript", ""), "needs the TypeScript grammar")
+class WebChanges(Case):
+    def test_code_picks_its_tests_and_the_ones_that_read_the_tree(self):
+        root = self.repo(WEB)
+        self.edit(root, "src/price.ts", "return n", "return n + 1")
+        [project] = self.affected(root)
+        self.assertEqual({t["path"]: t["why"] for t in project["tests"]},
+                         {"src/price.test.ts": "calls price", "src/tree.test.ts": "it reads the source tree"})
+        self.assertEqual(project["test_commands"], [["npx", "vitest", "run", "src/price.test.ts", "src/tree.test.ts"]])
+
+    def test_a_file_that_is_not_code_picks_the_tests_that_name_it(self):
+        root = self.repo(WEB)
+        self.edit(root, "Dockerfile", "node", "node:26")
+        self.assertEqual(self.picked(root)["docker"], "it names Dockerfile")
+        self.assertNotIn("price", self.picked(root))
+
+    def test_documentation_needs_no_tests(self):
+        root = self.repo(WEB)
+        self.write(root, {"README.md": "# Shop\n"})
+        self.assertEqual(self.affected(root), [])
+
+    def test_nothing_changed(self):
+        self.assertEqual(self.affected(self.repo(WEB)), [])
+
+    def test_a_workflow_or_lockfile_runs_everything(self):
+        for path in (".github/workflows/ci.yml", "package-lock.json", "vitest.config.ts", "tsconfig.json"):
+            root = self.repo(WEB)
+            self.write(root, {path: "changed: npm test\n"})
+            [project] = self.affected(root)
+            self.assertEqual((project["scope"], project["test_commands"]), ("all", [["npx", "vitest", "run"]]), path)
+
+    def test_a_workspace_lockfile_above_the_package_runs_it(self):
+        for path in ("pnpm-lock.yaml", "tsconfig.base.json", ".npmrc", "package.json"):
+            root = self.repo({"package.json": '{"workspaces": ["p/*"]}', **{f"p/a/{name}": text for name, text in WEB.items()}})
+            self.write(root, {path: '{"workspaces": ["p/*"], "x": 1}\n'})
+            [project] = self.affected(root)
+            self.assertEqual((project["root"], project["scope"]), ("p/a", "all"), path)
+
+    def test_a_helper_beside_the_tests_picks_the_ones_that_import_it(self):
+        for runner in ("vitest", "jest"):
+            root = self.repo({**WEB, "package.json": json.dumps({"devDependencies": {runner: "1"}}),
+                              "src/__tests__/helpers.ts": "export const make = () => 1\n",
+                              "src/__tests__/a.test.ts": "import { make } from './helpers'\nit('x', () => { make() })\n"})
+            self.edit(root, "src/__tests__/helpers.ts", "1", "2")
+            self.assertEqual(sorted(self.picked(root)), ["a", "tree"], runner)
+
+    def test_a_changed_test_does_not_pull_in_the_tests_of_its_subject(self):
+        root = self.repo({**WEB, "src/cart.test.ts": "import { price } from './price'\nit('x', () => { price(2) })\n"})
+        self.edit(root, "src/price.test.ts", "price(1)", "price(3)")
+        self.assertNotIn("cart", self.picked(root))
+
+    def test_imported_data_and_snapshots(self):
+        root = self.repo({**WEB, "src/prices.json": "[1]\n", "src/price.ts": "import table from './prices.json'\n" + WEB["src/price.ts"],
+                          "src/__snapshots__/menu.test.ts.snap": "a\n"})
+        self.write(root, {"src/prices.json": "[2]\n"})
+        self.assertIn("price", self.picked(root))
+        self.assertNotIn("menu", self.picked(root))
+        git(root, "checkout", "-q", ".")
+        self.write(root, {"src/__snapshots__/menu.test.ts.snap": "b\n"})
+        self.assertIn("menu", self.picked(root))
+
+    def test_a_word_that_is_also_a_file_name_is_not_a_mention(self):
+        root = self.repo({**WEB, "src/ui/button.tsx": "export const Button = () => 1\n",
+                          "src/nav.test.ts": "it('x', () => { screen.getByRole('button') })\n"})
+        self.edit(root, "src/ui/button.tsx", "1", "2")
+        report = self.report(root)
+        self.assertEqual((report["projects"][0]["scope"], report["projects"][0]["reason"]), ("all", "no test was found for src/ui/button.tsx"))
+
+    def test_a_workflow_that_only_uses_npm_leaves_the_tests_alone(self):
+        root = self.repo(WEB)
+        self.write(root, {".github/workflows/image.yml": "run: npm ci && npm run app-version:check\n"})
+        self.assertEqual(list(self.picked(root)), ["tree"])
+
+    def test_types_are_checked(self):
+        for scripts, build in (({}, ["npx", "tsc", "--noEmit"]), ({"typecheck": "tsc -b"}, ["npm", "run", "typecheck"])):
+            root = self.repo({**WEB, "tsconfig.json": "{}", "package.json": json.dumps(
+                {"scripts": {"test": "vitest run", "build": "vite build", **scripts}, "devDependencies": {"vitest": "1", "typescript": "5"}})})
+            self.edit(root, "src/price.ts", "return n", "return n + 1")
+            self.assertEqual(self.affected(root)[0]["build_commands"], [build])
+            self.write(root, {"package-lock.json": "{}"})
+            self.assertEqual(self.affected(root)[0]["build_commands"], [build, ["npm", "run", "build"]])
+
+    def test_what_only_the_bundler_reads_is_built_and_not_tested(self):
+        root = self.repo({**WEB, "next.config.mjs": "export default {}\n", "package.json": json.dumps(
+            {"scripts": {"test": "vitest run", "build": "next build"}, "devDependencies": {"vitest": "1"}})})
+        (root / "src/tree.test.ts").unlink()
+        git(root, "commit", "-qam", "x")
+        git(root, "branch", "-f", "main")
+        self.write(root, {"next.config.mjs": "export default { a: 1 }\n"})
+        [project] = self.affected(root)
+        self.assertEqual((project["scope"], project["build_commands"]), ("none", [["npm", "run", "build"]]))
+
+    def test_a_package_without_tests_is_still_built(self):
+        root = self.repo({"web/package.json": json.dumps({"scripts": {"build": "vite build"}, "devDependencies": {"typescript": "5"}}),
+                          "web/pnpm-lock.yaml": "", "web/tsconfig.json": "{}", "web/src/a.ts": "export const a = 1\n"})
+        self.edit(root, "web/src/a.ts", "1", "2")
+        report = self.report(root)
+        self.assertEqual([(p["root"], p["build_commands"], p["test_commands"]) for p in report["projects"]],
+                         [("web", [["npx", "tsc", "--noEmit"]], [])])
+        self.assertEqual(report["untested"], ["web/src/a.ts"])
+
+    def test_create_react_app(self):
+        root = self.repo({**WEB, "package.json": json.dumps({"scripts": {"test": "react-scripts test"}})})
+        self.edit(root, "src/menu.ts", "return 1", "return 2")
+        self.assertEqual(self.affected(root)[0]["test_commands"],
+                         [["npx", "react-scripts", "test", "--watchAll=false", "src/menu.test.ts", "src/tree.test.ts"]])
+
+    def test_a_package_inside_the_repository_runs_in_its_folder(self):
+        root = self.repo({f"web/{name}": text for name, text in WEB.items()})
+        self.edit(root, "web/src/menu.ts", "return 1", "return 2")
+        [project] = self.affected(root)
+        self.assertEqual((project["root"], project["test_commands"]), ("web", [["npx", "vitest", "run", "src/menu.test.ts", "src/tree.test.ts"]]))
+
+    def test_the_base_can_be_named_and_a_bad_one_is_an_error(self):
+        root = self.repo(WEB)
+        self.edit(root, "src/price.ts", "return n", "return n + 1")
+        git(root, "commit", "-qam", "one")
+        self.assertEqual(self.affected(root, "--base", "HEAD"), [])
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(["affected", "--repo", str(root), "--base", "nope"]), 2)
+        self.assertIn("nope", err.getvalue())
+
+    def test_a_shallow_checkout_says_so_instead_of_picking_nothing(self):
+        root = self.repo(WEB)
+        git(root, "commit", "-q", "--allow-empty", "-m", "two")
+        shallow = root.parent / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "-b", "work", f"file://{root}", str(shallow)], check=True, capture_output=True)
+        git(shallow, "fetch", "-q", "--depth", "1", "origin", "main:refs/remotes/origin/main")
+        with self.assertRaisesRegex(NoBase, "full history"):
+            find_base(shallow, "origin/main")
+
+
+class Running(Case):
+    def test_every_command_runs_and_the_first_failure_is_the_result(self):
+        root = self.repo({"a/pyproject.toml": "", "a/test_a.py": "import unittest\nclass T(unittest.TestCase):\n    def test(self): self.fail()\n",
+                          "b/pyproject.toml": "", "b/test_b.py": "import unittest\nclass T(unittest.TestCase):\n    def test(self): open('ran', 'w').close()\n"})
+        self.write(root, {"a/pyproject.toml": "# x\n", "b/pyproject.toml": "# x\n"})
+        done = self.run_it(root, "--through", "env X=1")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertTrue((root / "b/ran").exists())
+        self.assertIn("$ env X=1 python3 -m unittest test_a.py", done.stdout)
+
+
+    def test_unittest_files_that_import_each_other_as_neighbours(self):
+        root = self.repo({"setup.py": "", "tests/test_base.py": "import unittest\nclass Base(unittest.TestCase):\n    pass\n",
+                          "tests/test_x.py": "from test_base import Base\nclass T(Base):\n    def test(self): open('ran', 'w').close()\n",
+                          "tests/test_y.py": "", "tests/test_z.py": ""})
+        self.edit(root, "tests/test_x.py", "class T(Base):", "class T(Base):  # edited")
+        done = self.run_it(root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((root / "ran").exists())
+
+    def test_tests_it_cannot_run_are_not_a_pass(self):
+        root = self.repo({"App.xcodeproj/project.pbxproj": "", "App/A.swift": "class A {}\n",
+                          "AppTests/ATests.swift": "import XCTest\nclass ATests: XCTestCase { let a = A() }\n"})
+        self.write(root, {"App/A.swift": "class A { let x = 1 }\n"})
+        done = self.run_it(root)
+        self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
+        self.assertIn("ATests", done.stdout)
+        self.assertIn("scheme", done.stdout)
+
+    def test_a_language_it_does_not_know_is_not_a_pass(self):
+        root = self.repo({"go.mod": "", "a.go": "package a\n", "a_test.go": "package a\n"})
+        self.write(root, {"a.go": "package a\n\nfunc A() {}\n"})
+        done = self.run_it(root)
+        self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
+        self.assertIn("a.go", done.stdout)
+        self.assertNotIn("No tests needed", done.stdout)
+
+    def test_python_without_any_packaging_file(self):
+        root = self.repo({"m.py": "def a():\n    return 1\n", "test_m.py":
+                          "import unittest\nfrom m import a\nclass T(unittest.TestCase):\n    def test(self): self.assertEqual(a(), 1)\n"})
+        self.write(root, {"m.py": "def a():\n    return 2\n"})
+        self.assertEqual(self.run_it(root).returncode, 1)
+
+    def test_a_standard_module_of_the_same_name_is_not_a_mention(self):
+        root = self.repo({"pyproject.toml": "", "app/__init__.py": "", "app/json.py": "x = 1\n", "tests/test_a.py": "import json\n",
+                          "tests/test_b.py": "from app import json\n", "tests/test_c.py": "from app.json import x\n", "tests/test_d.py": "",
+                          "tests/test_e.py": "", "tests/test_f.py": ""})
+        self.write(root, {"app/json.py": "x = 2\n"})
+        self.assertEqual(sorted(self.picked(root)), ["test_b", "test_c"])
+
+    def test_data_that_only_untested_code_reads_is_reported(self):
+        root = self.repo({"pyproject.toml": "", "app/__init__.py": "", "app/load.py": "def load():\n    return open('config/limits.json')\n",
+                          "config/limits.json": "1\n", "tests/test_a.py": ""})
+        self.write(root, {"config/limits.json": "2\n"})
+        self.assertEqual(self.report(root)["untested"], ["config/limits.json"])
+
+    def test_a_workflow_is_not_data_of_the_scripts_beside_it(self):
+        root = self.repo({"requirements.txt": "", ".github/scripts/a.py": "x = 1\n", ".github/workflows/deploy.yml": "a\n",
+                          "tests/test_a.py": "import unittest\n"})
+        self.write(root, {".github/workflows/deploy.yml": "b\n"})
+        self.assertEqual(self.affected(root), [])
+
+    def test_a_dockerfile_no_test_reads_is_reported(self):
+        root = self.repo({"requirements.txt": "", "Dockerfile": "FROM a\n", "tests/test_a.py": "import unittest\n"})
+        self.write(root, {"Dockerfile": "FROM b\n"})
+        self.assertEqual(self.report(root)["untested"], ["Dockerfile"])
+
+    def test_plain_test_functions_need_pytest(self):
+        files = {"requirements.txt": "", "tests/test_a.py": "def test_a():\n    pass\n"}
+        root = self.repo(files)
+        self.assertEqual([p.command(None) for p in find_projects(root, files)], [[["python3", "-m", "pytest"]]])
+
+    def test_package_data(self):
+        root = self.repo({"pyproject.toml": "", "pkg/__init__.py": "", "pkg/templates/mail.txt": "a\n", "tests/test_x.py": "", "tests/test_y.py": ""})
+        self.write(root, {"pkg/templates/mail.txt": "b\n"})
+        [project] = self.affected(root)
+        self.assertEqual((project["scope"], len(project["tests"])), ("all", 2))
+
+
+@unittest.skipUnless(grammars.get_language("Elixir", ""), "needs the Elixir grammar")
+class MixChanges(Case):
+    def test_a_template_picks_the_tests_of_the_code_that_shows_it(self):
+        root = self.repo({"mix.exs": "", "lib/page.ex": "defmodule Page do\n  def show, do: render(\"cart.html.heex\")\nend\n",
+                          "lib/cart.html.heex": "<p>\n", "test/page_test.exs": "defmodule PageTest do\n  test \"x\", do: Page.show()\nend\n",
+                          "test/b_test.exs": "", "test/c_test.exs": ""})
+        self.write(root, {"lib/cart.html.heex": "<b>\n"})
+        [project] = self.affected(root)
+        self.assertEqual(project["test_commands"], [["mix", "test", "test/page_test.exs"]])
+
+
+class ChangeSet(Case):
+    def test_paths_git_would_quote_and_personal_diff_settings(self):
+        root = self.repo({"src/é.py": "x = 1\n", "src/plain.py": "x = 1\n"})
+        git(root, "config", "diff.mnemonicPrefix", "true")
+        self.write(root, {"src/é.py": "x = 2\n", "src/plain.py": "x = 2\n", "src/ny ø.py": "a\nb\n"})
+        self.assertEqual(diff_hunks(root), {"src/plain.py": [1], "src/é.py": [1]})
+        self.assertEqual(change_set(root, "HEAD"), {"src/ny ø.py": [1, 2], "src/plain.py": [1], "src/é.py": [1]})
+
+    def test_a_committed_map_is_not_part_of_the_change(self):
+        root = self.repo({".skyhook/map.json": "{}", "a.py": "x = 1\n"})
+        self.write(root, {".skyhook/map.json": "{ }", ".skyhook/new.md": "", "a.py": "x = 2\n"})
+        self.assertEqual(change_set(root, find_base(root)[0]), {"a.py": [1]})
+
+    def test_a_file_that_is_not_utf8(self):
+        root = self.repo({"a.py": "x = 1\n"})
+        (root / "a.py").write_bytes(b"x = '\xe9'\n")
+        self.assertEqual(diff_hunks(root), {"a.py": [1]})
+
+    def test_a_worktree_starts_from_another_ones_graph(self):
+        root = self.repo({"src/a.py": "def a():\n    return 1\n", ".gitignore": ".skyhook/\n"})
+        with redirect_stdout(io.StringIO()):
+            main(["graph", "build", "--repo", str(root)])
+        other = root.parent / "other"
+        git(root, "worktree", "add", "-q", str(other))
+        self.assertTrue(seed_graph(other, other / ".skyhook"))
+        self.assertTrue((other / ".skyhook/graph.db").exists())
+        self.assertEqual(git(other, "status", "--porcelain"), "")
+        self.assertFalse(seed_graph(other, other / ".skyhook"), "it has one now")
+
+
+class Projects(Case):
+    def commands(self, files, tests=None):
+        root = self.repo(files)
+        return {p.root: p.command(tests) for p in find_projects(root, files)}
+
+    def test_source_sets_and_module_kinds(self):
+        test = "package a\n\nclass XTest {\n    @Test\n    fun x() {}\n}\n"
+        files = {"settings.gradle.kts": "", "gradlew": "",
+                 "kmp/build.gradle.kts": 'kotlin { jvm("desktop") }', "kmp/src/commonTest/kotlin/a/XTest.kt": test,
+                 "srv/build.gradle.kts": 'kotlin("jvm")', "srv/src/integrationTest/kotlin/a/XTest.kt": test, "srv/src/test/java/a/YTest.java": test,
+                 "srv/build.gradle.kts": 'kotlin("jvm")\nval integrationTest by tasks.registering(Test::class)',
+                 "mob/build.gradle.kts": "alias(libs.plugins.nia.android.library)", "mob/src/androidUnitTest/kotlin/a/XTest.kt": test,
+                 "mob/src/iosTest/kotlin/a/XTest.kt": test, "ui/build.gradle.kts": "alias(libs.plugins.nia.android.application)",
+                 "ui/src/test/kotlin/a/XTest.kt": test}
+        self.assertEqual(self.commands(files), {"": [["./gradlew", ":kmp:desktopTest", ":mob:testDebugUnitTest", ":srv:integrationTest",
+                                                       ":srv:test", ":ui:testDebugUnitTest", "--continue"]]})
+
+    def test_two_source_sets_with_one_task_share_its_filter(self):
+        text = "package a\n\nclass %s {\n    @Test\n    fun x() {}\n}\n"
+        files = {"settings.gradle.kts": "", "m/build.gradle.kts": "kotlin { jvm() }", "m/src/commonTest/kotlin/ATest.kt": text % "ATest",
+                 **{f"m/src/jvmTest/kotlin/{n}Test.kt": text % f"{n}Test" for n in "BCDE"}}
+        chosen = {"m/src/commonTest/kotlin/ATest.kt", "m/src/jvmTest/kotlin/BTest.kt"}
+        self.assertEqual(self.commands(files, chosen), {"": [["gradle", ":m:jvmTest", "--tests", "a.ATest", "--tests", "a.BTest", "--continue"]]})
+
+    def test_multiplatform_modules_compile_for_each_target_that_can_run_here(self):
+        files = {"settings.gradle.kts": 'include(":m")', "m/build.gradle.kts": 'kotlin { androidTarget(); jvm("desktop"); iosSimulatorArm64() }',
+                 "m/src/commonMain/kotlin/A.kt": "", "m/src/iosMain/kotlin/B.kt": "", "old/build.gradle.kts": "", "old/src/main/kotlin/C.kt": ""}
+        [project] = find_projects(self.repo(files), files)
+        both = [":m:desktopTestClasses", ":m:compileDebugUnitTestSources"]
+        self.assertEqual(project.build(None, ["m/src/commonMain/kotlin/A.kt"], []), [["gradle", *both, "--continue"]], "old isn't in the build")
+        self.assertEqual(project.build({"m"}, ["m/src/iosMain/kotlin/B.kt"], []), [["gradle", *both, ":m:compileKotlinIosSimulatorArm64", "--continue"]])
+
+    def test_common_tests_run_on_a_target_the_module_has(self):
+        text = "package a\n\nclass ATest {\n    @Test\n    fun x() {}\n}\n"
+        for script, task in (("kotlin { androidTarget(); iosArm64() }", "testDebugUnitTest"), ("kotlin { jvm() }", "jvmTest"),
+                             ("kotlin { js() }", "jsTest"), ("kotlin { iosArm64() }", "allTests")):
+            files = {"settings.gradle.kts": "", "m/build.gradle.kts": script, "m/src/commonTest/kotlin/ATest.kt": text}
+            self.assertEqual(self.commands(files), {"": [["gradle", f":m:{task}", "--continue"]]}, script)
+
+    def test_a_gradle_build_of_one_module(self):
+        files = {"gradlew": "", "build.gradle": "", "src/test/kotlin/XTest.kt": "class XTest {\n    @Test\n    fun x() {}\n}\n",
+                 "src/test/kotlin/YTest.kt": "class YTest {\n    @Test\n    fun x() {}\n}\n"}
+        self.assertEqual(self.commands(files, {"src/test/kotlin/XTest.kt"}), {"": [["./gradlew", ":test", "--tests", "XTest", "--continue"]]})
+
+    def test_swift_suites_go_by_their_declared_names(self):
+        files = {"Package.swift": "", "Tests/L/Spec.swift": "import Testing\n@Suite struct CartTotals {\n    @Test func a() {}\n}\n",
+                 "Tests/L/Foo+BarTests.swift": "import XCTest\nfinal class FooBarTests: XCTestCase {}\n",
+                 **{f"Tests/L/{n}Tests.swift": f"import XCTest\nclass {n}Tests: XCTestCase {{}}\n" for n in "ABC"}}
+        self.assertEqual(self.commands(files, {"Tests/L/Spec.swift", "Tests/L/Foo+BarTests.swift"}),
+                         {"": [["swift", "test", "--filter", r"\b(FooBarTests|CartTotals)\b"]]})
+
+    def test_mix_jest_pytest_and_swift(self):
+        tests = {"test/a_test.exs", "a/x.test.js", "py/test_a.py", "ios/Tests/ATests.swift"}
+        more = {f"test/{n}_test.exs": "" for n in "bc"} | {f"a/{n}.test.js": "" for n in "yz"} | {f"py/test_{n}.py": "" for n in "bc"} \
+            | {f"ios/Tests/{n}Tests.swift": "import XCTest\nclass X: XCTestCase {}\n" for n in "BC"}
+        files = {"mix.exs": "", "test/a_test.exs": "", "a/package.json": '{"devDependencies": {"jest": "1"}}', "a/x.test.js": "",
+                 "py/pyproject.toml": "[tool.pytest.ini_options]\n", "py/test_a.py": "", "ios/Package.swift": "",
+                 "ios/Tests/ATests.swift": "import XCTest\nclass ATests: XCTestCase {}\n", **more}
+        root = self.repo(files)
+        found = {p.root: p.command({t for t in tests if t in p.tests}) for p in find_projects(root, files)}
+        self.assertEqual(found, {"": [["mix", "test", "test/a_test.exs"]], "a": [["npx", "jest", "--runTestsByPath", "x.test.js"]],
+                                 "py": [["python3", "-m", "pytest", "test_a.py"]], "ios": [["swift", "test", "--filter", r"\b(ATests)\b"]]})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -38,6 +39,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return cmd_wire(args)
         if args.command == "impact":
             return cmd_impact(args)
+        if args.command == "affected":
+            return cmd_affected(args)
         if args.command == "hook":
             return cmd_hook(args)
     except KeyboardInterrupt:
@@ -144,6 +147,16 @@ def build_parser() -> argparse.ArgumentParser:
     impact.add_argument("--peer", action="append", metavar="NAME=PATH",
                         help="a sibling repository's map (its repo, .skyhook/ or map directory): list the other side "
                              "of each changed HTTP route or call (repeatable; config: peers)")
+
+    affected = sub.add_parser("affected", help="what to build and which tests to run to verify your change")
+    add_common_args(affected, provider=False)
+    affected.add_argument("--base", default=None, help="compare with where this work left this ref (default: the default branch)")
+    affected.add_argument("--all", action="store_true", help="everything, whatever changed: for a merge queue, or when there is nothing to compare with")
+    affected.add_argument("--json", action="store_true", help="emit JSON")
+    affected.add_argument("--run", action="store_true", help="run them; exits with the first failure's code")
+    affected.add_argument("--through", default="", metavar="COMMAND", help="with --run, put this before each command: \"nice -n 10\"")
+    affected.add_argument("--tool", action="append", choices=["gradle", "node", "mix", "python", "swift"],
+                          help="only this build tool's part, for a CI job that has just that one set up (repeatable)")
 
     hook = sub.add_parser("hook", help="agent hooks (reads the hook payload on stdin)")
     hook.add_argument(
@@ -582,6 +595,44 @@ def cmd_impact(args: argparse.Namespace) -> int:
         parts.append(render_next(impact["alsoChange"]))
     print("\n".join(parts))
     return 0
+
+
+def cmd_affected(args: argparse.Namespace) -> int:
+    import json as _json
+    import shlex
+
+    from . import affected
+    from .graphstore import GraphStore
+    from .workspace import seed_graph
+
+    repo_root, cfg, out_dir = load_runtime(args)
+    root = _git_toplevel(repo_root)
+    if root is None:
+        raise ValueError(f"{repo_root} is not in a git repository")
+    try:
+        base, described = ("", "") if args.all else affected.find_base(root, args.base)
+        changes = {} if args.all else affected.change_set(root, base)
+    except affected.NoBase as error:
+        raise ValueError(str(error)) from None
+    store = None
+    if changes:
+        try:
+            seed_graph(root, out_dir)
+            store = GraphStore(str(_ensure_graph(root, cfg, out_dir)), read_only=True)
+        except (OSError, sqlite3.Error) as error:
+            print(f"skyhook: no map of the code: {error}", file=sys.stderr)
+    try:
+        result = affected.affected(root, store, base, changes, "--all was given" if args.all else "")
+    finally:
+        if store is not None:
+            store.close()
+    if args.tool:
+        result = {**result, "projects": [p for p in result["projects"] if p["tool"] in args.tool], "unknown": []}
+    if args.json:
+        print(_json.dumps({"base": base, "changed": list(changes), **result}, indent=2))
+    else:
+        print(affected.render(f"{base[:9]}, {described}" if base else "", changes, result), flush=True)
+    return affected.run(root, result, shlex.split(args.through)) if args.run else 0
 
 
 def _route_wire(graph, peers, route) -> dict:
