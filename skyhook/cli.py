@@ -12,7 +12,7 @@ from .analysis import enrich_map
 from .artifacts import check_outputs, load_existing_map, output_dir, outputs_would_change, write_outputs, write_route
 from .config import load_config
 from .footprint import NEXT_FILES, WIDE_FILES
-from .model import ModelError, choose_orienter
+from .model import ModelError, orientation_map
 from .render import render_route_markdown
 from .route import DEFAULT_PROFILE, build_route, profile_names
 from .scanner import scan_repo
@@ -189,8 +189,9 @@ def add_common_args(
     parser.add_argument("--config", default=None, help="path to .skyhook/config.yaml")
     parser.add_argument("--output-dir", default=None, help="override output directory")
     if provider:
-        parser.add_argument("--provider", default=None, help="model provider: auto, openai, static")
-        parser.add_argument("--model", default=None, help="model name override")
+        parser.add_argument(
+            "--provider", default=None, help="kept for older scripts: Skyhook never calls a model, so `static` changes nothing"
+        )
         parser.add_argument("--max-files", type=int, default=None, help="maximum files to scan")
 
 
@@ -200,7 +201,6 @@ def cmd_init(args: argparse.Namespace) -> int:
         repo_root,
         cfg,
         provider=getattr(args, "provider", None),
-        model=getattr(args, "model", None),
         max_files=getattr(args, "max_files", None),
         previous=None,
         error_prefix="generated map",
@@ -836,13 +836,14 @@ def build_map(
     previous: Optional[Mapping[str, Any]] = None,
     error_prefix: str = "generated map",
 ):
+    """The map and the scan it came from. ``provider``, ``model`` and ``previous`` belong to the
+    model provider Skyhook used to have, and tools built on it still pass them."""
+    if provider not in (None, "auto", "static", "none", "no-model"):
+        raise ModelError(f"Skyhook no longer calls a model, so it has no provider {provider!r}. Leave out --provider.")
     if max_files:
         cfg.scan.max_files = max_files
-    if model:
-        cfg.model.model = model
     scan = scan_repo(repo_root, cfg)
-    orienter = choose_orienter(cfg, provider)
-    data = enrich_map(orienter.orient(scan, previous=previous), scan)
+    data = enrich_map(orientation_map(scan), scan)
     errors = validate_map(data)
     if errors:
         raise ModelError(f"{error_prefix} failed validation: " + "; ".join(errors))

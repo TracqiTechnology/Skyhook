@@ -90,7 +90,7 @@ scope-resolved binding from a heuristic guess instead of treating everything as
 approximate. The graph is what lets `skyhook route` embed call chains and blast
 radius so agents stop guessing about what a change touches.
 
-Model usage is optional. With an OpenAI-compatible provider, Skyhook can produce better summaries. Without a key, static mode still produces deterministic output from filenames, docs, symbols, imports, tests, and repository structure.
+Skyhook never calls a model and sends nothing off the machine. The map comes from filenames, docs, symbols, imports, tests, and repository structure, so the same tree always gives the same map.
 
 ## Benchmarks
 
@@ -135,9 +135,8 @@ Work from the README at https://github.com/TracqiTechnology/Skyhook and `skyhook
 
 1. Install it: `python3 -m pip install "skyhook-graph[mcp]"` (the MCP extra
    needs Python >= 3.10).
-2. Run `skyhook init --provider static` from the repository root. Static mode
-   is deterministic and sends nothing to a model. Only use `--provider openai`
-   if an API key is already configured and the user approves.
+2. Run `skyhook init` from the repository root. It is deterministic and sends
+   nothing off the machine.
 3. In a monorepo, add include/exclude entries to `.skyhook/config.yaml` so the
    scan stays focused, then rerun `skyhook init`.
 4. Run `skyhook wire --dry-run`, show the user what it would change, then run
@@ -151,9 +150,8 @@ Work from the README at https://github.com/TracqiTechnology/Skyhook and `skyhook
    matches what the code says.
 
 Constraints: do not commit `.skyhook/` unless the repository already commits
-generated artifacts or the user asks for it. Do not send source to a model
-provider without approval. Flag any write outside the repository before making
-it (`skyhook wire --mcp` for Codex writes the global ~/.codex/config.toml). Finish
+generated artifacts or the user asks for it. Flag any write outside the
+repository before making it (`skyhook wire --mcp` for Codex writes the global ~/.codex/config.toml). Finish
 with a short summary of what was installed, what wire changed, and the
 verification output.
 ```
@@ -192,18 +190,6 @@ From the repository you want to map:
 
 ```sh
 skyhook init
-```
-
-Use deterministic offline mode:
-
-```sh
-skyhook init --provider static
-```
-
-Use a model when an API key is available:
-
-```sh
-OPENAI_API_KEY=... skyhook init --provider openai
 ```
 
 After this, point agents at `.skyhook/INDEX.md` first. For task-specific work, use `skyhook route`.
@@ -253,11 +239,6 @@ Optional config lives at `.skyhook/config.yaml`.
 ```yaml
 version: 1
 outputDir: .skyhook
-model:
-  provider: auto
-  model: auto
-  timeoutSeconds: 90
-  maxPromptBytes: 96000
 scan:
   include:
     - .
@@ -323,26 +304,15 @@ first, and the scan says how many files it left out. Source files are parsed
 whole. One over `maxFileBytes`, or a minified one-line bundle, is indexed as a
 file without symbols.
 
-## Model Provider
+## No Model Provider
 
-Skyhook supports an OpenAI-compatible chat completions endpoint through the Python standard library.
+Earlier versions could ask an OpenAI-compatible endpoint to write the map's
+summaries, and did so by default when `OPENAI_API_KEY` was set. That is gone.
+A `model:` section in `.skyhook/config.yaml`, `scan.maxSourceSamples` and the
+`SKYHOOK_*` model variables are ignored. `skyhook init --provider static` still
+works and changes nothing; any other provider is an error.
 
-Skyhook reads these environment variables:
-
-- `OPENAI_API_KEY` or `SKYHOOK_API_KEY`
-- `OPENAI_BASE_URL` or `SKYHOOK_BASE_URL`
-- `SKYHOOK_MODEL`
-- `SKYHOOK_TIMEOUT_SECONDS`
-- `SKYHOOK_MAX_PROMPT_BYTES`
-
-The default model is `gpt-4.1-mini`.
-
-Model-backed map generation keeps each request below `maxPromptBytes` by
-analyzing large scans in stable path-ordered chunks and reducing the partial
-results into one map. The 96,000-byte default is safe for 128k-context models;
-lower it for an OpenAI-compatible model with a smaller context window.
-
-If no API key is available and provider is `auto`, Skyhook uses static mode.
+## Building On Skyhook
 
 Tools built on Skyhook should open a repository with
 `skyhook.workspace.open_workspace(repo_root)`. It returns the map and an
@@ -350,12 +320,6 @@ up-to-date read-only graph, building or refreshing `graph.db` as needed, so
 `build_route(workspace.map, task, graph=workspace.graph)` gets the same
 ranking, call chains and blast radius as `skyhook route`. Close the workspace
 when done.
-
-They can also reuse the provider plumbing through the public
-helper `skyhook.model.chat_json(config, messages, provider_override=None)`.
-It returns a parsed JSON object, or `None` when the resolved provider is
-static so callers can fall back to deterministic behavior. Provider resolution
-is exposed as `skyhook.model.resolve_provider(config, provider_override=None)`.
 
 ## Commands
 
@@ -382,7 +346,7 @@ skyhook init
 Preview whether output would change:
 
 ```sh
-skyhook init --provider static --dry-run
+skyhook init --dry-run
 ```
 
 ### `skyhook route`
@@ -874,6 +838,6 @@ jobs:
 
 ```sh
 python3 -m unittest discover -s tests
-python3 -m skyhook init --provider static --dry-run
+python3 -m skyhook init --dry-run
 python3 -m skyhook route --profile implementation --task "add retry handling to sync failures"
 ```

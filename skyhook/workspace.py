@@ -268,9 +268,9 @@ def generated_map(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> Dict[st
 
 def _static_map(scan) -> Dict[str, Any]:
     from .analysis import enrich_map
-    from .model import StaticOrienter
+    from .model import orientation_map
 
-    return enrich_map(StaticOrienter().orient(scan, previous=None), scan)
+    return enrich_map(orientation_map(scan), scan)
 
 
 def ensure_graph_gitignore(out_dir: Path, ignore_all: bool = False) -> None:

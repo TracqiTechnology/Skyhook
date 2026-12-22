@@ -55,15 +55,6 @@ DEFAULT_DOC_GLOBS = [
 
 
 @dataclass
-class ModelConfig:
-    provider: str = "auto"
-    model: str = "auto"
-    base_url: Optional[str] = None
-    timeout_seconds: int = 90
-    max_prompt_bytes: int = 96000
-
-
-@dataclass
 class ScanConfig:
     include: List[str] = field(default_factory=lambda: ["."])
     exclude: List[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
@@ -75,7 +66,6 @@ class ScanConfig:
     max_files: int = 20000
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_doc_bytes: int = 12000
-    max_source_samples: int = 300
 
 
 @dataclass
@@ -120,7 +110,6 @@ class WireConfig:
 class SkyhookConfig:
     version: int = 1
     output_dir: str = ".skyhook"
-    model: ModelConfig = field(default_factory=ModelConfig)
     scan: ScanConfig = field(default_factory=ScanConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     mcp: McpConfig = field(default_factory=McpConfig)
@@ -148,18 +137,6 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
         cfg.output_dir = str(data["outputDir"])
     if "output_dir" in data:
         cfg.output_dir = str(data["output_dir"])
-    model = data.get("model", {})
-    if isinstance(model, dict):
-        cfg.model.provider = str(model.get("provider", cfg.model.provider))
-        cfg.model.model = str(model.get("model", cfg.model.model))
-        if model.get("baseUrl") or model.get("base_url"):
-            cfg.model.base_url = str(model.get("baseUrl") or model.get("base_url"))
-        cfg.model.timeout_seconds = int(
-            model.get("timeoutSeconds", model.get("timeout_seconds", cfg.model.timeout_seconds))
-        )
-        cfg.model.max_prompt_bytes = int(
-            model.get("maxPromptBytes", model.get("max_prompt_bytes", cfg.model.max_prompt_bytes))
-        )
     scan = data.get("scan", {})
     if isinstance(scan, dict):
         cfg.scan.include = _string_list(scan.get("include"), cfg.scan.include)
@@ -170,9 +147,6 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
             scan.get("maxFileBytes", scan.get("max_file_bytes", cfg.scan.max_file_bytes))
         )
         cfg.scan.max_doc_bytes = int(scan.get("maxDocBytes", scan.get("max_doc_bytes", cfg.scan.max_doc_bytes)))
-        cfg.scan.max_source_samples = int(
-            scan.get("maxSourceSamples", scan.get("max_source_samples", cfg.scan.max_source_samples))
-        )
     graph = data.get("graph", {})
     if isinstance(graph, dict):
         cfg.graph.export_json = bool(graph.get("exportJson", graph.get("export_json", cfg.graph.export_json)))

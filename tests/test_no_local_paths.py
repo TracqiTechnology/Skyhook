@@ -1,4 +1,4 @@
-"""Nothing Skyhook writes into the repo, or sends to a model, names the machine it ran on."""
+"""Nothing Skyhook writes into the repo names the machine it ran on."""
 import io
 import json
 import subprocess
@@ -9,7 +9,7 @@ from pathlib import Path
 
 from skyhook.cli import main
 from skyhook.config import default_config
-from skyhook.model import StaticOrienter, build_prompt, scan_facts
+from skyhook.model import orientation_map
 from skyhook.scanner import scan_repo
 
 
@@ -39,18 +39,10 @@ class NoLocalPathTests(unittest.TestCase):
             data = json.loads((root / ".skyhook" / "map.json").read_text(encoding="utf-8"))
             self.assertEqual(data["repo"]["root"], ".")
 
-    def test_the_model_prompt_does_not_contain_the_checkout_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = _repo(Path(tmp))
-            scan = scan_repo(root, default_config())
-            prompt = build_prompt(scan_facts(scan))
-            self.assertNotIn(str(root), prompt)
-            self.assertNotIn("someone", prompt)
-
     def test_the_generated_map_does_not_contain_the_checkout_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = _repo(Path(tmp))
-            data = StaticOrienter().orient(scan_repo(root, default_config()), previous=None)
+            data = orientation_map(scan_repo(root, default_config()))
             self.assertNotIn("someone", json.dumps(data))
 
 
