@@ -327,7 +327,7 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.5.0 (graph schema 8)
+skyhook 0.6.0 (graph schema 9)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
