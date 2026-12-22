@@ -478,6 +478,37 @@ class WebChanges(Case):
             find_base(shallow, "origin/main")
 
 
+class Renamed(Case):
+    """What a file imports under another name is still what it uses."""
+
+    def check(self, files, change, expected):
+        root = self.repo(files)
+        self.edit(root, *change)
+        self.assertEqual(sorted(self.picked(root)), expected)
+
+    def test_a_python_test_or_module_that_renames_an_import(self):
+        self.check({".gitignore": ".skyhook/\n", "pyproject.toml": "[tool.pytest.ini_options]\n", "shop/__init__.py": "",
+                    "shop/rates.py": "def rate():\n    return 1\n", "shop/cart.py": "from shop.rates import rate\n\n\ndef total():\n    return rate()\n",
+                    "shop/other.py": "def total():\n    return 5\n",
+                    "shop/bill.py": "from shop.cart import (\n    total as cart_total,\n)\n\n\ndef bill():\n    return cart_total()\n",
+                    "tests/test_cart.py": "from shop.cart import total as subject\n\n\ndef test_it():\n    assert subject() == 1\n",
+                    "tests/test_bill.py": "from shop.bill import bill\n\n\ndef test_it():\n    assert bill() == 1\n",
+                    "tests/test_module.py": "from shop import cart as c\n\n\ndef test_it():\n    assert c.total() == 1\n",
+                    "tests/test_rates.py": "from shop.rates import rate\n\n\ndef test_it():\n    assert rate() == 1\n",
+                    "tests/test_other.py": "from shop.other import total as subject\n\n\ndef test_it():\n    assert subject() == 5\n"},
+                   ("shop/rates.py", "return 1", "return 2"), ["test_bill", "test_cart", "test_module", "test_rates"])
+
+    def test_a_typescript_test_that_renames_an_import(self):
+        self.check({**{k: v for k, v in WEB.items() if not k.startswith("src/")},
+                    "src/rates.ts": "export function rate() {\n  return 1;\n}\n",
+                    "src/cart.ts": "import { rate } from './rates';\nexport function total() {\n  return rate();\n}\n",
+                    "src/other.ts": "export function total() {\n  return 5;\n}\n",
+                    "src/rates.test.ts": "import { rate } from './rates';\nit('r', () => { expect(rate()).toBe(1); });\n",
+                    "src/a.test.ts": "import { total as subject } from './cart';\nit('a', () => { expect(subject()).toBe(1); });\n",
+                    "src/b.test.ts": "import { total as subject } from './other';\nit('b', () => { expect(subject()).toBe(5); });\n"},
+                   ("src/rates.ts", "return 1", "return 2"), ["a", "rates"])
+
+
 class AlreadyTested(Case):
     """`--tested`: a commit whose tests passed. Only what both the change and the difference from it reach is left."""
 
@@ -620,6 +651,42 @@ class AlreadyTested(Case):
         tested = self.passed(root)
         self.land(root, lambda: (self.edit(root, "shop/rates.py", "return 1", "return 2"), self.edit(root, "shop/b.py", "return n", "return n + 0")))
         self.assertEqual(list(self.picked(root, "--tested", tested)), ["test_fmt"])
+
+    def test_without_a_parser_only_the_very_same_code_is_left_out(self):
+        """The map made without one lacks edges, which is no ground to leave out a test."""
+        root = self.repo(self.PYTHON)
+        self.edit(root, "shop/fmt.py", "str(n)", "str(n + 0)")
+        tested = self.passed(root)
+        self.assertEqual(self.picked(root, "--tested", tested), {})
+        self.edit(root, "shop/b.py", "return n", "return n + 0")
+        self.assertEqual(sorted(self.picked(root, "--tested", tested)), ["test_use"])
+        with patch("skyhook.grammars._ts", None):
+            self.assertEqual(self.picked(root, "--tested", tested), self.picked(root))
+
+        root = self.repo({**self.PYTHON, "shop/rates.py": "RATE = 1\n\n\ndef clean(n):\n    return n\n\n\ndef main():\n    print(RATE + 1)\n",
+                          "shop/api.py": "from shop.rates import clean\n\n\ndef wrap(n):\n    return clean(n)\n",
+                          "tests/test_wrap.py": "from shop.api import wrap\n\n\ndef test_wrap():\n    assert wrap(1) == 1\n"})
+        self.edit(root, "shop/rates.py", "RATE + 1", "RATE + 2")
+        self.edit(root, "pyproject.toml", "ini_options]", "ini_options]\naddopts = '-q'")
+        tested = self.passed(root)
+        self.land(root, lambda: self.edit(root, "shop/rates.py", "RATE = 1\n\n\ndef clean(n):\n    return n", "RATE = None\n\n\ndef clean(n):\n    return n + 0"))
+        picked = self.picked(root, "--tested", tested)
+        self.assertIn("test_wrap", picked)
+        self.assertIn("test_cli", picked)
+
+    def test_a_method_or_an_import_that_is_gone_runs_the_callers_test(self):
+        """The name is still there, on something else or somewhere else, so only the file says it changed."""
+        two = "class A:\n    def load(self):\n        return 1\n\n\nclass B:\n    def dump(self):\n        return 1\n"
+        for before, after, call in (
+                (two, two + "\n    def load(self):\n        return 2\n", "from shop.util import B\n\n\ndef use(n):\n    return B().load()"),
+                (two, "from shop.fmt import fmt\n\n\n" + two, "from shop import util\n\n\ndef use(n):\n    return util.fmt(n)")):
+            root = self.repo({**self.PYTHON, "shop/util.py": before, "shop/b.py": "def use(n):\n    return n\n",
+                              "tests/test_fmt.py": "from shop.util import A\nfrom shop.fmt import fmt\n\n\ndef test_fmt():\n    assert A().load() and fmt(1)\n"})
+            self.write(root, {"shop/util.py": after})
+            self.edit(root, "shop/b.py", "def use(n):\n    return n", call)
+            tested = self.passed(root)
+            self.write(root, {"shop/util.py": before})
+            self.assertIn("test_use", self.picked(root, "--tested", tested))
 
     def test_a_doubt_ends_at_the_modules_the_other_side_does_not_touch(self):
         root = self.repo({**GradleChanges.LAYERS, "cli/src/test/kotlin/c/MainTest.kt": "package c\n\nclass MainTest {\n    @Test\n    fun x() {}\n}\n"})

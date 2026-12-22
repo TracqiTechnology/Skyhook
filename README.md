@@ -597,7 +597,8 @@ packages you changed.
 `--tested` takes a commit (or a tree) on which the tests this work needed have already passed. A test
 is then left out when nothing it reaches differs from that commit, and so is one that only reaches what
 others have landed on the default branch since. Use it for a second push, and in a merge queue after the
-default branch has moved.
+default branch has moved. That commit must have been tested against the same default branch: a branch that
+was stacked on another one still needs the tests of what the other one brings.
 
 In CI, check out the full history and pass the commit to compare with on a push to the default branch,
 where there is no merge base to find: `--base ${{ github.event.before }}`.

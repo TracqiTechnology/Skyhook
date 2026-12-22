@@ -602,6 +602,7 @@ def cmd_affected(args: argparse.Namespace) -> int:
     import shlex
 
     from . import affected
+    from .grammars import tree_sitter_available
     from .graphstore import GraphStore
     from .workspace import seed_graph
 
@@ -616,6 +617,9 @@ def cmd_affected(args: argparse.Namespace) -> int:
         changes = {} if args.all else affected.change_set(root, base)
         tested = affected.find_tree(root, args.tested) if args.tested else ""
         since = affected.change_set(root, tested) if tested else {}
+        if since and not tree_sitter_available():
+            print("skyhook: without tree-sitter the map is not good enough to leave out what passed: --tested is ignored", file=sys.stderr)
+            tested, since = "", {}
     except affected.NoBase as error:
         raise ValueError(str(error)) from None
     store = None
@@ -635,7 +639,7 @@ def cmd_affected(args: argparse.Namespace) -> int:
     if args.json:
         print(_json.dumps({"base": base, "changed": list(changes), **({"tested": tested, "since": list(since)} if tested else {}), **result}, indent=2))
     else:
-        print(affected.render(f"{base[:9]}, {described}" if base else "", changes, result, args.tested and since), flush=True)
+        print(affected.render(f"{base[:9]}, {described}" if base else "", changes, result, since if tested else None), flush=True)
     return affected.run(root, result, shlex.split(args.through)) if args.run else 0
 
 
