@@ -7,7 +7,10 @@ through a ladder of narrowing stages and records which stage won in
 every edge as equally approximate. Ambiguous calls keep their candidates in
 ``call_candidates`` with the stage index as ``rank``.
 
-The ladder, best-first (first stage whose pool is exactly one candidate wins):
+A call a SCIP index covers (:mod:`skyhook.scip`) takes the index's binding and the
+``scip`` grade before the ladder runs; one the index says names a library symbol
+binds to nothing when the index also covers every repo symbol of that name. The ladder, best-first (first stage whose
+pool is exactly one candidate wins):
 
   same_file     defined in the call's own file (same-class methods preferred)
   qualified     ``Foo.bar()`` -> symbols named ``bar`` scoped inside ``Foo``
@@ -22,7 +25,7 @@ full pass over ~100k calls stays well under a second.
 from __future__ import annotations
 
 import posixpath
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 # structural kinds a call can bind to (functions/methods + constructor-style class calls).
 _CALLABLE = ("function", "method", "class", "struct", "constant", "module")
@@ -123,9 +126,22 @@ def _unique(pool: List[Tuple[int, int]]) -> Optional[int]:
     return pool[0][0] if len(pool) == 1 else None
 
 
-def resolve_calls(store) -> Dict[str, object]:
-    """Resolve calls in a :class:`graphstore.GraphStore`. Returns counts."""
+def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -> Dict[str, object]:
+    """Resolve calls in a :class:`graphstore.GraphStore`. Returns counts.
+
+    With ``repo_root`` and ``scip`` (the configured index paths, possibly none),
+    the indexes are read into the graph when they changed and bind the calls
+    they cover first.
+    """
     conn = store.conn
+    exact: Dict[int, int] = {}
+    library: Set[int] = set()
+    covered: Set[str] = set()
+    if repo_root is not None and scip is not None:
+        from . import scip as _scip
+
+        _scip.sync(store, repo_root, scip)
+        exact, library, covered = _scip.bindings(store, repo_root)
     idx = _Indexes(conn)
 
     conn.execute("DELETE FROM call_candidates")
@@ -141,10 +157,19 @@ def resolve_calls(store) -> Dict[str, object]:
         "SELECT c.id, c.src_file_id, c.src_symbol_id, c.callee_name, c.qualifier, c.kind FROM calls c"
     ).fetchall()
     for call in calls:
+        if call["id"] in exact:
+            resolved_rows.append((exact[call["id"]], "scip", call["id"]))
+            by_stage["scip"] = by_stage.get("scip", 0) + 1
+            continue
         name = call["callee_name"]
         # A type reference binds to a type; a call to anything callable.
         candidates = (idx.by_type_name if call["kind"] == "ref" else idx.by_name).get(name)
         if not candidates:
+            external += 1
+            continue
+        if call["id"] in library and all(idx.file_path.get(fid) in covered for _sid, fid in candidates):
+            # The index says this names a library symbol, and it covers every repo
+            # symbol of the name: had the call meant one of them, it would say so.
             external += 1
             continue
 

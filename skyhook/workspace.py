@@ -137,7 +137,7 @@ def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> Tuple[Pa
     _exclude_side_files(repo_root, out_dir)
     stats = source_file_stats(repo_root, cfg)  # before the scan: a later edit re-checks
     scan = scan_repo(repo_root, cfg)
-    build_graph(scan, db_path, full=True, export_json=False)
+    build_graph(scan, db_path, full=True, export_json=False, scip=cfg.graph.scip)
     store = GraphStore(str(db_path))
     try:
         store.set_file_stats(stats)
@@ -164,6 +164,14 @@ def refresh_graph(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> bool:
     finally:
         reader.close()
 
+    from . import scip
+
+    reader = GraphStore(str(db_path), read_only=True)
+    try:
+        index_changed = scip.changed(reader, root, cfg.graph.scip)
+    finally:
+        reader.close()
+
     removed = [path for path in hashes if path not in current]
     seen: Dict[str, Tuple[int, int]] = {}  # stats to record: changed files and ones only touched
     changed = []
@@ -175,21 +183,21 @@ def refresh_graph(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> bool:
             record = scan_file(root, path, cfg)
             if record is not None and record.file_ast is not None:
                 changed.append(record)
-    if not (changed or removed or seen):
+    if not (changed or removed or seen or index_changed):
         return False
 
     _exclude_side_files(root, db_path.parent)
     store = GraphStore(str(db_path))
     try:
         store.set_file_stats(seen, removed_paths=removed)
-        if changed or removed:
+        if changed or removed or index_changed:
             store.apply_changes(changed, removed)
-            resolve_calls(store)  # commits the file changes with their resolution
+            resolve_calls(store, repo_root=root, scip=cfg.graph.scip)  # commits the file changes with their resolution
         else:
             store.conn.commit()
     finally:
         store.close()
-    return bool(changed or removed)
+    return bool(changed or removed or index_changed)
 
 
 def generated_map(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> Dict[str, Any]:

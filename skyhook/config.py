@@ -82,6 +82,9 @@ class ScanConfig:
 class GraphConfig:
     # Also write graph.json, a diffable export of the graph, beside graph.db.
     export_json: bool = False
+    # SCIP indexes (paths relative to the repo) whose references bind calls exactly.
+    # Skyhook reads them and never runs an indexer; a path that does not exist is skipped.
+    scip: List[str] = field(default_factory=lambda: ["index.scip"])
 
 
 @dataclass
@@ -158,6 +161,7 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
     graph = data.get("graph", {})
     if isinstance(graph, dict):
         cfg.graph.export_json = bool(graph.get("exportJson", graph.get("export_json", cfg.graph.export_json)))
+        cfg.graph.scip = [path for path in _string_list(graph.get("scip"), cfg.graph.scip) if path.strip()]
     mcp = data.get("mcp", {})
     if isinstance(mcp, dict):
         cfg.mcp.max_result_chars = int(
