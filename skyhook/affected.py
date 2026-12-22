@@ -14,6 +14,13 @@ tested changed, and a whole module when none of its changed code led to a test, 
 sources that no code or test names did not. Changed code that no picked test stands for is
 listed. What gets built is every changed module and the modules that use it, tests included, less
 what running the picked tests compiles anyway. This is evidence for a fast loop, not proof: the full suite still belongs before a merge.
+
+With ``--tested``, a tree on which the tests this work needed then have passed, only what is
+picked twice is left: for the change, and for the difference from that tree. A test the change
+doesn't reach is as good as it is on the default branch, and one the difference doesn't reach
+would run on what it already passed on. That holds only if the tree was tested against a commit
+of the same default branch: one tested against another branch says nothing about that branch's
+own changes.
 """
 from __future__ import annotations
 
@@ -22,11 +29,12 @@ import shlex
 import sqlite3
 import subprocess
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
+from .astextract import extract_file
 from .impact import _readers, diff_hunks
 from .runners import CODE, Project, find_projects
-from .scanner import is_test_path
+from .scanner import SOURCE_EXTENSIONS, is_test_path
 
 _FILES_AWAY = 3
 _SHOWN = 12
@@ -77,6 +85,14 @@ def find_base(root: Path, ref: Optional[str] = None) -> Tuple[str, str]:
     raise NoBase(f"no such commit: {ref}" if ref else "no default branch found; name one with --base")
 
 
+def find_tree(root: Path, ref: str) -> str:
+    """The tree of a commit, or a tree itself."""
+    tree = _git(root, "rev-parse", "-q", "--verify", f"{ref}^{{tree}}", check=False).strip()
+    if not tree:
+        raise NoBase(f"no such commit or tree: {ref}")
+    return tree
+
+
 def change_set(root: Path, base: str) -> Dict[str, List[int]]:
     """``{path: changed lines}`` for every file that differs from ``base``, new and deleted ones included."""
     out: Dict[str, List[int]] = {}
@@ -108,16 +124,67 @@ class Picks:
         self.covered.update(causes)
 
 
-def affected(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int]], every: str = "") -> Dict[str, Any]:
+class Need(NamedTuple):
+    """What one project needs for one set of changes."""
+
+    tests: Dict[str, str]  # and why
+    everything: str  # the reason to run them all, if there is one
+    reason: str  # the reason to run a module whole, if there is one
+    in_doubt: Set[str]  # those picked for changed code that no test is known to reach
+    builds: bool
+    modules: Optional[Set[str]]  # to build. None is all of them
+    files: Sequence[str]  # this project's part of the change
+
+
+def _both(project: Project, need: Need, since: Need) -> Need:
+    """What of ``need`` is left when only ``since`` differs from what passed."""
+    def touched(test: str) -> bool:
+        return since.builds and (since.modules is None or project.module(test) in since.modules)
+
+    tests: Dict[str, str] = {}
+    for test, why in need.tests.items():
+        if test in since.tests:
+            tests[test] = since.tests[test] if need.everything else why
+        elif test in need.in_doubt and touched(test):  # it may reach both, for all the map shows
+            tests[test] = why
+    everything = need.everything if len(tests) == len(need.tests) else ""
+    whole = everything or any(t in need.in_doubt for t in tests) or since.everything or since.reason
+    modules = since.modules if need.modules is None else need.modules if since.modules is None else need.modules & since.modules
+    return Need(tests, everything, (need.reason or need.everything) if whole and (need.reason or need.everything) else "", need.in_doubt,
+                need.builds and since.builds and (modules is None or bool(modules)), modules,
+                sorted({*need.files, *since.files}))  # of either: a build checks the two together
+
+
+def affected(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int]], every: str = "",
+             tested: str = "", since: Mapping[str, Sequence[int]] = {}) -> Dict[str, Any]:
     """``projects``: for each one the change concerns, what to build, which tests, why, and the commands.
     ``untested``: changed code that none of them stands for. ``unknown``: the part of it whose
     tests, if any, no known build tool runs. ``store`` is None when there is no map, and then every
-    project whose code changed runs in full. ``every`` is a reason to do everything, whatever changed."""
+    project whose code changed runs in full. ``every`` is a reason to do everything, whatever changed.
+    ``tested`` is a tree whose tests passed, and ``since`` what changed from it."""
     files = [p for p in _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0") if p]
     projects = find_projects(root, [p for p in files if (root / p).is_file()])
+    if tested and not since:  # the very tree that passed
+        return {"projects": [], "untested": [], "unknown": []}
+    needs, untested = _needs(root, projects, store, base, changes, every)
+    if tested:
+        again, _ = _needs(root, projects, store, tested, since, "", strict=True)
+        needs = [_both(project, need, other) for project, need, other in zip(projects, needs, again)]
+    results = [plan for plan in (_plan(project, need) for project, need in zip(projects, needs)) if plan]
+    owned = {path for project in projects if project.runs_tests for path in project.files if project.sources.search(path)}
+    kinds = {PurePosixPath(p).suffix for p in files if p not in owned and is_test_path(p)}
+    unknown = [p for p in untested if p not in owned and PurePosixPath(p).suffix in kinds]
+    return {"projects": sorted(results, key=lambda r: (r["root"], r["tool"])), "untested": untested, "unknown": unknown}
+
+
+def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, changes: Mapping[str, Sequence[int]],
+           every: str, strict: bool = False) -> Tuple[List[Need], List[str]]:
+    """What each project needs, and the changed code that none of the tests stands for. ``strict``
+    is for leaving tests out: there, one covered file doesn't excuse another in its module."""
     tests = {test for project in projects for test in project.tests}
     picks = Picks()
     read: Set[str] = set()  # changed data files that some code names
+    dangling: List[Tuple[str, str, int]] = []
     if changes:
         for path in changes:
             if path in tests:
@@ -128,19 +195,16 @@ def affected(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[i
         if store is not None:
             starts = _starts(root, changes, tests)
             read.update(cause for cause, _, _, reads in starts if reads)
-            _reaching(store, root, starts, tests, picks)
+            dangling = _dangling(root, store, base, changes, strict)
+            _reaching(store, root, starts + [("", place, [number], f", which uses {name}, which is gone") for name, place, number in dangling if place not in tests],
+                      tests, picks)
         _naming_or_scanning(root, base, changes, projects, picks)
-    results = []
+        for name, place, _ in dangling:
+            if place in tests:
+                picks.add(place, f"it uses {name}, which is gone")
     whole: Set[str] = set()  # changed files in a module that runs whole
-    for project in projects:
-        result = _decide(root, project, changes, picks, store is not None, whole, read, every)
-        if result:
-            results.append(result)
-    untested = [p for p in changes if (_is_code(p, projects) or p in read) and p not in tests | picks.covered | whole]
-    owned = {path for project in projects if project.runs_tests for path in project.files if project.sources.search(path)}
-    kinds = {PurePosixPath(p).suffix for p in files if p not in owned and is_test_path(p)}
-    unknown = [p for p in untested if p not in owned and PurePosixPath(p).suffix in kinds]
-    return {"projects": sorted(results, key=lambda r: (r["root"], r["tool"])), "untested": untested, "unknown": unknown}
+    needs = [_need(root, project, changes, picks, store is not None, whole, read, every, strict) for project in projects]
+    return needs, [p for p in changes if (_is_code(p, projects) or p in read) and p not in tests | picks.covered | whole]
 
 
 def _is_code(path: str, projects: Sequence[Project]) -> bool:
@@ -150,8 +214,8 @@ def _is_code(path: str, projects: Sequence[Project]) -> bool:
 _OTHER_CODE = re.compile(r"\.(?:go|rs|rb|php|cs|c|cc|cpp|dart|clj|lua|zig|sh)$|(?:^|/)Dockerfile[^/]*$")
 
 
-def _decide(root: Path, project: Project, changes: Mapping[str, Sequence[int]], picks: Picks, mapped: bool,
-            whole: Set[str], read: Set[str], every: str) -> Optional[Dict[str, Any]]:
+def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], picks: Picks, mapped: bool,
+          whole: Set[str], read: Set[str], every: str, strict: bool) -> Need:
     prefix = project.root + "/" if project.root else ""
     mine = [p for p in changes if p.startswith(prefix)]
     code = [p for p in mine if project.sources.search(p) and p not in project.tests and not project.is_setup(p) and not project.is_bundling(p)]
@@ -162,10 +226,12 @@ def _decide(root: Path, project: Project, changes: Mapping[str, Sequence[int]], 
     setup = next((p for p in changes if (project.is_setup(p) and p not in own) or (_CI.search(p) and project.called.search(project.text(p)))), None)
     everything = ""
     reason = ""
+    in_doubt: Set[str] = set()
     if every or setup:
         everything = every or f"{setup} changed"
     elif code and not mapped:
         everything = "there is no map of the code"
+        in_doubt.update(project.tests)
     elif project.tests:
         for path in own:
             using = project.users(project.module(path))
@@ -179,7 +245,8 @@ def _decide(root: Path, project: Project, changes: Mapping[str, Sequence[int]], 
         by_module: Dict[str, List[str]] = {}
         for path in code:
             by_module.setdefault(project.module(path), []).append(path)
-        alone = {module: paths[0] for module, paths in by_module.items() if not picks.covered.intersection(paths)}
+        alone = {module: next(p for p in paths if p not in picks.covered) for module, paths in by_module.items()
+                 if not (picks.covered.issuperset(paths) if strict else picks.covered.intersection(paths))}
         for path in data:
             alone.setdefault(project.module(path), path)
         for module, path in sorted(alone.items()):
@@ -187,19 +254,19 @@ def _decide(root: Path, project: Project, changes: Mapping[str, Sequence[int]], 
             more = [t for m in using or () for t in project.in_module(m)]
             if using is None:
                 everything = everything or f"no test was found for {path}"
+                in_doubt.update(project.tests)
                 break
             if not more:  # an app at the top, without tests: there is nothing to run for it
                 read.update(p for p in data if project.module(p) == module)
                 continue
             reason = reason or f"no test was found for {path}"
+            in_doubt.update(t for t in more if t not in chosen)
             chosen.update({t: chosen.get(t, "same module" if using == [module] else f"uses {module}") for t in more})
             whole.update(p for p in code + data if more and project.module(p) == module)
     if everything:
         whole.update(code + data)
     if chosen and len(chosen) == len(project.tests):
         everything = everything or reason
-    listed = {t: everything for t in project.tests} if everything else chosen
-    test = project.command(None if everything else set(chosen)) if listed else []
     # What to compile doesn't depend on which tests there are, so it is worked out from the files alone.
     built = {project.module(p) for p in [*code, *inputs, *own, *(p for p in mine if p in project.tests)]}
     modules: Optional[Set[str]] = set(built)
@@ -207,13 +274,19 @@ def _decide(root: Path, project: Project, changes: Mapping[str, Sequence[int]], 
         using = project.users(module)
         modules = None if using is None or modules is None else modules | set(using)
     again = [p for p in changes if (project.is_setup(p) and p not in own) or project.is_bundling(p)]
-    build = project.build(None if again or every else modules, project.files if every else [*mine, *again], test) if built or again or every else []
-    if not listed and not build and (project.known or not built):
+    return Need({t: everything for t in project.tests} if everything else chosen, everything, reason, in_doubt, bool(built or again or every),
+                None if again or every else modules, project.files if every else [*mine, *again])
+
+
+def _plan(project: Project, need: Need) -> Optional[Dict[str, Any]]:
+    test = project.command(None if need.everything else set(need.tests)) if need.tests else []
+    build = project.build(need.modules, need.files, test) if need.builds else []
+    if not need.tests and not build and (project.known or not need.builds):
         return None
-    scope = "none" if not listed else "all" if everything else "module" if reason else "tests"
+    scope = "none" if not need.tests else "all" if need.everything else "module" if need.reason else "tests"
     return {
-        "tool": project.tool, "root": project.root, "scope": scope, "reason": everything or reason, "total": len(project.tests),
-        "tests": [{"path": t, "why": why} for t, why in sorted(listed.items())],
+        "tool": project.tool, "root": project.root, "scope": scope, "reason": need.everything or need.reason, "total": len(project.tests),
+        "tests": [{"path": t, "why": why} for t, why in sorted(need.tests.items())],
         "build_commands": build, "test_commands": test,
         "known": project.known,  # False: the repository has to say how it is built and tested
     }
@@ -240,6 +313,42 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str]) -
         if number.isdigit() and CODE.search(place) and place not in tests and exact:
             for match in exact.finditer(text):
                 out.append((names[match.group("name")], place, [int(number)], f", which reads {match.group('name')}"))
+    return out
+
+
+_CONSTANT = re.compile(r"^(?:(?:export|const|let|var|val|private|internal|public|static|final)[ \t]+)*([A-Za-z_]\w*)[ \t]*(?::[^=\n]+)?=(?!=)", re.M)
+
+
+def _defined(path: str, text: str) -> Set[str]:
+    found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"))
+    return {d.name for d in found.defs} | set(_CONSTANT.findall(text))
+
+
+def _dangling(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int]], strict: bool) -> List[Tuple[str, str, int]]:
+    """``(name, file, line)`` wherever code still uses a name the change took away: no call in the
+    map leads there. Leaves out a name that something else has too, unless ``strict``."""
+    gone: Set[str] = set()
+    for path in changes:
+        if CODE.search(path):
+            before = _git(root, "show", f"{base}:{path}", check=False)
+            if before:
+                try:
+                    after = (root / path).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    after = ""
+                gone |= _defined(path, before) - _defined(path, after)
+    names = sorted(n for n in gone if len(n) > 2 and re.fullmatch(r"\w+[?!]?", n) and (strict or not store.find_symbol(n, 1)))
+    out: List[Tuple[str, str, int]] = []
+    for i in range(0, len(names), 200):
+        part = names[i:i + 200]
+        word = _any(r"(?<!\w)", part, r"(?!\w)")
+        shown = _git(root, "grep", "-n", "-I", "-z", "--untracked", "--no-color", "-F", *(a for n in part for a in ("-e", n)), "--", check=False)
+        for line in shown.split("\n"):
+            place, _, rest = line.partition("\0")
+            number, _, text = rest.partition("\0")
+            match = word.search(text) if word and number.isdigit() and CODE.search(place) else None
+            if match:
+                out.append((match.group("name"), place, int(number)))
     return out
 
 
@@ -345,8 +454,10 @@ def _any(before: str, names: Iterable[str], after: str) -> Optional[re.Pattern]:
     return re.compile(f"{before}(?P<name>{'|'.join(map(re.escape, listed))}){after}", re.M) if listed else None
 
 
-def render(described: str, changes: Mapping[str, Any], result: Mapping[str, Any]) -> str:
+def render(described: str, changes: Mapping[str, Any], result: Mapping[str, Any], since: Optional[Mapping[str, Any]] = None) -> str:
     lines = [f"{len(changes)} file{'' if len(changes) == 1 else 's'} changed since {described}."] if described else []
+    if since is not None:
+        lines.append(f"{len(since)} of the files differ from the tree that passed; tests that none of them reaches are left out.")
     for project in result["projects"]:
         where = f"{project['tool']} ({project['root']})" if project["root"] else project["tool"]
         count = len(project["tests"])

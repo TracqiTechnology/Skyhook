@@ -152,6 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_args(affected, provider=False)
     affected.add_argument("--base", default=None, help="compare with where this work left this ref (default: the default branch)")
     affected.add_argument("--all", action="store_true", help="everything, whatever changed: for a merge queue, or when there is nothing to compare with")
+    affected.add_argument("--tested", default=None, metavar="COMMIT", help="a commit or tree this work's tests passed on: leave out what would run on the same code again")
     affected.add_argument("--json", action="store_true", help="emit JSON")
     affected.add_argument("--run", action="store_true", help="run them; exits with the first failure's code")
     affected.add_argument("--through", default="", metavar="COMMAND", help="with --run, put this before each command: \"nice -n 10\"")
@@ -608,29 +609,33 @@ def cmd_affected(args: argparse.Namespace) -> int:
     root = _git_toplevel(repo_root)
     if root is None:
         raise ValueError(f"{repo_root} is not in a git repository")
+    if args.all and args.tested:
+        raise ValueError("--tested leaves out what already passed, and --all leaves out nothing: give one of them")
     try:
         base, described = ("", "") if args.all else affected.find_base(root, args.base)
         changes = {} if args.all else affected.change_set(root, base)
+        tested = affected.find_tree(root, args.tested) if args.tested else ""
+        since = affected.change_set(root, tested) if tested else {}
     except affected.NoBase as error:
         raise ValueError(str(error)) from None
     store = None
-    if changes:
+    if changes and (since or not tested):
         try:
             seed_graph(root, out_dir)
             store = GraphStore(str(_ensure_graph(root, cfg, out_dir)), read_only=True)
         except (OSError, sqlite3.Error) as error:
             print(f"skyhook: no map of the code: {error}", file=sys.stderr)
     try:
-        result = affected.affected(root, store, base, changes, "--all was given" if args.all else "")
+        result = affected.affected(root, store, base, changes, "--all was given" if args.all else "", tested, since)
     finally:
         if store is not None:
             store.close()
     if args.tool:
         result = {**result, "projects": [p for p in result["projects"] if p["tool"] in args.tool], "unknown": []}
     if args.json:
-        print(_json.dumps({"base": base, "changed": list(changes), **result}, indent=2))
+        print(_json.dumps({"base": base, "changed": list(changes), **({"tested": tested, "since": list(since)} if tested else {}), **result}, indent=2))
     else:
-        print(affected.render(f"{base[:9]}, {described}" if base else "", changes, result), flush=True)
+        print(affected.render(f"{base[:9]}, {described}" if base else "", changes, result, args.tested and since), flush=True)
     return affected.run(root, result, shlex.split(args.through)) if args.run else 0
 
 

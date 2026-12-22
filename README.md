@@ -327,7 +327,7 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.6.0 (graph schema 9)
+skyhook 0.7.0 (graph schema 8)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
@@ -569,6 +569,7 @@ skyhook affected --run                       # do it; exits with the first failu
 skyhook affected --json                      # for a harness or CI
 skyhook affected --base release/2.0          # default: where this work left the default branch
 skyhook affected --run --all                 # everything, whatever changed: for a merge queue
+skyhook affected --run --tested 1a2b3c4       # leave out what already passed on that commit
 skyhook affected --run --through "nice -n 10"     # put a command in front of each one
 skyhook affected --run --tool gradle         # one build tool's part, for a CI job that has only that
 ```
@@ -592,6 +593,11 @@ It reads the build tool from the repository: Gradle, Vitest, Jest, Create React 
 pytest, unittest and SwiftPM. For an Xcode project it lists the tests and leaves the commands to you, and
 `--run` exits with 3 when that leaves something out. In a JavaScript workspace it type-checks only the
 packages you changed.
+
+`--tested` takes a commit (or a tree) on which the tests this work needed have already passed. A test
+is then left out when nothing it reaches differs from that commit, and so is one that only reaches what
+others have landed on the default branch since. Use it for a second push, and in a merge queue after the
+default branch has moved.
 
 In CI, check out the full history and pass the commit to compare with on a push to the default branch,
 where there is no merge base to find: `--base ${{ github.event.before }}`.
