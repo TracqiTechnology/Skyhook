@@ -278,6 +278,15 @@ mcp:
   tools: core  # route, callers_of, impact; "all" adds the other graph queries
 peers:  # sibling repositories for impact's and route's wire edges (see skyhook impact)
   web: ../web
+wire:
+  topics:  # names that mark a string as a message topic (see Message topics)
+    publish:
+      - publish
+      - "publish*"
+    subscribe:
+      - subscribe
+      - "*Topic*"
+      - "*Mqtt*"
 docs:
   extraGlobs:
     - "docs/**/*.md"
@@ -477,6 +486,8 @@ skyhook graph query symbols-in-file src/billing.py
 skyhook graph query search Billing
 skyhook graph query consumers BillDetailDto --peer web=../web   # clients that call its routes
 skyhook graph query producers /bills/prioritized --peer api=../api  # the route that answers
+skyhook graph query consumers topic:{uid}/vehicle/upsert --peer android=../android  # its subscribers
+skyhook graph query unmatched --peer android=../android   # topics with no other side
 skyhook graph stats
 ```
 
@@ -535,7 +546,7 @@ three by default:
 - `callers_of`: who calls or uses a symbol, precise edges first.
 - `impact`: what the uncommitted change reaches (callers in other files, tests),
   and the files that usually change with it; with `peers` in the config, the
-  other side of each changed HTTP route or call (`wire`).
+  other side of each changed HTTP route, call or topic (`wire`).
 
 `mcp.tools: all` adds `find_symbol`, `search`, `symbols_in_file`,
 `callees_of`, `blast_radius`, `file_exists` and `graph_stats`.
@@ -608,7 +619,7 @@ this list.
 A response DTO, a serializer setting or a client's schema is a contract with
 another repository, and one repository's call graph cannot see it. Name the
 sibling repositories and `impact` lists the other side of each changed HTTP
-route or call:
+route or call, and of each changed message topic ([Message topics](#message-topics)):
 
 ```sh
 skyhook impact --peer web=../billfold-web --peer ios=../billfold-ios
@@ -672,6 +683,66 @@ change exists. The prompt hook opens no peers.
 
 The match says where to look, not what crosses: confirm a field against the
 serializer's real output (null omission, naming strategy) before you rely on it.
+
+##### Message topics
+
+Repositories that talk over MQTT, or another broker with slash-separated
+topics, meet at topic strings rather than routes. Each map also keeps the
+topics its repository publishes and subscribes to: a string passed to a call
+named `publish`, `publish*` (`publishAtLeastOnce`) or `subscribe`, or one held by
+a symbol named like `publish*`, `*Topic*` or `*Mqtt*` (`publishTopic`,
+`userTopics()`, `MqttTopicRegistry`), in TypeScript, JavaScript, Kotlin, Swift
+and Java. A topic has two segments or more and one literal segment, and no
+leading `/`; interpolations become `{}` (`"$uid/vehicle/upsert"` is
+`{}/vehicle/upsert`), same-file constants are filled in, `+` and a last `#`
+are kept as wildcards, and a shared subscription's `$share/<group>/` is dropped.
+A publish takes its topic first or labelled (`topic:`, `to:`), so
+`publish(file, "Movies/x")` publishes no topic; a subscribe takes topics
+anywhere, in a list (`subscribe(listOf("a/b", "c/d"))`) or in an object built
+with one (`subscribe(to: [Info(topicFilter: "a/b")])`). A local
+`val topic = "..."` takes its role from the call it is passed to in the same
+function. Only a call named by a pattern without a wildcard (`publish`,
+`subscribe`) is sure; through calls nested in it, the nearest such call wins
+(`publish(MqttMessage(topic = "a/b"))` publishes). A topic a glob gives (a call
+like `createTopic(...)`, or a symbol named `*Topic*` or `*Mqtt*`) must also look
+like one: not passed to an HTTP request (a call whose name holds a verb,
+`fetch`, `http` or `api`), a log or an import, not held by a variable named for
+a URL or path, not under a base URL (`${API_URL}/topics`, `$BASE/x`), not
+starting `api/` or `v1/`, and not two literal segments (`Europe/Paris`); and if
+it is also an HTTP call, it stays one. Topics built by
+concatenation (`"sync/" + id`) or by a builder (`publishWith().topic(...)`) are
+not read. Set the names in `.skyhook/config.yaml`; each is a case-sensitive
+glob, tried on the call first and then on the symbols around the string,
+innermost first, publish before subscribe:
+
+```yaml
+wire:
+  topics:
+    publish: [publish, "publish*", "*Publisher"]  # the defaults, and a class named for it
+    subscribe: [subscribe, "*Topic*", "*Mqtt*"]
+```
+
+A graph read under other names is rebuilt from scratch; the hooks use none
+meanwhile (the prompt hook starts the rebuild in the background). A topic published here meets a peer's
+subscription segment by segment, case-sensitive: `+` takes one segment, a last
+`#` the rest, and an interpolated `{}` on either side any one segment, which
+marks the match `approximate`. They must share a literal segment, so a
+`{}/#` subscription meets nothing. `impact` lists a topic's other side when the
+symbol that publishes or subscribes to it changed, its line changed, or what it
+builds the message from changed: a symbol it calls or names, or a type a
+function it calls names (`onPostInsert` -> `toJson()` -> `VehicleJson`). Each
+topic is listed once, with how many more places here send or take it:
+
+```
+Subscribers of topic {}/vehicle/upsert, onPostInsert src/.../VehicleService.kt:27 and 1 more here (via VehicleJson):
+  - android:app/.../VehicleDatabaseModule.kt:190 provideVehicleEventService topic {}/vehicle/upsert ~
+```
+
+`graph query consumers topic:{uid}/vehicle/upsert` names the subscribers of a
+topic published here (`producers` the publishers of one subscribed to here), and
+`graph query unmatched [TEXT]` the topics, containing `TEXT` if given, that no
+peer subscribes to or publishes: a topic one side renamed, or a subscription
+nothing feeds. It says so when no peer's map could be read.
 
 ### `skyhook hook`
 

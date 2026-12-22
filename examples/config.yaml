@@ -17,9 +17,21 @@ scan:
     - .sim-worktrees
   maxFiles: 5000
 # Sibling repositories whose maps `skyhook impact` joins to list the other side
-# of a changed HTTP route or call (the repo, its .skyhook/, or a map directory).
+# of a changed HTTP route, call or message topic (the repo, its .skyhook/, or a
+# map directory).
 # peers:
 #   web: ../web
+# Names (case-sensitive globs) that mark a string as a message topic: the call
+# it is passed to, else a symbol around it. These are the defaults.
+# wire:
+#   topics:
+#     publish:
+#       - publish
+#       - "publish*"
+#     subscribe:
+#       - subscribe
+#       - "*Topic*"
+#       - "*Mqtt*"
 docs:
   extraGlobs:
     - "docs/**/*.md"

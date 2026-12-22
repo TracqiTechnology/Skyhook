@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -119,6 +120,8 @@ class RepoScan:
     #: ``{directory: source files}`` an exclude entry hid, most first. A name like
     #: ``build`` or ``coverage`` can be a module; ``scan.keep`` scans one.
     excluded_source: Dict[str, int] = field(default_factory=dict)
+    #: The ``wire.topics`` the topic anchors were extracted under (:func:`topics_key`).
+    topics_key: str = ""
 
     @property
     def docs(self) -> List[FileRecord]:
@@ -167,6 +170,7 @@ def scan_repo(repo_root: Path, config: SkyhookConfig) -> RepoScan:
         excluded_source=excluded_source,
     )
     scan.digest = digest_records(r.digest_view() for r in records)
+    scan.topics_key = topics_key(config)
     return scan
 
 
@@ -185,7 +189,7 @@ def scan_file(root: Path, rel: str, config: SkyhookConfig) -> Optional[FileRecor
     record = FileRecord(path=rel, kind=kind, language=language, size=size)
     record.is_test = is_test_path(rel)
     if kind == "source" and language:
-        _enrich_source(abs_path, record, config.scan.max_file_bytes)
+        _enrich_source(abs_path, record, config.scan.max_file_bytes, topic_names(config))
     if kind == "doc":
         _enrich_doc(abs_path, record, config.scan.max_doc_bytes)
     return record
@@ -506,7 +510,24 @@ def _is_generated(raw: bytes, size: int, max_bytes: int) -> bool:
     return size > _MINIFIED_MIN_BYTES and size / (raw.count(b"\n") + 1) > _MINIFIED_AVG_LINE
 
 
-def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> None:
+def topic_names(config: SkyhookConfig):
+    """The configured ``wire.topics`` as extraction takes them (an
+    :class:`skyhook.endpoints.TopicNames`)."""
+    from .endpoints import TopicNames
+
+    topics = config.wire.topics
+    return TopicNames(tuple(topics.publish), tuple(topics.subscribe))
+
+
+def topics_key(config: SkyhookConfig) -> str:
+    """What a graph's topic anchors depend on in the config: a graph built under
+    another ``wire.topics`` is rebuilt."""
+    topics = config.wire.topics
+    return json.dumps({"publish": list(topics.publish), "subscribe": list(topics.subscribe)}, sort_keys=True)
+
+
+def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_MAX_FILE_BYTES,
+                   topics=None) -> None:
     try:
         raw = abs_path.read_bytes()[:max_bytes]
     except OSError:
@@ -516,7 +537,7 @@ def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_
         # Indexed as a file, with no symbols: a bundle is not something to route to.
         file_ast = astextract.FileAST(language=record.language)
     else:
-        file_ast = astextract.extract_file(record.path, record.language, raw)
+        file_ast = astextract.extract_file(record.path, record.language, raw, topics)
     record.file_ast = file_ast
 
     symbols: List[Dict[str, object]] = []

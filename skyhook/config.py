@@ -103,6 +103,20 @@ class DocsConfig:
 
 
 @dataclass
+class TopicsConfig:
+    """Where message topics (MQTT and the like) are published and subscribed: names
+    matched, as globs, against the call a topic string is passed to or a symbol it
+    sits in (see skyhook.endpoints)."""
+    publish: List[str] = field(default_factory=lambda: ["publish", "publish*"])
+    subscribe: List[str] = field(default_factory=lambda: ["subscribe", "*Topic*", "*Mqtt*"])
+
+
+@dataclass
+class WireConfig:
+    topics: TopicsConfig = field(default_factory=TopicsConfig)
+
+
+@dataclass
 class SkyhookConfig:
     version: int = 1
     output_dir: str = ".skyhook"
@@ -114,6 +128,7 @@ class SkyhookConfig:
     # Sibling repositories whose maps `impact` joins for wire edges: name -> a
     # path (relative to this repo) to the repo, its .skyhook/ or a map directory.
     peers: Dict[str, str] = field(default_factory=dict)
+    wire: WireConfig = field(default_factory=WireConfig)
 
 
 def default_config() -> SkyhookConfig:
@@ -178,6 +193,11 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
     peers = data.get("peers", {})
     if isinstance(peers, dict):
         cfg.peers = {str(name): str(path) for name, path in peers.items() if str(path).strip()}
+    wire = data.get("wire", {})
+    topics = wire.get("topics", {}) if isinstance(wire, dict) else {}
+    if isinstance(topics, dict):
+        cfg.wire.topics.publish = _string_list(topics.get("publish"), cfg.wire.topics.publish)
+        cfg.wire.topics.subscribe = _string_list(topics.get("subscribe"), cfg.wire.topics.subscribe)
     return cfg
 
 

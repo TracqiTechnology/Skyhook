@@ -276,7 +276,7 @@ class WireImpactTests(unittest.TestCase):
         # Both routes whose response holds SponsorDto: the detail, and the search's List<BillDetailDto>.
         self.assertEqual(sorted(entries), ["GET /api/bills/search", "GET /api/bills/{}"])
         entry = entries["GET /api/bills/{}"]
-        self.assertEqual(entry["side"], "consumers")
+        self.assertEqual((entry["kind"], entry["side"]), ("http", "consumers"))
         self.assertEqual((entry["local"]["name"], entry["local"]["path"]),
                          ("get", "src/main/kotlin/demo/api/BillController.kt"))
         self.assertIn("SponsorDto", entry["local"]["via"])
@@ -411,7 +411,7 @@ class WireImpactTests(unittest.TestCase):
         self.assertEqual(impact["wire"], [])
         self.assertEqual(impact["wireNotes"], [
             f"web: its map is from another Skyhook (graph schema 5, this one reads {SCHEMA_VERSION}); rebuild it"])
-        self.assertEqual(SCHEMA_VERSION, 7)  # endpoints arrived with 6; 7 scoped the name-only rungs
+        self.assertEqual(SCHEMA_VERSION, 8)  # endpoints arrived with 6; 7 scoped the name-only rungs; 8 topics
 
     def test_serializer_words_in_tests_and_docs_change_no_route(self):
         _write(self.server, {

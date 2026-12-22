@@ -22,7 +22,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
@@ -228,6 +228,9 @@ class GraphStore:
         """
         summary = {"files": 0, "symbols": 0, "calls": 0, "imports": 0, "skipped": 0}
         existing: Dict[str, str] = {}
+        topics_key = getattr(scan, "topics_key", "") or ""
+        if not full and self._meta_get("topicsConfig") not in (None, topics_key):
+            full = True  # topics are read under another `wire.topics`: re-extract every file
         if not full:
             for row in self.conn.execute("SELECT path, content_hash FROM files"):
                 existing[row["path"]] = row["content_hash"]
@@ -251,6 +254,7 @@ class GraphStore:
         self._prune_unbound_refs()
         self._meta_set("schemaVersion", str(SCHEMA_VERSION))
         self._meta_set("scanDigest", getattr(scan, "digest", "") or "")
+        self._meta_set("topicsConfig", topics_key)
         self.conn.commit()
         return summary
 
@@ -866,9 +870,9 @@ class GraphStore:
         return out
 
     def endpoints(self, role: Optional[str] = None) -> List[Dict]:
-        """The HTTP routes this repo serves and the paths it calls (see
-        skyhook.endpoints), with the symbol each sits in. Empty for a graph
-        built before endpoints were extracted."""
+        """The HTTP routes this repo serves and the paths it calls, and the topics
+        it publishes and subscribes to (see skyhook.endpoints), with the symbol
+        each sits in. Empty for a graph built before endpoints were extracted."""
         try:
             rows = self.conn.execute(
                 "SELECT e.role AS role, e.method AS method, e.path AS path, e.line AS line, e.handler AS handler, "
@@ -969,12 +973,17 @@ class GraphStore:
 
 def graph_db_version(db_path: Path) -> Optional[str]:
     """The ``schemaVersion`` recorded in an existing graph.db, or None."""
+    return graph_db_meta(db_path, "schemaVersion")
+
+
+def graph_db_meta(db_path: Path, key: str) -> Optional[str]:
+    """A value recorded in an existing graph.db's ``meta``, or None."""
     try:
         conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
     except sqlite3.OperationalError:
         return None
     try:
-        row = conn.execute("SELECT value FROM meta WHERE key='schemaVersion'").fetchone()
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else None
     except sqlite3.OperationalError:
         return None

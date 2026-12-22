@@ -312,14 +312,39 @@ def render_impact(impact: Mapping[str, Any], callers: Optional[Sequence[Mapping[
     return "\n".join(lines)
 
 
+def render_unmatched(result: Mapping[str, Any]) -> str:
+    """``graph query unmatched`` as plain text."""
+    peers = ", ".join(result.get("peers") or ()) or "none"
+    lines: List[str] = []
+    for role, title in (("publishes", f"Published here, no peer subscribes ({peers}):"),
+                        ("subscribes", f"Subscribed to here, no peer publishes ({peers}):")):
+        rows = [row for row in result.get("unmatched") or () if row["role"] == role]
+        if rows:
+            lines.append(title)
+            for row in rows:
+                more = f" and {row['more']} more here" if row.get("more") else ""
+                lines.append(f"  - {row['topic']}: {row['name']} {row['path']}:{row['line']}{more}")
+    if not result.get("peers"):
+        lines.append("No peer's map could be read, so no topic was checked.")
+    elif not result.get("checked"):
+        lines.append("No topic here to check.")
+    elif not lines:
+        lines.append(f"Every topic here meets another side among the peers ({peers}).")
+    for note in result.get("wireNotes") or ():
+        lines.append(f"(wire: {note})")
+    return "\n".join(lines)
+
+
 def render_wire(impact: Mapping[str, Any]) -> str:
-    """The other side of the changed routes and calls, as plain text."""
+    """The other side of the changed routes, calls and topics, as plain text."""
+    from .render import wire_who
+
     lines: List[str] = []
     for entry in impact.get("wire") or ():
         local = entry["local"]
         via = f" (via {', '.join(local['via'][:3])})" if local.get("via") else ""
-        who = "Clients that call" if entry["side"] == "consumers" else "Routes that answer"
-        lines.append(f"{who} {entry['endpoint']}, {local['name']} {local['path']}:{local['line']}{via}:")
+        more = f" and {entry['localMore']} more here" if entry.get("localMore") else ""
+        lines.append(f"{wire_who(entry)} {entry['endpoint']}, {local['name']} {local['path']}:{local['line']}{more}{via}:")
         for site in entry["sites"]:
             mark = " ~" if site.get("approximate") else ""
             types = site.get("types") or []
@@ -335,7 +360,7 @@ def render_wire(impact: Mapping[str, Any]) -> str:
         reach = ", ".join(f"{p['peer']} ({p['calls']} calls in {p['files']} files)" for p in wide["peers"]) or "no peer calls them"
         lines.append(f"{wide['at']} changes how all {wide['routes']} routes serialize their responses; their clients: {reach}.")
     if impact.get("wireMore"):
-        lines.append(f"And {impact['wireMore']} more changed routes or calls with another side (--json lists them).")
+        lines.append(f"And {impact['wireMore']} more changed routes, calls or topics with another side (--json lists them).")
     for note in impact.get("wireNotes") or ():
         lines.append(f"(wire: {note})")
     if lines and (impact.get("wire") or wide):
