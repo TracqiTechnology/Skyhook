@@ -15,6 +15,15 @@ The ladder, best-first (first stage whose pool is exactly one candidate wins):
   same_package  defined in the caller's declared package/namespace
   global        unique repo-wide name match (heuristic)
 
+Production code does not call into its tests, and a call does not cross into
+another language family. So ``same_package`` leaves test files out of a
+production call's pool (Kotlin and Java tests share their package with the code
+they test, and a test double there would make the match ambiguous), and a
+``global`` match that lands in a test file or another family is refused.
+``global`` still counts every namesake when it asks for a unique one: dropping
+some first makes common names unique (``Optional.get()``, ``Array.push``) and
+binds library calls to whatever repo function shares the name.
+
 Everything is resolved from in-memory dict indexes — no per-call SQL — so a
 full pass over ~100k calls stays well under a second.
 """
@@ -34,6 +43,21 @@ STAGES = ("same_file", "qualified", "imported", "same_package", "global")
 
 _SELF_QUALIFIERS = {"this", "self", "super"}
 
+# Languages that call each other's code with no binding Skyhook can see. Any
+# other language is a family of its own for the global rung.
+_FAMILIES = {"JavaScript": "js", "TypeScript": "js", "Kotlin": "jvm", "Java": "jvm"}
+
+
+def _family(language: Optional[str]) -> Optional[str]:
+    return _FAMILIES.get(language or "", language)
+
+
+def _reachable(idx: "_Indexes", caller_file: int, target_file: int, production: bool) -> bool:
+    """Whether a name match from ``caller_file`` may land in ``target_file``."""
+    if production and target_file in idx.file_test:
+        return False
+    return _family(idx.file_lang.get(caller_file)) == _family(idx.file_lang.get(target_file))
+
 
 class _Indexes:
     """All lookup structures for one resolution pass, built in a single sweep."""
@@ -47,6 +71,7 @@ class _Indexes:
         self.file_pkg: Dict[int, Optional[str]] = {}
         self.file_path: Dict[int, str] = {}
         self.file_lang: Dict[int, Optional[str]] = {}
+        self.file_test: Set[int] = set()
         self.pkg_files: Dict[str, Set[int]] = {}
         self.imports_by_file: Dict[int, List[str]] = {}
         self._imported_files_cache: Dict[int, Set[int]] = {}
@@ -55,7 +80,9 @@ class _Indexes:
         # scoped to a named companion/object nested in class Car.
         object_parent: Dict[str, str] = {}
 
-        for row in conn.execute("SELECT id, path, language, package FROM files"):
+        for row in conn.execute("SELECT id, path, language, package, is_test FROM files"):
+            if row["is_test"]:
+                self.file_test.add(row["id"])
             self.file_pkg[row["id"]] = row["package"]
             self.file_path[row["id"]] = row["path"]
             self.file_lang[row["id"]] = row["language"]
@@ -194,15 +221,19 @@ def resolve_calls(store) -> Dict[str, object]:
         imported = [c for c in candidates if c[1] in idx.imported_files(file_id)]
         pools.append(("imported", imported))
 
+        production = file_id not in idx.file_test
+
         # 4. same_package — same declared package/namespace (no import needed).
         pkg = idx.file_pkg.get(file_id)
         if pkg:
             pkg_fids = idx.pkg_files.get(pkg, set())
-            same_pkg = [c for c in candidates if c[1] in pkg_fids and c[1] != file_id]
+            same_pkg = [c for c in candidates if c[1] in pkg_fids and c[1] != file_id
+                        and not (production and c[1] in idx.file_test)]
             pools.append(("same_package", same_pkg))
 
-        # 5. global — unique repo-wide match (heuristic).
-        pools.append(("global", candidates))
+        # 5. global — unique repo-wide match (heuristic), within reach of the caller.
+        refused = len(candidates) == 1 and not _reachable(idx, file_id, candidates[0][1], production)
+        pools.append(("global", [] if refused else candidates))
 
         resolved_here = False
         for stage, pool in pools:
@@ -213,6 +244,9 @@ def resolve_calls(store) -> Dict[str, object]:
                 resolved_here = True
                 break
         if resolved_here:
+            continue
+        if refused:
+            external += 1  # its one namesake is out of reach: a library call
             continue
 
         # Ambiguous: record the earliest non-empty pool at its stage rank.
