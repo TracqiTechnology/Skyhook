@@ -35,9 +35,11 @@ def diff_hunks(repo_root: Path, base: str = "HEAD") -> Dict[str, List[int]]:
     """
     try:
         result = subprocess.run(
-            ["git", "diff", "--unified=0", "--no-color", "--no-ext-diff", base, "--"],
+            ["git", "-c", "core.quotePath=off", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames",
+             "--src-prefix=a/", "--dst-prefix=b/", base, "--"],
             cwd=str(repo_root),
-            text=True,
+            encoding="utf-8",
+            errors="replace",  # a source file may be in another encoding
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=False,

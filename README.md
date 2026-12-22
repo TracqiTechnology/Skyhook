@@ -359,7 +359,7 @@ is exposed as `skyhook.model.resolve_provider(config, provider_override=None)`.
 
 ```sh
 $ skyhook --version
-skyhook 0.4.0 (graph schema 6)
+skyhook 0.5.0 (graph schema 8)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
@@ -538,7 +538,7 @@ Serve the graph as read-only MCP tools for any MCP client. Requires the `mcp`
 extra (`pip install 'skyhook-graph[mcp]'`, Python >= 3.10).
 
 Every tool's schema sits in the agent's prompt on every turn, so a client sees
-three by default:
+four by default:
 
 - `route`: where a task lands (file:lines and functions, tests, callers).
   `wide: true` adds the footprint of a large change; with `peers` in the
@@ -547,6 +547,9 @@ three by default:
 - `impact`: what the uncommitted change reaches (callers in other files, tests),
   and the files that usually change with it; with `peers` in the config, the
   other side of each changed HTTP route, call or topic (`wire`).
+
+- `affected`: what to build and which tests to run to verify the change, as
+  [`skyhook affected`](#skyhook-affected) answers it.
 
 `mcp.tools: all` adds `find_symbol`, `search`, `symbols_in_file`,
 `callees_of`, `blast_radius`, `file_exists` and `graph_stats`.
@@ -586,6 +589,46 @@ session before the stdio server finishes connecting, so Skyhook's tools never
 enter the agent's toolset. The server stays `pending` and the agent silently
 falls back to grep. With it, the client waits for the connection and every tool
 is present from the first turn.
+
+### `skyhook affected`
+
+What to build and which tests to run to verify your change. An agent can also ask with the MCP tool
+`affected`; CI runs the same command.
+
+```sh
+skyhook affected                             # what to build and test, and why
+skyhook affected --run                       # do it; exits with the first failure's code
+skyhook affected --json                      # for a harness or CI
+skyhook affected --base release/2.0          # default: where this work left the default branch
+skyhook affected --run --all                 # everything, whatever changed: for a merge queue
+skyhook affected --run --through "nice -n 10"     # put a command in front of each one
+skyhook affected --run --tool gradle         # one build tool's part, for a CI job that has only that
+```
+
+The change is your working tree, committed or not, against the merge base. A test file is picked when it
+calls into a changed function (through up to three other files), names a changed file or a type declared in
+one, walks the source tree the way an architecture check does, or was edited itself. A changed data file
+counts as the code that reads it.
+
+What gets built is each changed module and the modules that use it, with their tests, less what running
+the picked tests compiles anyway. That covers an app module without tests, and tests that need a device
+or a browser: they are compiled, not run. TypeScript gets a type check, and a bundle only when its
+configuration or dependencies changed.
+
+It does more when it can't tell: a module's tests when nothing changed in it led to one, those of a
+module and its users when its build file changed, and the whole project for a lockfile, a shared build file
+or a CI workflow that runs its tests. Changed code that no picked test stands for is listed under "No test
+was found for".
+
+It reads the build tool from the repository: Gradle, Vitest, Jest, Create React App, TypeScript, Mix,
+pytest, unittest and SwiftPM. For an Xcode project it lists the tests and leaves the commands to you, and
+`--run` exits with 3 when that leaves something out. In a JavaScript workspace it type-checks only the
+packages you changed.
+
+In CI, check out the full history and pass the commit to compare with on a push to the default branch,
+where there is no merge base to find: `--base ${{ github.event.before }}`.
+
+This is a fast check while you work, not proof. Keep the full suite before a merge.
 
 ### `skyhook impact`
 

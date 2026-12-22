@@ -16,6 +16,8 @@ all go through here: :func:`open_workspace` is the public entry point.
 """
 from __future__ import annotations
 
+import os
+import sqlite3
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,6 +155,43 @@ def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> Tuple[Pa
     finally:
         store.close()
     return db_path, True
+
+
+def seed_graph(repo_root: Path, out_dir: Path) -> bool:
+    """Start a worktree that has no graph from another worktree's. True if one was copied.
+
+    :func:`ensure_graph` then parses only the files that differ, not the repository."""
+    target = out_dir / "graph.db"
+    try:
+        inside = out_dir.resolve().relative_to(Path(repo_root).resolve())
+    except ValueError:
+        return False
+    if target.exists():
+        return False
+    listed = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=str(repo_root), text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
+    found = [Path(line[9:]) / inside / "graph.db" for line in listed.splitlines() if line.startswith("worktree ")]
+    usable = [db for db in found if db.exists() and graph_db_version(db) == str(SCHEMA_VERSION)]
+    if not usable:
+        return False
+    fresh = not out_dir.exists()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_graph_gitignore(out_dir, ignore_all=fresh)
+    _exclude_side_files(repo_root, out_dir)
+    # Copied under another name first, so an interrupted copy is never taken for a graph.
+    partial = out_dir / f"graph.db-seed-{os.getpid()}"
+    source = sqlite3.connect(f"file:{max(usable, key=lambda db: db.stat().st_mtime)}?mode=ro", uri=True)
+    try:
+        copy = sqlite3.connect(str(partial))
+        try:
+            source.backup(copy)
+        finally:
+            copy.close()
+        os.replace(partial, target)
+    finally:
+        source.close()
+        partial.unlink(missing_ok=True)
+    return True
 
 
 def refresh_graph(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> bool:
