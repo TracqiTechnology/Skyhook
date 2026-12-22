@@ -180,8 +180,10 @@ def _enclosing(byte_pos: int, defs: List[SymbolDef], exclude: Optional[SymbolDef
     return best
 
 
-def extract_file(path: str, language: str, source: bytes) -> FileAST:
-    """Parse ``source`` and return a :class:`FileAST`. Never raises."""
+def extract_file(path: str, language: str, source: bytes,
+                 topics: Optional["_endpoints.TopicNames"] = None) -> FileAST:
+    """Parse ``source`` and return a :class:`FileAST`. Never raises. ``topics``
+    says which calls and symbols publish or subscribe to message topics."""
     result = FileAST(language=language)
     lang_dir = _LANG_DIR.get(language)
     if lang_dir is None:
@@ -344,7 +346,8 @@ def extract_file(path: str, language: str, source: bytes) -> FileAST:
                 break
 
     # --- endpoints served and called, for wire edges (see skyhook.endpoints) ---
-    result.endpoints = _endpoints.extract(language, root, source, result.defs, ext)
+    result.endpoints = _endpoints.extract(language, root, source, result.defs, ext,
+                                          topics or _endpoints.DEFAULT_TOPICS)
 
     # --- words, for ranking where a task lands (see skyhook.terms) ---
     try:

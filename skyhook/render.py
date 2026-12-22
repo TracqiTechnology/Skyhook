@@ -434,6 +434,25 @@ def render_route_brief(route: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def wire_who(entry: Mapping[str, Any]) -> str:
+    """What the sites of a wire entry are to its local side: the clients that call
+    a route or the routes that answer a call; the subscribers of a topic
+    published here or the publishers of one subscribed to here."""
+    if entry.get("kind") == "topic":
+        return "Subscribers of" if entry["side"] == "consumers" else "Publishers of"
+    return "Clients that call" if entry["side"] == "consumers" else "Routes that answer"
+
+
+def wire_local(entry: Mapping[str, Any]) -> str:
+    """``onPostInsert, src/VehicleService.kt:27`` and, for a topic sent or taken
+    from more than one place here, how many more."""
+    local = entry["local"]
+    text = f"{local['name']}, {local['path']}:{local['line']}"
+    if entry.get("localMore"):
+        text += f" and {entry['localMore']} more here"
+    return text
+
+
 def route_wire_lines(route: Mapping[str, Any], entries: Optional[int] = None, sites: int = 6) -> List[str]:
     """A route's ``wire`` as text: for each route or call in its start regions,
     the sibling repository's clients that call it (and the schema each parses
@@ -446,13 +465,12 @@ def route_wire_lines(route: Mapping[str, Any], entries: Optional[int] = None, si
     if not wire:
         return []
     shown = wire if entries is None else wire[:entries]
-    lines = ["Other side of the wire (code in a sibling repository that calls or answers what these regions hold; "
-             "confirm against the serializer's real output):"]
+    lines = ["Other side of the wire (code in a sibling repository that calls, answers, publishes or subscribes "
+             "to what these regions hold; confirm against the serializer's real output):"]
     for entry in shown:
         local = entry["local"]
-        who = "Clients that call" if entry["side"] == "consumers" else "Routes that answer"
         via = f", via {', '.join(local['via'][:3])}" if local.get("via") else ""
-        lines.append(f"- {who} {entry['endpoint']} ({local['name']}, {local['path']}:{local['line']}{via}):")
+        lines.append(f"- {wire_who(entry)} {entry['endpoint']} ({wire_local(entry)}{via}):")
         verb = "parses" if entry["side"] == "consumers" else "returns"
         for site in entry["sites"][:sites]:
             text = f"  - {site['peer']}:{site['path']}:{site['line']} {site['name']} {site['endpoint']}"
@@ -470,7 +488,7 @@ def route_wire_lines(route: Mapping[str, Any], entries: Optional[int] = None, si
             lines.append(f"  - and {more} more")
     hidden = len(wire) - len(shown) + int(route.get("wireMore") or 0)
     if hidden:
-        lines.append(f"- and {hidden} more routes or calls with another side")
+        lines.append(f"- and {hidden} more routes, calls or topics with another side")
     return lines + notes
 
 

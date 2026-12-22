@@ -1,4 +1,5 @@
-"""Wire edges: the other side of an HTTP contract, in another repository's map.
+"""Wire edges: the other side of an HTTP contract or a message topic, in another
+repository's map.
 
 Each map keeps the routes its repository serves and the paths it calls
 (:mod:`skyhook.endpoints`). Given the maps of sibling repositories ("peers"),
@@ -14,6 +15,13 @@ marked ``approximate``. A route parameter accepts a literal segment, but a
 client's interpolated segment never matches a literal route segment, and a
 literal route beats a parameter one (``/bills/prioritized`` over
 ``/bills/{id}``).
+
+Topics a repository publishes meet the topics another subscribes to
+(:func:`topic_match`): segment by segment, case-sensitive, ``+`` one segment and
+``#`` the rest. A match through an interpolated segment (``{}``, the user id in
+``{uid}/vehicle/upsert``) is ``approximate``. A topic changes when the symbol
+that publishes or subscribes to it changed, or a symbol or type it builds its
+message from (:func:`_topic_reach`).
 """
 
 from __future__ import annotations
@@ -24,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .endpoints import PARAM
+from .endpoints import PARAM, TOPIC_ROLES
 
 _ENDPOINT_LIMIT = 8  # changed endpoints listed
 _SITE_LIMIT = 6  # other-side sites per endpoint
@@ -208,6 +216,51 @@ def _match_segments(c: List[str], s: List[str]) -> Optional[Tuple[Tuple[int, int
     if literals == 0 or (extra and shorter < 2):
         return None
     return (literals, shorter, -extra, -held), bool(extra) or through_param
+
+
+def topic_match(published: str, subscribed: str) -> Optional[Tuple[int, bool]]:
+    """How a published topic meets a subscription: ``(literal segments in
+    common, approximate)``, or None when it cannot. ``+`` in the subscription
+    takes any one segment and a last ``#`` the rest; an interpolated ``{}`` on
+    either side takes any one segment, approximately. They must share a literal
+    segment: ``{}/#`` is no subscriber of every user topic."""
+    p, s = published.split("/"), subscribed.split("/")
+    literals = 0
+    approximate = False
+    for index, theirs in enumerate(s):
+        if theirs == "#" and index == len(s) - 1:
+            break
+        if index >= len(p):
+            return None
+        mine = p[index]
+        if theirs == "+":
+            approximate = approximate or mine in (PARAM, "+", "#")
+        elif mine in (PARAM, "+", "#") or theirs == PARAM:
+            approximate = True
+        elif mine == theirs:
+            literals += 1
+        else:
+            return None
+    else:
+        if len(p) != len(s):
+            return None
+    if literals == 0:
+        return None
+    return literals, approximate
+
+
+def _topic_sites(endpoint: Mapping[str, Any], others: Sequence[Mapping[str, Any]]) -> List[Tuple[Mapping[str, Any], bool]]:
+    """The other side's topics that meet ``endpoint``'s, exact ones first, then
+    the most literal segments in common. Every subscriber receives a message, so
+    all of them count."""
+    published = endpoint["role"] == "publishes"
+    scored = []
+    for other in others:
+        result = topic_match(endpoint["path"], other["path"]) if published else topic_match(other["path"], endpoint["path"])
+        if result is not None:
+            scored.append((result, other))
+    scored.sort(key=lambda entry: (entry[0][1], -entry[0][0], entry[1].get("file") or "", entry[1].get("line") or 0))
+    return [(other, result[1]) for result, other in scored]
 
 
 def _methods_agree(a: Optional[str], b: Optional[str]) -> bool:
@@ -455,6 +508,49 @@ def _type_sites(store: Any, names: Sequence[str], like: Iterable[str] = ()) -> L
     return out[: len(rows)] + held
 
 
+def _topic_reach(store: Any, anchors: Iterable[int], holders: Mapping[int, Set[int]]) -> Dict[int, Set[int]]:
+    """For each symbol that publishes or subscribes to a topic, the changed
+    symbols its message is built from: one it calls or names (``toJson()``, the
+    ``VehicleJson`` it constructs), or a type a function it calls names
+    (``onPostInsert`` -> ``toJson`` -> ``VehicleJson``). ``holders`` are the
+    changed symbols and the types that hold them (:func:`_holders`)."""
+    from .graphstore import TYPE_KINDS
+
+    anchors = [a for a in dict.fromkeys(anchors) if a]
+    if not anchors or not holders:
+        return {}
+    kinds = ",".join("?" * len(TYPE_KINDS))
+    targets = list(holders)
+    types: Set[int] = set()
+    for start in range(0, len(targets), 500):
+        chunk = targets[start:start + 500]
+        marks = ",".join("?" * len(chunk))
+        types |= {r[0] for r in store.conn.execute(
+            f"SELECT id FROM symbols WHERE id IN ({marks}) AND structural_kind IN ({kinds})", (*chunk, *TYPE_KINDS))}
+
+    def callees(sources: Sequence[int], calls_only: bool) -> List[Tuple[int, int]]:
+        out: List[Tuple[int, int]] = []
+        for start in range(0, len(sources), 500):
+            chunk = sources[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            out.extend(store.conn.execute(
+                f"SELECT DISTINCT src_symbol_id, resolved_symbol_id FROM calls WHERE src_symbol_id IN ({marks}) "
+                f"AND resolved_symbol_id IS NOT NULL" + (" AND kind='call'" if calls_only else ""), chunk).fetchall())
+        return out
+
+    reach: Dict[int, Set[int]] = {}
+    second: Dict[int, Set[int]] = {}  # a function an anchor calls -> the anchors that call it
+    for source, target in callees(anchors, False):
+        if target in holders:
+            reach.setdefault(source, set()).update(holders[target])
+        second.setdefault(target, set()).add(source)
+    for source, target in callees(list(second), False):
+        if target in types:
+            for anchor in second.get(source, ()):
+                reach.setdefault(anchor, set()).update(holders[target])
+    return reach
+
+
 def _site(endpoint: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         "path": endpoint.get("handlerFile") or endpoint["file"],
@@ -464,6 +560,8 @@ def _site(endpoint: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _label(endpoint: Mapping[str, Any]) -> str:
+    if endpoint["role"] in TOPIC_ROLES:
+        return f"topic {endpoint['path']}"
     return f"{endpoint.get('method') or 'ANY'} {endpoint['path']}"
 
 
@@ -517,8 +615,27 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
         if via:
             touched.append((endpoint, list(dict.fromkeys(v for v in via if v))))
 
+    # A topic changes when the symbol that publishes or subscribes to it changed,
+    # or what it builds the message from.
+    topics = [e for role in TOPIC_ROLES for e in store.endpoints(role) if not e["isTest"]]
+    reach = _topic_reach(store, (e.get("symbolId") for e in topics), holders) if topics else {}
+    touched_topics: List[Tuple[Dict[str, Any], List[str]]] = []
+    for endpoint in topics:
+        via = []
+        if endpoint.get("symbolId") in ids:
+            via.append(endpoint.get("name") or "")
+        via.extend(sorted(_symbol_names(store, reach.get(endpoint.get("symbolId"), ()))))
+        if (endpoint["file"], endpoint["line"]) in changed_lines:
+            via.append(endpoint.get("name") or "(new topic)")
+        if via:
+            touched_topics.append((endpoint, list(dict.fromkeys(v for v in via if v))))
+
     peer_sides = {}
+    peer_topics: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for peer in live:
+        if touched_topics:
+            peer_topics[peer.name] = {role: [e for e in peer.store.endpoints(role) if not e["isTest"]]
+                                      for role in TOPIC_ROLES}
         peer_served = [e for e in peer.store.endpoints("served") if not e["isTest"]]
         _resolve_handlers(peer.store, peer_served)
         peer_called_all = peer.store.endpoints("called")
@@ -555,14 +672,39 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
         local = _site(endpoint)
         local["via"] = via
         entries.append({
+            "kind": "http",
             "endpoint": _label(endpoint),
             "side": "consumers" if is_route else "producers",
             "local": local,
             "sites": sites[:_SITE_LIMIT],
             "moreSites": max(0, len(sites) - _SITE_LIMIT),
         })
+    for endpoint, via in touched_topics:
+        published = endpoint["role"] == "publishes"
+        sites = []
+        for peer in live:
+            others = peer_topics[peer.name]["subscribes" if published else "publishes"]
+            for other, approximate in _topic_sites(endpoint, others):
+                site = _site(other)
+                site.update(peer=peer.name, endpoint=_label(other), approximate=approximate,
+                            types=_named_sites(peer.store, other["types"]),
+                            tests=_peer_tests(peer, other.get("symbolId"), other, ()))
+                sites.append(site)
+        if not sites:
+            continue
+        local = _site(endpoint)
+        local["via"] = via
+        entries.append({
+            "kind": "topic",
+            "endpoint": _label(endpoint),
+            "side": "consumers" if published else "producers",
+            "local": local,
+            "sites": sites[:_SITE_LIMIT],
+            "moreSites": max(0, len(sites) - _SITE_LIMIT),
+        })
     entries.sort(key=lambda e: (rank(e["local"]) if rank else 0, e["side"], e["local"]["path"],
                                 e["local"]["line"] or 0))
+    entries = _merge_topics(entries)
     out["wire"] = entries[:_ENDPOINT_LIMIT]
     if len(entries) > _ENDPOINT_LIMIT:
         out["wireMore"] = len(entries) - _ENDPOINT_LIMIT
@@ -577,6 +719,28 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
                 reach.append({"peer": peer.name, "calls": len(calls),
                               "files": len({c["file"] for c in calls})})
         out["wireWide"] = {"at": reason, "routes": len(served), "peers": reach}
+    return out
+
+
+def _merge_topics(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One entry per topic and side: the first (best ranked) keeps its local
+    site, and ``localMore`` counts the other places here that publish or
+    subscribe to the same topic (``onPostInsert`` and ``onPostUpdate`` both
+    publish ``{}/vehicle/upsert``)."""
+    out: List[Dict[str, Any]] = []
+    first: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for entry in entries:
+        if entry.get("kind") != "topic":
+            out.append(entry)
+            continue
+        key = (entry["side"], entry["endpoint"])
+        kept = first.get(key)
+        if kept is None:
+            first[key] = entry
+            out.append(entry)
+            continue
+        kept["localMore"] = kept.get("localMore", 0) + 1
+        kept["local"]["via"] = list(dict.fromkeys(kept["local"]["via"] + entry["local"]["via"]))
     return out
 
 
@@ -625,14 +789,61 @@ def for_route(store: Any, peers: Sequence[Peer], starts: Sequence[Mapping[str, A
         return {"wire": [], "wireNotes": [f"wire edges unavailable: {exc}"]}
 
 
+def unmatched(store: Any, peers: Sequence[Peer], text: str = "") -> Dict[str, Any]:
+    """``graph query unmatched``: the topics published here that no peer
+    subscribes to, and the ones subscribed to here that no peer publishes, one
+    row per topic (its first place here, and how many more), those containing
+    ``text`` when given. A topic counts as met through any match, approximate
+    included: what is left has no other side among these peers."""
+    notes = [peer.note for peer in peers if peer.note]
+    live = [peer for peer in peers if peer.store is not None]
+    out: Dict[str, Any] = {"peers": [peer.name for peer in live], "unmatched": [], "checked": 0, "wireNotes": notes}
+    if not live:
+        return out
+    theirs = {role: [e for peer in live for e in peer.store.endpoints(role) if not e["isTest"]] for role in TOPIC_ROLES}
+    rows: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for role in TOPIC_ROLES:
+        other = theirs["subscribes" if role == "publishes" else "publishes"]
+        for endpoint in store.endpoints(role):
+            if endpoint["isTest"] or (text and text not in endpoint["path"]):
+                continue
+            key = (role, endpoint["path"])
+            if key in rows:
+                rows[key]["more"] += 1
+                continue
+            if _topic_sites(endpoint, other):
+                rows[key] = {"more": 0, "met": True}
+                continue
+            site = _site(endpoint)
+            rows[key] = {"role": role, "topic": endpoint["path"], **site, "more": 0, "met": False}
+    out["unmatched"] = [{k: v for k, v in row.items() if k != "met"} for row in rows.values() if not row["met"]]
+    out["checked"] = len(rows)
+    return out
+
+
 def lookup(store: Any, peers: Sequence[Peer], target: str, side: str) -> Dict[str, Any]:
     """``graph query consumers|producers TARGET``: the other side of the routes
-    or calls ``TARGET`` names (a symbol, a type a response holds, or a path)."""
+    or calls ``TARGET`` names (a symbol, a type a response holds, a path, or
+    ``topic:{uid}/vehicle/upsert``: the subscribers of a topic published here, or
+    the publishers of one subscribed to here)."""
     rows = store.conn.execute(
         "SELECT s.id FROM symbols s WHERE s.name=?", (target,)
     ).fetchall()
     ids = {r[0] for r in rows}
-    if target.startswith("/"):
+    if target.startswith("topic:"):
+        from .endpoints import normalize_topic
+
+        text = re.sub(r"\{[^}/]*\}", "\x00", target[len("topic:"):].strip())
+        wanted = normalize_topic(text) or text
+        role = "publishes" if side == "consumers" else "subscribes"
+        endpoints = [e for e in store.endpoints(role) if e["path"] == wanted and not e["isTest"]]
+        topic_lines: Dict[str, List[int]] = {}
+        for e in endpoints:
+            topic_lines.setdefault(e["file"], []).append(e["line"])
+        result = wire(store, peers, [], [], [], topic_lines, None)
+        # Only this topic: another one published on the same line is not asked for.
+        result["wire"] = [e for e in result["wire"] if e.get("kind") == "topic" and e["endpoint"] == f"topic {wanted}"]
+    elif target.startswith("/"):
         from .endpoints import normalize_path
 
         wanted = normalize_path(target) or target

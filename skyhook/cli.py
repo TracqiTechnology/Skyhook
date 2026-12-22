@@ -112,11 +112,13 @@ def build_parser() -> argparse.ArgumentParser:
     gquery.add_argument(
         "kind",
         choices=["defs", "callers", "callees", "blast-radius", "exists", "symbols-in-file", "search",
-                 "consumers", "producers"],
+                 "consumers", "producers", "unmatched"],
     )
-    gquery.add_argument("arg", help="symbol name, file path, route path, or search text")
+    gquery.add_argument("arg", nargs="?", default=None,
+                        help="symbol name, file path, route path, topic:TOPIC, or search text "
+                             "(for unmatched: text the topics must contain, optional)")
     gquery.add_argument("--peer", action="append", metavar="NAME=PATH",
-                        help="a sibling repository's map, for consumers/producers (repeatable; config: peers)")
+                        help="a sibling repository's map, for consumers/producers/unmatched (repeatable; config: peers)")
     gquery.add_argument("--json", action="store_true", help="emit JSON")
     gquery.add_argument("--depth", type=int, default=3, help="blast-radius depth")
     gquery.add_argument("--strict", action="store_true", help="resolved-only (no candidate matches)")
@@ -337,21 +339,28 @@ def cmd_graph(args: argparse.Namespace) -> int:
         if sub == "stats":
             _emit_graph(store.stats(), args)
             return 0
-        if sub == "query" and args.kind in ("consumers", "producers"):
-            from .impact import render_wire
-            from .wirelink import close_peers, lookup
+        if sub == "query" and args.arg is None and args.kind != "unmatched":
+            raise ValueError(f"graph query {args.kind} needs a symbol, path or text")
+        if sub == "query" and args.kind in ("consumers", "producers", "unmatched"):
+            from .impact import render_unmatched, render_wire
+            from .wirelink import close_peers, lookup, unmatched
 
             peers = _open_peers(args, cfg, repo_root)
             if not peers:
                 raise ValueError(f"graph query {args.kind} needs a sibling map: --peer NAME=PATH or peers in the config")
             try:
-                result = lookup(store, peers, args.arg, args.kind)
+                if args.kind == "unmatched":
+                    result = unmatched(store, peers, args.arg or "")
+                else:
+                    result = lookup(store, peers, args.arg, args.kind)
             finally:
                 close_peers(peers)
             if getattr(args, "json", False):
                 import json as _json
 
                 print(_json.dumps(result, indent=2))
+            elif args.kind == "unmatched":
+                print(render_unmatched(result))
             else:
                 print(render_wire(result) or f"no {args.kind} of {args.arg} in the peers' maps")
             return 0
@@ -622,15 +631,13 @@ def _hook_store(root: Path):
     """The repo's graph, refreshed, or None when Skyhook has not built one here.
     A hook must stay fast, so it never builds a graph from scratch."""
     from .graphstore import GraphStore
-    from .workspace import exclude_output_dir, refresh_graph
+    from .workspace import exclude_output_dir, graph_is_current, refresh_graph
 
     cfg = load_config(root, None)
     out_dir = output_dir(root, cfg.output_dir, None)
     exclude_output_dir(root, cfg, out_dir)
     db_path = out_dir / "graph.db"
-    from .graphstore import SCHEMA_VERSION, graph_db_version
-
-    if not db_path.exists() or graph_db_version(db_path) != str(SCHEMA_VERSION):
+    if not graph_is_current(db_path, cfg):
         return None
     refresh_graph(root, cfg, db_path)
     return GraphStore(str(db_path), read_only=True)
@@ -639,12 +646,12 @@ def _hook_store(root: Path):
 def _hook_graph(root: Path):
     """``(graph, map)`` for the prompt hook, or None. With no graph yet, start
     building one in the background so the next prompt has it, and add nothing now."""
-    from .graphstore import SCHEMA_VERSION, graph_db_version
+    from .workspace import graph_is_current
 
     cfg = load_config(root, None)
     out_dir = output_dir(root, cfg.output_dir, None)
     db_path = out_dir / "graph.db"
-    if not db_path.exists() or graph_db_version(db_path) != str(SCHEMA_VERSION):
+    if not graph_is_current(db_path, cfg):
         try:
             subprocess.Popen(
                 [sys.executable, "-m", "skyhook", "graph", "stats", "--repo", str(root)],

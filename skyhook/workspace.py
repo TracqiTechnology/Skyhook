@@ -23,9 +23,9 @@ from typing import Any, Dict, Optional, Tuple
 
 from .artifacts import load_existing_map, output_dir as resolve_output_dir
 from .config import SkyhookConfig, load_config
-from .graphstore import SCHEMA_VERSION, GraphStore, build_graph, graph_db_version
+from .graphstore import SCHEMA_VERSION, GraphStore, build_graph, graph_db_meta, graph_db_version
 from .resolve import resolve_calls
-from .scanner import scan_file, scan_repo, source_file_stats, source_hash
+from .scanner import scan_file, scan_repo, source_file_stats, source_hash, topics_key
 from .schema import validate_map
 
 
@@ -120,16 +120,24 @@ def exclude_output_dir(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> No
         cfg.scan.exclude.append(rel)
 
 
+def graph_is_current(db_path: Path, cfg: SkyhookConfig) -> bool:
+    """Whether ``db_path`` holds a graph this Skyhook reads, its topics extracted
+    under ``cfg``'s ``wire.topics``: one a refresh can keep up to date."""
+    return (db_path.exists() and graph_db_version(db_path) == str(SCHEMA_VERSION)
+            and graph_db_meta(db_path, "topicsConfig") in (None, topics_key(cfg)))
+
+
 def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> Tuple[Path, bool]:
     """Return ``(graph.db path, whether its content changed)``.
 
-    A missing or outdated-schema database is built from a full scan. This is
+    A missing or outdated-schema database, or one whose topics were read under
+    another ``wire.topics``, is built from a full scan. This is
     transient: db only (no graph.json commit-artifact), and if we create the output
     directory ourselves we gitignore the whole thing so the tree stays clean. An
     existing database is brought up to date with :func:`refresh_graph`.
     """
     db_path = out_dir / "graph.db"
-    if db_path.exists() and graph_db_version(db_path) == str(SCHEMA_VERSION):
+    if graph_is_current(db_path, cfg):
         return db_path, refresh_graph(repo_root, cfg, db_path)
     fresh = not out_dir.exists()
     out_dir.mkdir(parents=True, exist_ok=True)
