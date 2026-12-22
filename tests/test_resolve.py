@@ -219,5 +219,135 @@ class KotlinResolveTests(unittest.TestCase):
             store.close()
 
 
+class NameGuessScopeTests(unittest.TestCase):
+    """The rungs that bind by name alone keep a call within reach: production
+    code does not call into a test file, and a TypeScript call does not land in
+    a Python function that happens to share its name. ``global`` still needs
+    the name to be unique across the whole repo."""
+
+    @unittest.skipUnless(_has("Python"), "python grammar not installed")
+    def test_production_call_does_not_bind_to_a_test_helper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            for folder in ("billing", "tests"):
+                (root / folder).mkdir()
+            # `name.strip()` is str.strip; the only repo function named strip is a test helper.
+            (root / "billing" / "invoice.py").write_text(
+                "def invoice_label(name):\n    return name.strip()\n"
+            )
+            (root / "tests" / "fakes.py").write_text("def strip(text):\n    return text\n")
+            store = _build(root)
+            res = resolve_calls(store)
+            rows = _resolution_of(store, "strip", "billing/invoice.py")
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]["target_path"])
+            self.assertEqual(res["ambiguous"], 0)
+            store.close()
+
+    @unittest.skipUnless(_has("Python") and _has("TypeScript"), "python or typescript grammar not installed")
+    def test_a_namesake_in_another_language_still_keeps_a_common_name_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            (root / "web").mkdir()
+            (root / "tools").mkdir()
+            # `parts.push` is Array.prototype.push. Leaving the Python namesake out of
+            # the count would make web/sse.ts's push unique and bind it there.
+            (root / "web" / "row.ts").write_text(
+                "export function rowLabel(status: string) {\n  const parts: string[] = [];\n"
+                "  parts.push(status);\n  return parts.join(\" \");\n}\n"
+            )
+            (root / "web" / "sse.ts").write_text("export function push(event: string) {\n  return event;\n}\n")
+            (root / "tools" / "queue.py").write_text("def push(item):\n    return item\n")
+            store = _build(root)
+            resolve_calls(store)
+            rows = _resolution_of(store, "push", "web/row.ts")
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]["target_path"])
+            store.close()
+
+    @unittest.skipUnless(_has("Python"), "python grammar not installed")
+    def test_a_test_call_still_sees_test_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            for folder in ("money", "tests"):
+                (root / folder).mkdir()
+            (root / "money" / "rounding.py").write_text(
+                "def round_cents(amount):\n    return round(amount, 2)\n"
+            )
+            (root / "tests" / "fakes.py").write_text("def round_cents(amount):\n    return 0\n")
+            (root / "tests" / "test_invoice.py").write_text(
+                "def test_total():\n    assert round_cents(1.234) == 1.23\n"
+            )
+            store = _build(root)
+            resolve_calls(store)
+            rows = _resolution_of(store, "round_cents", "tests/test_invoice.py")
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]["resolution"])  # two candidates: stays ambiguous
+            store.close()
+
+    @unittest.skipUnless(_has("Python") and _has("TypeScript"), "python or typescript grammar not installed")
+    def test_global_match_stays_in_the_callers_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            (root / "web").mkdir()
+            (root / "tools").mkdir()
+            (root / "web" / "report.ts").write_text(
+                "export function showReport(rows: number[]) {\n  return render(rows);\n}\n"
+            )
+            (root / "tools" / "render.py").write_text("def render(rows):\n    return rows\n")
+            store = _build(root)
+            resolve_calls(store)
+            rows = _resolution_of(store, "render", "web/report.ts")
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]["target_path"])  # not tools/render.py
+            store.close()
+
+    @unittest.skipUnless(_has("JavaScript") and _has("TypeScript"), "javascript or typescript grammar not installed")
+    def test_typescript_and_javascript_share_a_family(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            (root / "web").mkdir()
+            (root / "web" / "report.ts").write_text(
+                "export function showReport(day: Date) {\n  return formatDay(day);\n}\n"
+            )
+            (root / "web" / "dates.js").write_text(
+                "export function formatDay(day) {\n  return day.toISOString();\n}\n"
+            )
+            store = _build(root)
+            resolve_calls(store)
+            rows = _resolution_of(store, "formatDay", "web/report.ts")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["target_path"], "web/dates.js")
+            store.close()
+
+    @unittest.skipUnless(_has("Kotlin"), "kotlin grammar not installed")
+    def test_same_package_skips_a_test_double_in_that_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            main = root / "src" / "main" / "kotlin" / "com" / "acme"
+            test = root / "src" / "test" / "kotlin" / "com" / "acme"
+            main.mkdir(parents=True)
+            test.mkdir(parents=True)
+            (main / "Billing.kt").write_text(
+                "package com.acme\n\nfun invoiceTotal(cents: Int): Int = roundCents(cents)\n"
+            )
+            (main / "Money.kt").write_text("package com.acme\n\nfun roundCents(cents: Int): Int = cents\n")
+            # Kotlin tests share the package of the code they test.
+            (test / "MoneyFakes.kt").write_text("package com.acme\n\nfun roundCents(cents: Int): Int = 0\n")
+            store = _build(root)
+            resolve_calls(store)
+            rows = _resolution_of(store, "roundCents", "src/main/kotlin/com/acme/Billing.kt")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["resolution"], "same_package")
+            self.assertEqual(rows[0]["target_path"], "src/main/kotlin/com/acme/Money.kt")
+            store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

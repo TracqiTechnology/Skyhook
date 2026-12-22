@@ -22,7 +22,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")

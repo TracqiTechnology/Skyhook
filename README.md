@@ -79,8 +79,9 @@ in a signature, property or supertype are `ref` edges, as is an object or
 Elixir module used through its members. React components are symbols, and
 using one as JSX is an edge. Calls resolve through a
 staged ladder (same file, qualifier (`Foo.bar()` resolves to `bar` inside
-`Foo`), imports, same package, then a repo-wide name match as the last resort)
-and every edge carries its `resolution` grade, so consumers can tell a
+`Foo`), imports, same package, then a repo-wide name match as the last resort;
+production code never binds by name into a test file, and a name match never
+crosses language families) and every edge carries its `resolution` grade, so consumers can tell a
 scope-resolved binding from a heuristic guess instead of treating everything as
 approximate. The graph is what lets `skyhook route` embed call chains and blast
 radius so agents stop guessing about what a change touches.
