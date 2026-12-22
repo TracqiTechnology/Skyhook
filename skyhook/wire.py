@@ -18,8 +18,8 @@ from typing import Callable, List, Optional
 MARK_START = "skyhook:start"
 MARK_END = "skyhook:end"
 
-# Agent-facing protocol for clients that reach Skyhook through MCP (Codex, Cursor,
-# and Claude Code with --mcp). Short: it is in the agent's context on every turn.
+# Agent-facing protocol for clients that reach Skyhook through MCP (Cursor, and
+# Claude Code or Codex with --mcp). Short: it is in the agent's context on every turn.
 PROTOCOL = (
     "Skyhook indexes this repository's code. For a coding task, call the `route` tool before "
     "grepping: it names the file:lines and functions where the task's words appear in the code, "
@@ -27,8 +27,8 @@ PROTOCOL = (
     "`impact` to see the callers and tests it reaches; `callers_of` lists who calls a symbol."
 )
 
-# Claude Code with hooks: the route arrives with the prompt and impact runs at the stop,
-# so the protocol only says what those are and how to ask again.
+# Claude Code and Codex with hooks: the route arrives with the prompt and impact runs at
+# the stop, so the protocol only says what those are and how to ask again.
 HOOK_PROTOCOL = (
     "Skyhook indexes this repository's code. A coding request may arrive with a \"Skyhook route\" "
     "block: the file:lines and functions where the request's words appear in the code, the tests "
@@ -126,7 +126,8 @@ STOP_HOOK_COMMAND = "skyhook hook stop"
 
 def merge_claude_hook(path: Path, event: str = "Stop", command: str = STOP_HOOK_COMMAND) -> str:
     """Add ``command`` as a ``hooks.<event>`` command hook in a Claude Code
-    settings file, keeping every other setting and hook. Idempotent.
+    settings file or a Codex ``hooks.json`` (both keep hooks in the same shape),
+    keeping every other setting and hook. Idempotent.
     Returns ``created`` | ``updated`` | ``unchanged``."""
     existing_text = path.read_text(encoding="utf-8") if path.exists() else ""
     data: dict = {}
@@ -214,8 +215,9 @@ def build_plan(
     codex_config: Optional[Path] = None,
     mcp: bool = False,
 ) -> List[Action]:
-    """The writes ``skyhook wire`` makes. Claude Code gets hooks (route with the
-    prompt, impact at the stop) and, with ``mcp``, the MCP server too."""
+    """The writes ``skyhook wire`` makes. Claude Code and Codex get hooks (route
+    with the prompt, impact at the stop) and, with ``mcp``, the MCP server too.
+    Only Codex's MCP registration is global (``~/.codex/config.toml``)."""
     home = home or Path.home()
     codex_config = codex_config or (home / ".codex" / "config.toml")
     repo_root = Path(repo_root).resolve()
@@ -248,11 +250,18 @@ def build_plan(
                               lambda p=rule: _write_own_file(p, _cursor_rule_body())))
 
     if "codex" in agents:
-        actions.append(Action("codex", f"register mcp_servers.skyhook-{slug}", str(codex_config),
-                              lambda: upsert_marked_block(codex_config, _codex_block(repo_root, slug), "toml", tag=slug),
-                              global_=True))
+        if mcp:
+            actions.append(Action("codex", f"register mcp_servers.skyhook-{slug}", str(codex_config),
+                                  lambda: upsert_marked_block(codex_config, _codex_block(repo_root, slug), "toml", tag=slug),
+                                  global_=True))
         agents_md = repo_root / "AGENTS.md"
-        actions.append(Action("codex", "query-first protocol", str(agents_md),
-                              lambda p=agents_md: upsert_marked_block(p, PROTOCOL, "md")))
+        protocol = PROTOCOL if mcp else HOOK_PROTOCOL
+        actions.append(Action("codex", "Skyhook protocol", str(agents_md),
+                              lambda p=agents_md, text=protocol: upsert_marked_block(p, text, "md")))
+        hooks = repo_root / ".codex" / "hooks.json"
+        actions.append(Action("codex", "route added to coding prompts (UserPromptSubmit hook)", str(hooks),
+                              lambda p=hooks: merge_claude_hook(p, "UserPromptSubmit", PROMPT_HOOK_COMMAND)))
+        actions.append(Action("codex", "impact check when the agent stops (Stop hook)", str(hooks),
+                              lambda p=hooks: merge_claude_hook(p)))
 
     return actions

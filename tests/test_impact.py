@@ -99,6 +99,25 @@ def _timed_calls(root: Path, calls) -> str:
     return str(path)
 
 
+def _codex_rollout(root: Path, calls) -> str:
+    """A Codex rollout of ``(response item, finished_at)`` tool calls, each answered
+    by its output at ``finished_at`` (epoch seconds)."""
+    lines = [{"timestamp": "2026-12-16T20:42:07.000Z", "type": "session_meta", "payload": {"cwd": str(root)}}]
+    for n, (item, finished_at) in enumerate(calls, 1):
+        stamp = datetime.fromtimestamp(finished_at, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        lines.append({"timestamp": stamp, "type": "response_item", "payload": {**item, "call_id": f"call_{n}"}})
+        lines.append({"timestamp": stamp, "type": "response_item", "payload": {
+            "type": item["type"] + "_output", "call_id": f"call_{n}", "output": [{"type": "input_text", "text": "ok"}]}})
+    path = root / "rollout.jsonl"
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def _codex_exec(js: str) -> dict:
+    """A code-mode ``exec`` call: JavaScript that calls Codex's tools."""
+    return {"type": "custom_tool_call", "name": "exec", "input": js}
+
+
 @unittest.skipUnless(_has_python(), "python grammar not installed")
 class ImpactTests(unittest.TestCase):
     def setUp(self):
@@ -204,11 +223,158 @@ class ImpactTests(unittest.TestCase):
             self.assertEqual(main(["hook", "stop"]), 0)
         self.assertEqual(json.loads(out.getvalue())["decision"], "block")
 
+    def test_codex_a_test_run_after_the_edit_passes(self):
+        self._edited_at(1_700_000_000)
+        rollout = _codex_rollout(self.root, [
+            (_codex_exec('text(await tools.exec_command({cmd:"python3 -m pytest tests/test_pipeline_flow.py", '
+                         'yield_time_ms: 30000}))'), 1_700_000_060),
+        ])
+        self.assertIsNone(stop_hook({"cwd": str(self.root), "transcript_path": rollout, "stop_hook_active": False},
+                                    _hook_store))
+
+    def test_codex_no_test_run_blocks(self):
+        rollout = _codex_rollout(self.root, [(_codex_exec('text(await tools.exec_command({cmd:"git diff"}))'), 1_700_000_060)])
+        decision = stop_hook({"cwd": str(self.root), "transcript_path": rollout, "stop_hook_active": False}, _hook_store)
+        self.assertEqual(decision["decision"], "block")
+        self.assertIn("tests/test_pipeline_flow.py", decision["reason"])
+
+    def test_codex_a_patch_after_the_test_run_blocks(self):
+        self._edited_at(1_700_000_090)
+        rollout = _codex_rollout(self.root, [
+            (_codex_exec('text(await tools.exec_command({cmd:"python3 -m pytest tests/test_pipeline_flow.py"}))'), 1_700_000_000),
+            (_codex_exec("text(await tools.apply_patch(`*** Begin Patch\n*** Update File: src/gate/rules.py\n@@\n"
+                         "-    return 3\n+    return 5\n*** End Patch`))"), 1_700_000_090),
+        ])
+        decision = stop_hook({"cwd": str(self.root), "transcript_path": rollout}, _hook_store)
+        self.assertEqual(decision["decision"], "block")
+        self.assertIn("after your last test run", decision["reason"])
+
+    def test_codex_exec_command_function_call_counts(self):
+        # Codex outside code mode calls exec_command directly, with JSON arguments.
+        self._edited_at(1_700_000_000)
+        rollout = _codex_rollout(self.root, [({
+            "type": "function_call", "name": "exec_command",
+            "arguments": json.dumps({"cmd": "python3 -m pytest tests/test_pipeline_flow.py", "yield_time_ms": 10000}),
+        }, 1_700_000_060)])
+        self.assertIsNone(stop_hook({"cwd": str(self.root), "transcript_path": rollout}, _hook_store))
+
+    def test_codex_commands_are_unescaped_and_patches_are_edits(self):
+        from skyhook.impact import _runs_test, _test_runs
+
+        rollout = _codex_rollout(self.root, [
+            (_codex_exec('const r = await tools.exec_command({cmd:"set -eu\\npython3 -m pytest tests/test_pipeline_flow.py"});\ntext(r)'),
+             1_700_000_000),
+            (_codex_exec("text(await tools.exec_command({workdir: \"/repo\", cmd:`cd ${dir}\nmix test test/gate_test.exs`}))"),
+             1_700_000_010),
+            ({"type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"}, 1_700_000_020),
+        ])
+        runs, last_edit = _test_runs(rollout)
+        commands = [command for _when, command, _order in sorted(runs, key=lambda run: run[2])]
+        self.assertEqual(commands, ["set -eu\npython3 -m pytest tests/test_pipeline_flow.py",
+                                    "cd ${dir}\nmix test test/gate_test.exs"])
+        self.assertEqual([when for when, _command, _order in sorted(runs, key=lambda run: run[2])],
+                         [1_700_000_000, 1_700_000_010])
+        self.assertTrue(_runs_test(commands[0], "tests/test_pipeline_flow.py", self.root))
+        self.assertEqual(last_edit, 2)
+
+    def test_codex_shell_run_through_a_helper_the_agent_wrote(self):
+        # Code mode can wrap exec_command in its own helper, so the shell text is a
+        # literal passed to it rather than a `cmd`.
+        from skyhook.impact import _test_runs
+
+        rollout = _codex_rollout(self.root, [
+            (_codex_exec("// don't print the env\nawait eval(load('run'))(`cd \"$A\"; cat > tests/test_gate.py <<'PY'\n"
+                         "def test_gate():\n    assert True\nPY`)"), 1_700_000_000),
+            (_codex_exec("await eval(load('run'))(`cd \"$A\"; \"$py\" -W error -m pytest tests/test_gate.py`)"),
+             1_700_000_010),
+        ])
+        runs, last_edit = _test_runs(rollout)
+        self.assertEqual([command for _when, command, _order in runs], ['cd "$A"; "$py" -W error -m pytest tests/test_gate.py'])
+        self.assertEqual(last_edit, 0)
+
+    def test_codex_a_patch_that_mentions_a_runner_is_not_a_test_run(self):
+        self._edited_at(1_700_000_000)
+        rollout = _codex_rollout(self.root, [
+            (_codex_exec("text(await tools.apply_patch(`*** Begin Patch\n*** Update File: README.md\n"
+                         "+Run pytest before pushing.\n*** End Patch`))"), 1_700_000_000),
+        ])
+        decision = stop_hook({"cwd": str(self.root), "transcript_path": rollout}, _hook_store)
+        self.assertEqual(decision["decision"], "block")
+
+    def test_claude_results_answered_on_one_line_are_all_timed(self):
+        from skyhook.impact import _test_runs
+
+        path = self.root / "batched.jsonl"
+        path.write_text("\n".join(json.dumps(line) for line in [
+            {"type": "assistant", "timestamp": "2026-12-16T20:00:00Z", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_a", "name": "Bash", "input": {"command": "ls"}},
+                {"type": "tool_use", "id": "toolu_b", "name": "Bash", "input": {"command": "python3 -m pytest tests"}}]}},
+            {"type": "user", "timestamp": "2026-12-16T20:01:00Z", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_a", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "toolu_b", "content": "ok"}]}},
+        ]) + "\n", encoding="utf-8")
+        runs, _last_edit = _test_runs(str(path))
+        self.assertEqual([(when, command) for when, command, _order in runs],
+                         [(datetime(2026, 12, 16, 20, 1, tzinfo=timezone.utc).timestamp(), "python3 -m pytest tests")])
+
+    def test_python_named_by_a_variable_still_runs_tests(self):
+        from skyhook.impact import _runs_test, _test_runs
+
+        for command in ('"$py" -W error -m unittest -v tests.test_pipeline_flow',
+                        '.venv/bin/python3.12 -m pytest tests/test_pipeline_flow.py'):
+            runs, _last_edit = _test_runs(_transcript(self.root, commands=[command]))
+            self.assertEqual([found for _when, found, _order in runs], [command])
+            self.assertTrue(_runs_test(command, "tests/test_pipeline_flow.py", self.root), command)
+        self.assertFalse(_runs_test('"$py" -m unittest -v tests.test_other', "tests/test_pipeline_flow.py", self.root))
+
     def test_hook_never_fails_the_session(self):
         out = io.StringIO()
         with patch("sys.stdin", io.StringIO("not json")), redirect_stdout(out):
             self.assertEqual(main(["hook", "stop"]), 0)
         self.assertEqual(out.getvalue(), "")
+
+
+class CodexJavaScriptTests(unittest.TestCase):
+    """The shell commands Skyhook reads out of a code-mode ``exec`` call."""
+
+    def test_a_runner_named_in_a_patch_a_plan_or_a_message_is_not_a_command(self):
+        from skyhook.impact import _js_commands
+
+        for js in (
+            "text(await tools.apply_patch(`*** Begin Patch\n*** Update File: README.md\n+Run pytest first.\n*** End Patch`))",
+            'await tools.update_plan({plan: [{step: "Run pytest", status: "pending"}]})',
+            'await tools.spawn_agent({message: "then run mix test"})',
+        ):
+            self.assertEqual(_js_commands(js), [], js)
+
+    def test_a_command_held_in_a_variable_is_still_found(self):
+        from skyhook.impact import _js_commands
+
+        cases = {
+            'const jobs = [["final-unit", "npm test"]];\n'
+            'await Promise.all(jobs.map(([name, cmd]) => tools.exec_command({cmd: `${cmd} > ../../${name}.log 2>&1`})))':
+                "npm test",
+            'const c = "pytest -q"; await tools.exec_command({cmd: c}); await tools.exec_command({cmd: "git status"})':
+                "pytest -q",
+        }
+        for js, command in cases.items():
+            self.assertIn(command, _js_commands(js), js)
+
+    def test_cmd_in_a_comment_or_a_string_is_not_a_command(self):
+        from skyhook.impact import _js_commands
+
+        self.assertEqual(_js_commands('// cmd: "pytest"\nawait tools.exec_command({cmd: "ls"})'), ["ls"])
+        self.assertEqual(_js_commands('/* run it as\n{cmd: "pytest"} */ await tools.exec_command({cmd: "ls"})'), ["ls"])
+        self.assertEqual(_js_commands(
+            'await tools.apply_patch(`*** Begin Patch\n+run({cmd: "pytest"})\n*** End Patch`);\n'
+            'await tools.exec_command({cmd: "ls"})'), ["ls"])
+
+    def test_a_quote_in_a_regex_literal_does_not_end_the_scan(self):
+        from skyhook.impact import _js_commands
+
+        self.assertEqual(_js_commands('const s = x.replace(/\'/g, ""); await run("mix test")'), ["mix test"])
+        self.assertEqual(_js_commands('const s = x.replace(/[/\']/g, ""); await run("mix test")'), ["mix test"])
+        self.assertEqual(_js_commands('const half = total / 2; await run("mix test"); const third = total / 3'), ["mix test"])
 
 
 @unittest.skipUnless(_has_python(), "python grammar not installed")

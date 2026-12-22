@@ -158,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
     wire.add_argument("--yes", action="store_true", help="apply without confirmation")
     wire.add_argument("--dry-run", action="store_true", help="preview changes, write nothing")
     wire.add_argument("--mcp", action="store_true",
-                      help="Claude Code: also register the MCP server (hooks alone are the default)")
+                      help="Claude Code and Codex: also register the MCP server (hooks alone are the default)")
     return parser
 
 
@@ -249,6 +249,9 @@ def cmd_wire(args: argparse.Namespace) -> int:
         status = action.run()
         print(f"  {action.agent:7} {action.target} [{status}]")
     print("Done. Restart your agent session so it picks up the new config.")
+    if "codex" in agents:
+        print("Codex runs a new hook only after you approve it: open /hooks in Codex and trust "
+              "Skyhook's two hooks (Codex also asks you to trust this folder first).")
     return 0
 
 

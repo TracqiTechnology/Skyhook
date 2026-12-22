@@ -147,6 +147,23 @@ class PromptHookTests(unittest.TestCase):
         self.assertIn("tests/test_pipeline_flow.py", context)
         self.assertLess(len(context), 1200)
 
+    def test_codex_payload_gets_output_codex_accepts(self):
+        # Codex sends these fields to a UserPromptSubmit hook and rejects output
+        # with keys outside its schema (additionalProperties: false).
+        from unittest.mock import patch
+
+        payload = {"cwd": str(self.root), "prompt": TASK, "hook_event_name": "UserPromptSubmit",
+                   "model": "gpt-5.5-codex", "permission_mode": "default", "session_id": "019b-session",
+                   "transcript_path": None, "turn_id": "019b-turn"}
+        out = io.StringIO()
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))), redirect_stdout(out):
+            self.assertEqual(main(["hook", "prompt"]), 0)
+        decision = json.loads(out.getvalue())
+        self.assertLessEqual(set(decision), {"continue", "decision", "hookSpecificOutput", "reason", "stopReason",
+                                             "suppressOutput", "systemMessage"})
+        self.assertLessEqual(set(decision["hookSpecificOutput"]), {"hookEventName", "additionalContext"})
+        self.assertIn("1. src/gate/rules.py:", decision["hookSpecificOutput"]["additionalContext"])
+
     def test_a_follow_up_or_a_command_gets_nothing(self):
         self.assertEqual(self._hook("yes, go ahead"), "")
         self.assertEqual(self._hook("/review " + TASK), "")

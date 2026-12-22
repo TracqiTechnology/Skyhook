@@ -123,8 +123,8 @@ route pack and structural queries instead of grep-exploring the repo.
 
 Done means `.skyhook/INDEX.md` exists, `skyhook check` passes, `skyhook route
 --task "<a real task for this repo>" --format brief` names files and lines that
-exist, and `skyhook wire --dry-run` lists the hooks (Claude Code) or the MCP
-server (Codex, Cursor) it will install.
+exist, and `skyhook wire --dry-run` lists the hooks (Claude Code, Codex) or the
+MCP server (Cursor) it will install.
 
 Work from the README at https://github.com/TracqiTechnology/Skyhook and `skyhook --help`:
 
@@ -136,8 +136,9 @@ Work from the README at https://github.com/TracqiTechnology/Skyhook and `skyhook
 3. In a monorepo, add include/exclude entries to `.skyhook/config.yaml` so the
    scan stays focused, then rerun `skyhook init`.
 4. Run `skyhook wire --dry-run`, show the user what it would change, then run
-   `skyhook wire`. Claude Code gets a prompt hook and a Stop hook. For an MCP
-   entry (Codex, Cursor, or Claude Code with `--mcp`), keep `alwaysLoad: true`:
+   `skyhook wire`. Claude Code and Codex get a prompt hook and a Stop hook;
+   in Codex, open `/hooks` and trust them, or Codex skips them. For an MCP
+   entry (Cursor, or Claude Code with `--mcp`), keep `alwaysLoad: true`:
    without it the server connects after the session starts and the tools never
    appear.
 5. Verify with observable state: `skyhook check` exits 0, `skyhook route`
@@ -147,7 +148,7 @@ Work from the README at https://github.com/TracqiTechnology/Skyhook and `skyhook
 Constraints: do not commit `.skyhook/` unless the repository already commits
 generated artifacts or the user asks for it. Do not send source to a model
 provider without approval. Flag any write outside the repository before making
-it (the Codex wire entry lands in the global ~/.codex/config.toml). Finish
+it (`skyhook wire --mcp` for Codex writes the global ~/.codex/config.toml). Finish
 with a short summary of what was installed, what wire changed, and the
 verification output.
 ```
@@ -205,7 +206,7 @@ After this, point agents at `.skyhook/INDEX.md` first. For task-specific work, u
 ## Wire It Into Your Agent
 
 An agent told to call a tool first calls it, then greps anyway, and never asks
-who calls the code it changed. So for Claude Code, `skyhook wire` does not rely
+who calls the code it changed. So for Claude Code and Codex, `skyhook wire` does not rely
 on the agent remembering. It installs two hooks:
 
 - **UserPromptSubmit** (`skyhook hook prompt`): a coding request arrives with a
@@ -219,9 +220,12 @@ on the agent remembering. It installs two hooks:
   after the last edit lets the stop through, unless a listed test mentions the
   function or constant that changed and that run did not include it.
 
-Codex and Cursor get the MCP server and a short protocol instead. Claude Code
-gets the MCP server too with `--mcp`. `wire` detects the agents, shows exactly
-what it will change, and asks before writing:
+Codex gets the same two hooks: it sends hooks the same payload and reads the
+same output, and the Stop hook reads Codex's rollout for the test runs and
+edits. Codex runs a new hook only after you trust it in `/hooks`. Cursor gets
+the MCP server and a short protocol instead. Claude Code and Codex get the MCP
+server too with `--mcp`. `wire` detects the agents, shows exactly what it will
+change, and asks before writing:
 
 ```sh
 skyhook wire                        # detect agents, confirm, write (project scope)
@@ -233,7 +237,7 @@ Writes are idempotent (re-run to update) and never touch content outside their o
 
 - **Claude Code**: the two hooks in `.claude/settings.json` (other settings and hooks are kept) + a marked block in `CLAUDE.md`. With `--mcp`, also `skyhook` in the repo's `.mcp.json` (with `alwaysLoad`). Nothing names a checkout path, so commit them and every clone and worktree shares them.
 - **Cursor**: `skyhook` in `.cursor/mcp.json` + a `.cursor/rules/skyhook.mdc` rule.
-- **Codex**: a per-repo `[mcp_servers.skyhook-<repo>]` in the global `~/.codex/config.toml` (the one global write, flagged before it happens) + a marked block in the repo's `AGENTS.md`.
+- **Codex**: the two hooks in the repo's `.codex/hooks.json` (other hooks are kept) + a marked block in the repo's `AGENTS.md`. With `--mcp`, also a per-repo `[mcp_servers.skyhook-<repo>]` in the global `~/.codex/config.toml` (the one global write, flagged before it happens).
 
 Restart your agent session afterward so it picks up the new config.
 

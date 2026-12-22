@@ -1,4 +1,5 @@
-"""Claude Code hooks: the route arrives with the prompt, the impact check runs at the stop.
+"""Agent hooks (Claude Code, Codex): the route arrives with the prompt, the impact check
+runs at the stop. Both agents send the same payload fields and read the same output.
 
 A tool the agent must remember to call costs its schema on every turn and a
 round trip when it is called, and the benchmark showed the agent then greps
