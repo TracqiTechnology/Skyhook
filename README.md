@@ -359,7 +359,7 @@ is exposed as `skyhook.model.resolve_provider(config, provider_override=None)`.
 
 ```sh
 $ skyhook --version
-skyhook 0.4.0 (graph schema 6)
+skyhook 0.5.0 (graph schema 8)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
