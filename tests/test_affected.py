@@ -478,6 +478,235 @@ class WebChanges(Case):
             find_base(shallow, "origin/main")
 
 
+class Renamed(Case):
+    """What a file imports under another name is still what it uses."""
+
+    def check(self, files, change, expected):
+        root = self.repo(files)
+        self.edit(root, *change)
+        self.assertEqual(sorted(self.picked(root)), expected)
+
+    def test_a_python_test_or_module_that_renames_an_import(self):
+        self.check({".gitignore": ".skyhook/\n", "pyproject.toml": "[tool.pytest.ini_options]\n", "shop/__init__.py": "",
+                    "shop/rates.py": "def rate():\n    return 1\n", "shop/cart.py": "from shop.rates import rate\n\n\ndef total():\n    return rate()\n",
+                    "shop/other.py": "def total():\n    return 5\n",
+                    "shop/bill.py": "from shop.cart import (\n    total as cart_total,\n)\n\n\ndef bill():\n    return cart_total()\n",
+                    "tests/test_cart.py": "from shop.cart import total as subject\n\n\ndef test_it():\n    assert subject() == 1\n",
+                    "tests/test_bill.py": "from shop.bill import bill\n\n\ndef test_it():\n    assert bill() == 1\n",
+                    "tests/test_module.py": "from shop import cart as c\n\n\ndef test_it():\n    assert c.total() == 1\n",
+                    "tests/test_rates.py": "from shop.rates import rate\n\n\ndef test_it():\n    assert rate() == 1\n",
+                    "tests/test_other.py": "from shop.other import total as subject\n\n\ndef test_it():\n    assert subject() == 5\n"},
+                   ("shop/rates.py", "return 1", "return 2"), ["test_bill", "test_cart", "test_module", "test_rates"])
+
+    def test_a_typescript_test_that_renames_an_import(self):
+        self.check({**{k: v for k, v in WEB.items() if not k.startswith("src/")},
+                    "src/rates.ts": "export function rate() {\n  return 1;\n}\n",
+                    "src/cart.ts": "import { rate } from './rates';\nexport function total() {\n  return rate();\n}\n",
+                    "src/other.ts": "export function total() {\n  return 5;\n}\n",
+                    "src/rates.test.ts": "import { rate } from './rates';\nit('r', () => { expect(rate()).toBe(1); });\n",
+                    "src/a.test.ts": "import { total as subject } from './cart';\nit('a', () => { expect(subject()).toBe(1); });\n",
+                    "src/b.test.ts": "import { total as subject } from './other';\nit('b', () => { expect(subject()).toBe(5); });\n"},
+                   ("src/rates.ts", "return 1", "return 2"), ["a", "rates"])
+
+
+class AlreadyTested(Case):
+    """`--tested`: a commit whose tests passed. Only what both the change and the difference from it reach is left."""
+
+    def passed(self, root, message="passed"):
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", message)
+        return git(root, "rev-parse", "HEAD").strip()
+
+    def land(self, root, change):
+        """Something else lands on main, and the work is brought up to date with it."""
+        git(root, "switch", "-q", "main")
+        change()
+        self.passed(root, "landed")
+        git(root, "switch", "-q", "work")
+        git(root, "merge", "-q", "--no-edit", "main")
+
+    def price(self, root, new="n + 1"):
+        self.edit(root, "src/price.ts", "return n", f"return {new}")
+
+    def test_what_landed_beside_the_change_repeats_nothing(self):
+        root = self.repo(WEB)
+        (root / "src/tree.test.ts").unlink()
+        self.passed(root)
+        git(root, "branch", "-f", "main")
+        self.price(root)
+        tested = self.passed(root)
+        self.land(root, lambda: self.edit(root, "src/menu.ts", "return 1", "return 2"))
+        self.assertEqual(list(self.picked(root)), ["price"])
+        self.assertEqual(self.picked(root, "--tested", tested), {})
+
+    def test_a_test_that_both_reach_runs_again(self):
+        root = self.repo(WEB)
+        self.price(root)
+        tested = self.passed(root)
+        self.land(root, lambda: self.edit(root, "src/menu.ts", "return 1", "return 2"))
+        self.assertEqual(self.picked(root, "--tested", tested), {"tree": "it reads the source tree"})
+
+    def test_a_second_push_runs_what_it_changed(self):
+        root = self.repo(WEB)
+        self.price(root)
+        tested = self.passed(root)
+        self.edit(root, "src/menu.ts", "return 1", "return 2")
+        self.assertEqual(sorted(self.picked(root)), ["menu", "price", "tree"])
+        self.assertEqual(sorted(self.picked(root, "--tested", tested)), ["menu", "tree"])
+
+    def test_the_same_tree_needs_nothing(self):
+        root = self.repo({**WEB, "tsconfig.json": "{}", "tools/run_test.go": "package tools\n", "tools/run.go": "package tools\n"})
+        self.price(root)
+        self.write(root, {"package-lock.json": "{}", "tools/run.go": "package tools\n\n"})
+        tested = self.passed(root)
+        git(root, "commit", "-q", "--allow-empty", "-m", "the same files")
+        report = self.report(root, "--tested", tested)
+        self.assertEqual((report["projects"], report["untested"], report["unknown"]), ([], [], []))
+        self.assertEqual(self.report(root, "--tested", tested + "^{tree}")["projects"], [], "a tree will do")
+
+    def test_one_side_that_needs_everything_leaves_what_the_other_reaches(self):
+        for change, landed in (("lock", "menu"), ("menu", "lock")):
+            root = self.repo(WEB)
+            edits = {"lock": lambda: self.write(root, {"package-lock.json": "{}"}), "menu": lambda: self.edit(root, "src/menu.ts", "return 1", "return 2")}
+            edits[change]()
+            tested = self.passed(root)
+            self.land(root, edits[landed])
+            [project] = self.affected(root, "--tested", tested)
+            self.assertEqual((project["scope"], project["test_commands"]),
+                             ("tests", [["npx", "vitest", "run", "src/menu.test.ts", "src/tree.test.ts"]]), change)
+
+    def test_both_needing_everything_is_everything(self):
+        root = self.repo(WEB)
+        self.write(root, {"package-lock.json": "{}"})
+        tested = self.passed(root)
+        self.land(root, lambda: self.write(root, {"Dockerfile": "FROM node:22\n", ".github/workflows/ci.yml": "run: npm test -- x\n"}))
+        [project] = self.affected(root, "--tested", tested)
+        self.assertEqual((project["scope"], project["test_commands"]), ("all", [["npx", "vitest", "run"]]))
+
+    def test_types_are_checked_again_only_when_both_changed_code(self):
+        for landed, build in (({"README.md": "x"}, None), ({"src/other.ts": "export const o = 1\n"}, [["npx", "tsc", "--noEmit"]])):
+            root = self.repo({**WEB, "tsconfig.json": "{}"})
+            self.price(root)
+            tested = self.passed(root)
+            self.land(root, lambda: self.write(root, landed))
+            self.assertEqual([p["build_commands"] for p in self.affected(root, "--tested", tested) if p["build_commands"]], [build] if build else [])
+
+    def test_a_commit_it_cannot_find_is_an_error(self):
+        root = self.repo(WEB)
+        self.price(root)
+        for args, said in ((["--tested", "nope"], "nope"), (["--tested", "HEAD", "--all"], "--all")):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main(["affected", "--repo", str(root), *args]), 2)
+            self.assertIn(said, err.getvalue())
+
+    def test_a_deleted_file_still_picks_the_tests_that_name_it(self):
+        root = self.repo(WEB)
+        self.write(root, {"src/docker.test.ts": "it('x', () => { read('Dockerfile'); read('compose.yml') })\n"})
+        (root / "Dockerfile").unlink()
+        tested = self.passed(root)
+        self.write(root, {"compose.yml": "services: {}\n"})
+        self.assertIn("docker", self.picked(root, "--tested", tested))
+
+    @unittest.skipUnless(grammars.get_language("Kotlin", ""), "needs the Kotlin grammar")
+    def test_only_the_modules_both_reach_are_built(self):
+        root = self.repo(GradleChanges.LAYERS)
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        tested = self.passed(root)
+        self.land(root, lambda: self.edit(root, "cli/src/main/kotlin/c/Main.kt", "1", "2"))
+        [project] = self.affected(root, "--tested", tested)
+        self.assertEqual((project["scope"], project["test_commands"]), ("none", []))
+        self.assertEqual(project["build_commands"], [["./gradlew", ":cli:testClasses", "--continue"]])
+
+    PYTHON = {".gitignore": ".skyhook/\n__pycache__/\n", "pyproject.toml": "[tool.pytest.ini_options]\n",
+              "shop/__init__.py": "", "shop/util.py": "def tidy(n):\n    return n\n",
+              "shop/rates.py": "def rate():\n    return 1\n\n\ndef main():\n    print(rate())\n",
+              "shop/fmt.py": "def fmt(n):\n    return str(n)\n", "shop/b.py": "def use(n):\n    return n\n",
+              "tests/test_use.py": "from shop.b import use\n\n\ndef test_use():\n    assert use(1) == 1\n",
+              "tests/test_fmt.py": "from shop.fmt import fmt\nfrom shop.util import tidy\n\n\ndef test_fmt():\n    assert fmt(tidy(1)) == '1'\n",
+              "tests/test_cli.py": "import subprocess, sys\n\n\ndef test_cli():\n    subprocess.run([sys.executable, '-m', 'shop.' + 'rat' + 'es'], check=True)\n",
+              "tests/test_plain.py": "def test_plain():\n    assert True\n"}
+
+    def test_undoing_what_the_change_still_calls_runs_the_callers_test(self):
+        """The map has no edge to a function that is gone, so its name has to lead to who still calls it."""
+        root = self.repo(self.PYTHON)
+        self.edit(root, "shop/util.py", "def tidy", "def helper(n):\n    return n\n\n\ndef tidy")
+        self.edit(root, "shop/b.py", "def use(n):\n    return n", "from shop.util import helper\n\n\ndef use(n):\n    return helper(n)")
+        tested = self.passed(root)
+        self.edit(root, "shop/util.py", "def helper(n):\n    return n\n\n\n", "")
+        self.assertIn("test_use", self.picked(root, "--tested", tested))
+        self.assertIn("test_use", self.picked(root, "--base", "HEAD"), "whatever it is compared with")
+
+    def test_code_no_test_is_known_to_reach_is_in_doubt_on_either_side(self):
+        """`test_cli` runs `rates` in another process, which the map doesn't show."""
+        root = self.repo(self.PYTHON)
+        self.edit(root, "shop/rates.py", "print(rate())", "print(rate() + 1)")
+        self.assertEqual(len(self.picked(root)), 4)
+        tested = self.passed(root)
+        both = lambda: (self.edit(root, "shop/rates.py", "return 1", "return None"), self.edit(root, "shop/fmt.py", "str(n)", "f'{n}'"))
+        self.land(root, both)
+        self.assertEqual(len(self.picked(root, "--tested", tested)), 4)
+
+        root = self.repo(self.PYTHON)
+        self.edit(root, "shop/fmt.py", "str(n)", "f'{n}'")
+        tested = self.passed(root)
+        self.land(root, lambda: (self.edit(root, "shop/rates.py", "return 1", "return 2"), self.edit(root, "shop/b.py", "return n", "return n + 0")))
+        self.assertEqual(list(self.picked(root, "--tested", tested)), ["test_fmt"])
+
+    def test_without_a_parser_only_the_very_same_code_is_left_out(self):
+        """The map made without one lacks edges, which is no ground to leave out a test."""
+        root = self.repo(self.PYTHON)
+        self.edit(root, "shop/fmt.py", "str(n)", "str(n + 0)")
+        tested = self.passed(root)
+        self.assertEqual(self.picked(root, "--tested", tested), {})
+        self.edit(root, "shop/b.py", "return n", "return n + 0")
+        self.assertEqual(sorted(self.picked(root, "--tested", tested)), ["test_use"])
+        with patch("skyhook.grammars._ts", None):
+            self.assertEqual(self.picked(root, "--tested", tested), self.picked(root))
+
+        root = self.repo({**self.PYTHON, "shop/rates.py": "RATE = 1\n\n\ndef clean(n):\n    return n\n\n\ndef main():\n    print(RATE + 1)\n",
+                          "shop/api.py": "from shop.rates import clean\n\n\ndef wrap(n):\n    return clean(n)\n",
+                          "tests/test_wrap.py": "from shop.api import wrap\n\n\ndef test_wrap():\n    assert wrap(1) == 1\n"})
+        self.edit(root, "shop/rates.py", "RATE + 1", "RATE + 2")
+        self.edit(root, "pyproject.toml", "ini_options]", "ini_options]\naddopts = '-q'")
+        tested = self.passed(root)
+        self.land(root, lambda: self.edit(root, "shop/rates.py", "RATE = 1\n\n\ndef clean(n):\n    return n", "RATE = None\n\n\ndef clean(n):\n    return n + 0"))
+        picked = self.picked(root, "--tested", tested)
+        self.assertIn("test_wrap", picked)
+        self.assertIn("test_cli", picked)
+
+    def test_a_method_or_an_import_that_is_gone_runs_the_callers_test(self):
+        """The name is still there, on something else or somewhere else, so only the file says it changed."""
+        two = "class A:\n    def load(self):\n        return 1\n\n\nclass B:\n    def dump(self):\n        return 1\n"
+        for before, after, call in (
+                (two, two + "\n    def load(self):\n        return 2\n", "from shop.util import B\n\n\ndef use(n):\n    return B().load()"),
+                (two, "from shop.fmt import fmt\n\n\n" + two, "from shop import util\n\n\ndef use(n):\n    return util.fmt(n)")):
+            root = self.repo({**self.PYTHON, "shop/util.py": before, "shop/b.py": "def use(n):\n    return n\n",
+                              "tests/test_fmt.py": "from shop.util import A\nfrom shop.fmt import fmt\n\n\ndef test_fmt():\n    assert A().load() and fmt(1)\n"})
+            self.write(root, {"shop/util.py": after})
+            self.edit(root, "shop/b.py", "def use(n):\n    return n", call)
+            tested = self.passed(root)
+            self.write(root, {"shop/util.py": before})
+            self.assertIn("test_use", self.picked(root, "--tested", tested))
+
+    def test_a_doubt_ends_at_the_modules_the_other_side_does_not_touch(self):
+        root = self.repo({**GradleChanges.LAYERS, "cli/src/test/kotlin/c/MainTest.kt": "package c\n\nclass MainTest {\n    @Test\n    fun x() {}\n}\n"})
+        self.write(root, {"cli/src/main/resources/names.txt": "a\n"})
+        self.assertEqual(self.affected(root)[0]["scope"], "module")
+        tested = self.passed(root)
+        self.land(root, lambda: self.edit(root, "app/src/main/kotlin/ui/Screen.kt", "class Screen", "open class Screen"))
+        self.assertEqual(self.picked(root, "--tested", tested), {})
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        self.assertIn("MainTest", self.picked(root, "--tested", tested), "cli uses core")
+
+    def test_nothing_left_is_a_pass_and_says_so(self):
+        root = self.repo(WEB)
+        self.price(root)
+        tested = self.passed(root)
+        done = self.run_it(root, "--tested", tested)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Nothing to build or test", done.stdout)
+
+
 class Running(Case):
     def test_every_command_runs_and_the_first_failure_is_the_result(self):
         root = self.repo({"a/pyproject.toml": "", "a/test_a.py": "import unittest\nclass T(unittest.TestCase):\n    def test(self): self.fail()\n",
