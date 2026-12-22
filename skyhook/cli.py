@@ -6,7 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from .analysis import enrich_map
 from .artifacts import check_outputs, load_existing_map, output_dir, outputs_would_change, write_outputs, write_route
@@ -202,7 +202,6 @@ def cmd_init(args: argparse.Namespace) -> int:
         cfg,
         provider=getattr(args, "provider", None),
         max_files=getattr(args, "max_files", None),
-        previous=None,
         error_prefix="generated map",
     )
     if getattr(args, "dry_run", False):
@@ -831,13 +830,11 @@ def build_map(
     repo_root: Path,
     cfg: Any,
     provider: Optional[str] = None,
-    model: Optional[str] = None,
     max_files: Optional[int] = None,
-    previous: Optional[Mapping[str, Any]] = None,
     error_prefix: str = "generated map",
 ):
-    """The map and the scan it came from. ``provider``, ``model`` and ``previous`` belong to the
-    model provider Skyhook used to have, and tools built on it still pass them."""
+    """The map and the scan it came from. ``provider`` is what ``--provider`` said: Skyhook used to
+    have a model provider, and asking for one is an error rather than a different map."""
     if provider not in (None, "auto", "static", "none", "no-model"):
         raise ModelError(f"Skyhook no longer calls a model, so it has no provider {provider!r}. Leave out --provider.")
     if max_files:
