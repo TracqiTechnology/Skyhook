@@ -112,7 +112,7 @@ runs:
         if [ -n "$RECORD" ]; then
           folder=$(mktemp -d "$RUNNER_TEMP/affected.XXXXXX")
           if [ "$RUN" = true ]; then export NOT_PASSED=$folder/not-passed; else export EXPECT=$folder/expected.json; fi
-          echo "folder=$folder" >> "$GITHUB_OUTPUT"
+          printf 'folder=%s\nname=%s\n' "$folder" "${RECORD%% *}" >> "$GITHUB_OUTPUT"
         fi
         SKYHOOK=$SKYHOOK bash "$GITHUB_ACTION_PATH/affected.sh"
     # The next run of this pull request, its queue entry and the push that lands it compare with
@@ -145,7 +145,7 @@ runs:
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
-        name: ${{ steps.passed.outputs.record }}-expected
+        name: ${{ steps.affected.outputs.name }}-expected
         path: ${{ steps.affected.outputs.folder }}/expected.json
         overwrite: true
         retention-days: 1
