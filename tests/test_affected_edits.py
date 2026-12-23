@@ -1056,3 +1056,155 @@ class Missed(Edits):
         self.edit(root, "ci/plan.sh", "1", "2")
         report = self.report(root)
         self.assertEqual((self.scope(root), report["unknown"]), ({"test_scripts.py"}, []))
+
+
+class Walkers(Edits):
+    """Tests that go through files, as an architecture rule does."""
+
+    RULE = "package shop\n\nimport java.io.File\nimport org.junit.Test\n\nclass RuleTest {\n    @Test\n    fun rule() {\n        File(\"src/main\").walkTopDown().filter { %s }.forEach { check(it.exists()) }\n    }\n}\n"
+    TEMP = "package shop\n\nimport java.nio.file.Files\nimport org.junit.Test\n\nclass ExportTest {\n    @Test\n    fun export() {\n        val folder = Files.createTempDirectory(\"x\").toFile()\n        check(folder.listFiles()!!.isEmpty())\n    }\n}\n"
+
+    def after(self, files, path, old, new, base=GRADLE):
+        root = self.repo({**base, **files})
+        self.edit(root, path, old, new)
+        return {t["path"].rpartition("/")[2]: t["why"] for p in self.report(root)["projects"] for t in p["tests"]}
+
+    def test_a_folder_that_the_test_made_is_not_the_source_tree(self):
+        money = ("core/src/main/kotlin/shop/Money.kt", "return 1", "return 2")
+        found = self.after({"core/src/test/kotlin/shop/ExportTest.kt": self.TEMP, "core/src/test/kotlin/shop/RuleTest.kt": self.RULE % "it.isFile"}, *money)
+        self.assertNotIn("ExportTest.kt", found)
+        self.assertEqual(found.get("RuleTest.kt"), "it reads the source tree")
+        both = self.TEMP.replace("check(folder", 'File("src/main").walkTopDown()\n        check(folder')
+        self.assertIn("ExportTest.kt", self.after({"core/src/test/kotlin/shop/ExportTest.kt": both}, *money))
+        swift = "import XCTest\nfinal class CacheTests: XCTestCase {\n    func testIt() throws {\n        _ = try FileManager.default.contentsOfDirectory(atPath: %s)\n    }\n}\n"
+        cart = ("Shop/Cart.swift", "{ 1 }", "{ 2 }")
+        self.assertNotIn("CacheTests.swift", self.after({"ShopTests/CacheTests.swift": swift % "NSTemporaryDirectory()"}, *cart, base=XCODE))
+        self.assertIn("CacheTests.swift", self.after({"ShopTests/CacheTests.swift": swift % 'URL(fileURLWithPath: #filePath + "/../..").path'}, *cart, base=XCODE))
+        self.assertIn("CacheTests.swift", self.after({"ShopTests/CacheTests.swift": swift % "Repository.root"}, *cart, base=XCODE))
+
+    def test_one_that_names_file_endings_reads_no_other_data(self):
+        version = ("app/release-version.txt", "1.0", "1.1")
+        def rule(which):
+            return self.after({"app/release-version.txt": "1.0\n", "core/src/test/kotlin/shop/RuleTest.kt": self.RULE % which}, *version)
+        self.assertNotIn("RuleTest.kt", rule('it.extension == "kt"'))
+        self.assertNotIn("RuleTest.kt", rule('it.name.endsWith(".kt") || it.name.endsWith(".xml")'))
+        self.assertIn("RuleTest.kt", rule('it.extension in setOf("kt", "txt")'))
+        self.assertIn("RuleTest.kt", rule("it.isFile"))
+        self.assertIn("RuleTest.kt", rule('it.name != "Money.kt"'))
+        self.assertNotIn("RuleTest.kt", rule('matches(it, "src/**/*.kt")'))
+        # Any code may break such a rule, in whatever language.
+        self.assertIn("RuleTest.kt", self.after({"core/src/test/kotlin/shop/RuleTest.kt": self.RULE % 'it.extension == "java"'},
+                                                "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2"))
+
+    def test_a_device_has_no_source_tree(self):
+        test = "package shop\n\nimport androidx.test.ext.junit.runners.AndroidJUnit4\nimport org.junit.Test\n\nclass FilesTest {\n    @Test\n    fun lists() {\n        check(context.dir.listFiles() != null)\n    }\n}\n"
+        root = self.repo({**GRADLE, "app/src/androidTest/kotlin/shop/FilesTest.kt": test, "app/release-version.txt": "1.0\n"})
+        self.edit(root, "app/release-version.txt", "1.0", "1.1")
+        self.assertEqual([p for p in self.affected(root, "--tool", "android")], [])
+
+
+class SmallerThings(Edits):
+    def test_a_readme_beside_the_workflows_is_no_workflow(self):
+        root = self.repo({**SITE, ".github/workflows/ci.yml": WORKFLOW, ".github/workflows/README.md": "Runs npm test\n"})
+        self.edit(root, ".github/workflows/README.md", "Runs", "It runs")
+        self.assertEqual(self.scope(root), set())
+
+    def test_the_build_that_holds_a_gradle_build_s_plugins(self):
+        root = self.repo({**GRADLE, "build-logic/settings.gradle.kts": 'include(":convention")\n',
+                          "build-logic/convention/build.gradle.kts": 'plugins {\n    `kotlin-dsl`\n}\ngradlePlugin { plugins { register("a") { id = libs.plugins.shop.android.library.get().pluginId } } }\n',
+                          "build-logic/convention/src/main/kotlin/Rules.kt": "object Rules {\n    fun all() = 1\n}\n",
+                          "build-logic/convention/src/test/kotlin/RulesTest.kt": "import org.junit.Test\n\nclass RulesTest {\n    @Test\n    fun all() {\n        check(Rules.all() == 1)\n    }\n}\n"})
+        self.edit(root, "build-logic/convention/src/main/kotlin/Rules.kt", "= 1", "= 2")
+        [project] = [p for p in self.report(root)["projects"] if p["root"] == "build-logic"]
+        self.assertEqual(project["test_commands"], [["../gradlew", ":convention:test", "--continue"]])
+
+
+class Flavours(Edits):
+    """An Android module with product flavours has a task for each of them, and none for `debug` alone."""
+
+    SCRIPT = ('plugins { id("com.android.application") }\nandroid {\n    flavorDimensions += "server"\n    productFlavors {\n'
+              '        create("staging") { dimension = "server"; buildConfigField("String", "URL", "\\"https://x\\"") }\n'
+              '        create("live") {\n            dimension = "server"\n%s        }\n    }\n}\n')
+
+    def commands(self, script, more={}, path="app/src/main/kotlin/shop/Screen.kt", old="return 1", new="return 2"):
+        root = self.repo({**GRADLE, "app/build.gradle.kts": script, **self.APP, **more})
+        self.edit(root, path, old, new)
+        found = self.report(root, "--tool", "gradle", "--tool", "android")["projects"]
+        return [" ".join(argv) for p in found for argv in [*p["build_commands"], *p["test_commands"]]]
+
+    def words(self, *args, **more):
+        return {word for command in self.commands(*args, **more) for word in command.split() if word.startswith(":app:")}
+
+    APP = {
+        "app/src/main/kotlin/shop/Screen.kt": "package shop\n\nclass Screen {\n    fun size(): Int {\n        return 1\n    }\n}\n",
+        "app/src/test/kotlin/shop/ScreenTest.kt": "package shop\n\nimport org.junit.Test\n\nclass ScreenTest {\n    @Test\n    fun size() {\n        Screen().size()\n    }\n}\n",
+        "app/src/androidTest/kotlin/shop/ScreenDeviceTest.kt": "package shop\n\nimport org.junit.Test\n\nclass ScreenDeviceTest {\n    @Test\n    fun size() {\n        Screen().size()\n    }\n}\n",
+    }
+
+    def test_the_first_flavour_stands_for_the_others(self):
+        words = self.words(self.SCRIPT % "")
+        self.assertIn(":app:testLiveDebugUnitTest", words)
+        self.assertIn(":app:connectedLiveDebugAndroidTest", words)
+        self.assertFalse({w for w in words if "Live" not in w}, words)
+
+    def test_the_one_named_as_the_default(self):
+        script = (self.SCRIPT % "").replace('create("staging") {', 'create("staging") { isDefault = true;')
+        self.assertIn(":app:testStagingDebugUnitTest", self.words(script))
+
+    def test_tests_of_one_flavour_run_with_it(self):
+        more = {"app/src/testStaging/kotlin/shop/StagingTest.kt": "package shop\n\nimport org.junit.Test\n\nclass StagingTest {\n    @Test\n    fun size() {\n        Screen().size()\n    }\n}\n"}
+        words = self.words(self.SCRIPT % "", more)
+        self.assertLessEqual({":app:testLiveDebugUnitTest", ":app:testStagingDebugUnitTest"}, words)
+
+    def test_each_dimension_gives_one(self):
+        script = ("plugins { id 'com.android.application' }\nandroid {\n    flavorDimensions 'tier', 'server'\n    productFlavors {\n        live { dimension 'server' }\n"
+                  "        paid {\n            dimension 'tier'\n        }\n        free { dimension 'tier' }\n    }\n}\n")
+        more = {"app/src/testPaid/kotlin/shop/PaidTest.kt": "package shop\n\nimport org.junit.Test\n\nclass PaidTest {\n    @Test\n    fun size() {\n        Screen().size()\n    }\n}\n",
+                "app/src/testPaidRelease/kotlin/shop/PaidReleaseTest.kt": "package shop\n\nimport org.junit.Test\n\nclass PaidReleaseTest {\n    @Test\n    fun size() {\n        Screen().size()\n    }\n}\n"}
+        self.assertLessEqual({":app:testFreeLiveDebugUnitTest", ":app:testPaidLiveDebugUnitTest", ":app:testPaidLiveReleaseUnitTest"}, self.words(script, more))
+
+    def test_a_module_without_them_keeps_its_tasks(self):
+        self.assertIn(":app:testDebugUnitTest", self.words('plugins { id("com.android.application") }\n'))
+
+    def test_only_the_build_compiles_a_flavour(self):
+        more = {"app/src/androidTest/kotlin/shop/ScreenDeviceTest.kt": "package shop\n\nimport org.junit.Test\n\nclass ScreenDeviceTest {\n    @Test\n    fun size() {\n        check(true)\n    }\n}\n"}
+        root = self.repo({**GRADLE, "app/build.gradle.kts": self.SCRIPT % "", **self.APP, **more})
+        self.edit(root, "app/src/androidTest/kotlin/shop/ScreenDeviceTest.kt", "check(true)", "check(1 == 1)")
+        self.assertEqual([[w for w in c if w.startswith(":app:")] for c in self.builds(root)], [[":app:compileLiveDebugUnitTestSources", ":app:compileLiveDebugAndroidTestSources"]])
+
+
+class Tagged(Edits):
+    """JUnit tags that a build's own `test` task leaves out, as a slow suite with a task of its own."""
+
+    BUILD = 'plugins { kotlin("jvm") }\ntasks.test {\n    useJUnitPlatform {\n        excludeTags("replay", "paid")\n    }\n}\ntasks.register<Test>("replayTest") { useJUnitPlatform { includeTags("replay") } }\n'
+    REPLAY = "package shop\n\nimport org.junit.jupiter.api.Tag\nimport org.junit.jupiter.api.Test\n\n@Tag(\"replay\")\nclass ReplayTest {\n    @Test\n    fun replays() {\n        Money().rounded()\n    }\n}\n"
+
+    def plan(self, build=BUILD, replay=REPLAY, *args):
+        root = self.repo({**GRADLE, "core/build.gradle.kts": build, "core/src/test/kotlin/shop/ReplayTest.kt": replay})
+        self.edit(root, "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2")
+        [project] = [p for p in self.report(root, *args)["projects"]]
+        return project, self.text(root)
+
+    def test_they_are_named_for_the_job_that_runs_them(self):
+        project, shown = self.plan()
+        [replay] = [t for t in project["tests"] if t["path"].endswith("/ReplayTest.kt")]
+        self.assertEqual((replay["tag"], replay["only"]), ("replay", ["shop.ReplayTest"]))
+        self.assertNotIn("tag", next(t for t in project["tests"] if not t["path"].endswith("/ReplayTest.kt")))
+        self.assertNotIn("shop.ReplayTest", project["test_commands"][0])
+        self.assertIn("shop.BillTest", project["test_commands"][0])
+        self.assertIn("replay", shown)
+
+    def test_with_no_other_test_nothing_runs(self):
+        root = self.repo({**GRADLE, "core/build.gradle.kts": self.BUILD, "core/src/test/kotlin/shop/ReplayTest.kt": self.REPLAY})
+        self.edit(root, "core/src/test/kotlin/shop/ReplayTest.kt", "Money().rounded()", "Money().rounded() + 1")
+        [project] = self.report(root)["projects"]
+        self.assertEqual([t["tag"] for t in project["tests"]], ["replay"])
+        self.assertEqual(project["test_commands"], [])
+        self.assertIn(":core:testClasses", project["build_commands"][0])
+
+    def test_a_tag_that_the_build_runs_is_no_reason(self):
+        project, _ = self.plan(self.BUILD.replace('"replay", "paid"', '"paid"'))
+        self.assertIn("shop.ReplayTest", project["test_commands"][0])
+        # Only some of the class: the build picks among its tests.
+        project, _ = self.plan(replay=self.REPLAY.replace('@Tag("replay")\nclass', "class").replace("    @Test", '    @Test @Tag("replay")'))
+        self.assertIn("shop.ReplayTest", project["test_commands"][0])

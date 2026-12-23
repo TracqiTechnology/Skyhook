@@ -24,6 +24,20 @@ _JVM_TYPE = re.compile(r"^((?:@[\w.]+(?:\([^)\n]*\))?[ \t]+|(?:public|internal|o
 _PACKAGE = re.compile(r"^\s*package\s+([\w.`]+)", re.M)
 
 
+def _block(text: str, start: int) -> str:
+    """What is between a brace that opened before ``start`` and the one that closes it."""
+    depth = 1
+    for brace in re.compile(r"[{}]").finditer(text, start):
+        depth += 1 if brace.group() == "{" else -1
+        if not depth:
+            return text[start : brace.start()]
+    return text[start:]
+
+
+def _capital(name: str) -> str:
+    return name[:1].upper() + name[1:]
+
+
 @dataclass
 class Project:
     """One build tool's folder. ``root`` is ``""`` at the top of the repository."""
@@ -46,6 +60,8 @@ class Project:
     bundled = re.compile(r"(?!)")
     #: False when the repository has to say how it is built and tested.
     known = True
+    #: False when the tests run where the source tree isn't.
+    beside_source = True
     #: What it takes from elsewhere, by the name its code imports.
     packages = frozenset()  # type: AbstractSet[str]
 
@@ -108,6 +124,11 @@ class Project:
     def only(self, path: str) -> List[str]:
         """What to call a test file's tests by where the repository runs them itself. Empty when nothing says."""
         return []
+
+    def tag(self, path: str) -> str:
+        """The tag of a test file that this build's own test task leaves out, as a slow suite with a
+        task of its own. Empty for any other."""
+        return ""
 
     def sets_up_module(self, path: str) -> bool:
         """Whether a setup file concerns only the module it is in."""
@@ -273,6 +294,8 @@ class Gradle(Project):
         return ":" + self.inner(module).replace("/", ":") + ":" if module != self.root else ":"
 
     def _android(self, module: str) -> bool:
+        if re.search(r"`kotlin-dsl`|\bjava-gradle-plugin\b", self._scripts.get(module, "")):  # it makes plugins, and names them
+            return False
         # Named outright, or in the name of a shared build plugin: `libs.plugins.acme.android.library`.
         return bool(re.search(r"\bandroid(?:Target)?\b", re.sub(r"//.*", "", self._scripts.get(module, "")))
                     or f"{module}/src/main/AndroidManifest.xml".lstrip("/") in self.files)
@@ -287,24 +310,55 @@ class Gradle(Project):
                                         for p in self.files if p.startswith(module)) if f}
         return min(folders) if folders else "jvm" if re.search(r"\bjvm\s*[({]", script) else ""
 
+    def _flavours(self, module: str) -> List[List[str]]:
+        """An Android module's product flavours, for each dimension, the one Android Studio would
+        pick first."""
+        script = re.sub(r"(?m)^[ \t]*//.*", "", self._scripts.get(module, ""))
+        start = re.search(r"\bproductFlavors\s*\{", script)
+        if not start:
+            return []
+        dimensions = re.findall(r"[\"'](\w+)[\"']", "".join(re.findall(r"\bflavorDimensions?\b([^\n]*)", script)))
+        found: Dict[str, List[Tuple[bool, str]]] = {d: [] for d in dimensions}
+        text = _block(script, start.end())
+        at = 0
+        while True:
+            each = re.compile(r"(?:\b(?:create|register|maybeCreate|getByName|named)\(\s*[\"'](\w+)[\"']\s*\)|\b(\w+))\s*\{").search(text, at)
+            if not each:
+                break
+            body = _block(text, each.end())
+            at = each.end() + len(body)
+            given = re.search(r"\bdimension\b\W*?[\"'](\w+)[\"']", body)
+            dimension = given.group(1) if given else dimensions[0] if dimensions else ""
+            found.setdefault(dimension, []).append((not re.search(r"\bisDefault\b[\s=]*true", body), each.group(1) or each.group(2)))
+        return [[name for _, name in sorted(names)] for names in found.values() if names]
+
+    def _variant(self, module: str, source_set: str = "") -> str:
+        """The debug variant, as the names of its tasks have it. For a source set of one flavour, that one's."""
+        return "".join(_capital(next((n for n in names if _capital(n) in source_set), names[0])) for names in self._flavours(module)) + "Debug"
+
     def _task(self, module: str, source_set: str) -> str:
         script = self._scripts.get(module, "")
         android = self._android(module)
+        unit = f"test{self._variant(module, source_set)}UnitTest"
         if source_set == "commonTest":  # it runs once per target; the JVM is the quickest to start
             if self._jvm(module):
                 return f"{self._jvm(module)}Test"
-            return "testDebugUnitTest" if android else "jsTest" if re.search(r"\bjs\s*[({]", script) else "allTests"
+            return unit if android else "jsTest" if re.search(r"\bjs\s*[({]", script) else "allTests"
         if source_set == "androidHostTest":
             return "testAndroidHostTest"
-        if source_set in ("testDebug", "testRelease", "androidUnitTest"):
-            return "testReleaseUnitTest" if source_set == "testRelease" else "testDebugUnitTest"
+        if android and source_set.endswith("Release"):
+            return unit.replace("DebugUnitTest", "ReleaseUnitTest")
+        if source_set in ("testDebug", "androidUnitTest") or any(_capital(n) in source_set for names in self._flavours(module) for n in names):
+            return unit
         if source_set != "test":
             return source_set
-        return "testDebugUnitTest" if android else "test"
+        return unit if android else "test"
 
     @property
     def _start(self) -> List[str]:
-        return ["./gradlew" if (self.top / self.root / "gradlew").exists() else "gradle"]
+        folders = [PurePosixPath(self.root), *PurePosixPath(self.root).parents]  # one build may be inside another
+        up = next((i for i, folder in enumerate(folders) if (self.top / folder / "gradlew").exists()), None)
+        return ["gradle" if up is None else "../" * up + "gradlew" if up else "./gradlew"]
 
     def _compile(self, module: str, changed: Sequence[str]) -> List[str]:
         mine = [p for p in self.files if self.module(p) == module]
@@ -314,9 +368,9 @@ class Gradle(Project):
         if shared and self._jvm(module):
             out.append(f"{self._jvm(module)}TestClasses")
         if self._android(module):
-            out.append("compileDebugUnitTestSources")
+            out.append(f"compile{self._variant(module)}UnitTestSources")
             if sets & {"androidTest", "androidInstrumentedTest"}:
-                out.append("compileDebugAndroidTestSources")
+                out.append(f"compile{self._variant(module)}AndroidTestSources")
         elif not shared:
             out.append("testClasses")
         # Slow to compile, so only for a change to code that nothing else compiles.
@@ -331,7 +385,7 @@ class Gradle(Project):
         tasks = []
         for module in sorted(with_code if modules is None else with_code & modules):
             for task in self._compile(module, changed) if self._included(module) else ():
-                by = {"compileDebugUnitTestSources": "testDebugUnitTest"}.get(task, re.sub(r"Classes$", "", task))
+                by = re.sub(r"^compile(\w+UnitTest)Sources$", r"test\1", re.sub(r"Classes$", "", task))
                 if self._path(module) + by not in tested:
                     tasks.append(self._path(module) + task)
         return [self._start + tasks + ["--continue"]] if tasks else []
@@ -339,7 +393,7 @@ class Gradle(Project):
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         start = self._start
         by_task: Dict[str, List[str]] = {}
-        for path in sorted(self.tests):
+        for path in sorted(p for p in self.tests if not self.tag(p)):
             module = self.module(path)
             task = self._path(module) + self._task(module, self._TESTS.search(path).group(1))
             by_task.setdefault(task, []).append(path)
@@ -353,6 +407,15 @@ class Gradle(Project):
                     argv += ["--tests", name]
         # Gradle runs no more after the first failing module, which would hide the others' failures.
         return [start + argv + ["--continue"]] if argv else []
+
+    def only(self, path: str) -> List[str]:
+        return self._classes(path)
+
+    def tag(self, path: str) -> str:
+        left_out = {tag for given in re.findall(r"\bexcludeTags\s*\(?([^)\n]*(?:\n[^)\n]*)*?)(?:\)|$)", self._scripts.get(self.module(path), ""), re.M)
+                    for tag in re.findall(r"[\"']([^\"']+)[\"']", given)}
+        classes = re.split(r"^(?:[a-z]+[ \t]+)*class\b", self.text(path), flags=re.M) if left_out else [""]
+        return next((tag for tag in re.findall(r"^@(?:[\w.]+\.)?Tag\(\s*\"([^\"]+)\"\s*\)", classes[0], re.M) if tag in left_out), "") if len(classes) == 2 else ""
 
     def _classes(self, path: str) -> List[str]:
         """The test classes a file declares that can be run. None for a base class or a helper."""
@@ -373,6 +436,7 @@ class Device(Gradle):
 
     tool = "android"
     called = re.compile(r"\bconnected\w*Test\b|\bam[ \t]+instrument\b")
+    beside_source = False
     _ON_ANDROID = re.compile(r"(?:^|/)src/(android(?:Instrumented|Device)?Test)\w*/")
 
     def is_test(self, path: str) -> bool:
@@ -391,7 +455,7 @@ class Device(Gradle):
             every = self.in_module(module)
             chosen = every if tests is None else [t for t in every if t in tests]
             kinds = sorted({self._ON_ANDROID.search(t).group(1) for t in chosen})
-            for task in dict.fromkeys("connectedAndroidDeviceTest" if kind == "androidDeviceTest" else "connectedDebugAndroidTest" for kind in kinds):
+            for task in dict.fromkeys("connectedAndroidDeviceTest" if kind == "androidDeviceTest" else f"connected{self._variant(module)}AndroidTest" for kind in kinds):
                 names = [] if len(chosen) > len(every) * _WHOLE else list(dict.fromkeys(n for t in chosen for n in self._classes(t)))
                 which = ["-Pandroid.testInstrumentationRunnerArguments.class=" + ",".join(names)] if names else []
                 out.append(self._start + [self._path(module) + task, *which, "--continue"])

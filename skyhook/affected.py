@@ -43,7 +43,7 @@ from .scanner import SOURCE_EXTENSIONS, is_test_path
 
 _FILES_AWAY = 3
 _SHOWN = 12
-_CI = re.compile(r"^\.github/(?:workflows|actions)/|^\.gitlab-ci\.yml$|^\.circleci/")
+_CI = re.compile(r"^\.github/(?:workflows|actions)/(?!.*\.mdx?$)|^\.gitlab-ci\.yml$|^\.circleci/")
 _DOC = re.compile(r"\.(?:mdx?|rst|adoc|pdf)$|^docs/|(?:^|/)(?:CODEOWNERS|(?:LICEN[SC]E|COPYING|NOTICE|OFL)(?:[-_.][\w.-]+)?)$", re.I)
 _UNREAD = re.compile(r"(?:^|/)\.(?:gitignore|gitattributes|gitkeep|editorconfig)$")
 _LOOKS = re.compile(r"\.(?:png|jpe?g|gif|webp|svg|ico|icns|pdf|ttf|otf|woff2?|mp[34]|wav|css|s[ac]ss|less)$", re.I)
@@ -58,10 +58,48 @@ _SCANS = re.compile(
     r"|Path\.wildcard\(|File\.ls!?\("  # Elixir
     r"|git\W+ls-files"
 )
+#: A folder that a test makes for itself, or is given to write in.
+_SCRATCH = r"createTemp\w*|TemporaryFolder|TemporaryDirectory|TempDir|NSTemporaryDirectory|temporaryDirectory|tempfile|mkdtemp\w*|tmp_path\w*|tmp_?dir|cacheDir"
 _TYPES = re.compile(r"^[ \t]*(?:@?[a-z]+(?:\([^)\n]*\))?[ \t]+)*(?:class|object|interface|struct|actor|protocol|record|enum|trait|typealias)[ \t]+([A-Z]\w+)", re.M)
 _MODULES = re.compile(r"^[ \t]*(?:defmodule|defprotocol)[ \t]+(?:[A-Z]\w*\.)*([A-Z]\w*)", re.M)
 #: ``--run``'s exit code when it found tests it can't run.
 CANNOT_RUN = 3
+
+
+def _goes_through(text: str, changed: Sequence[str]) -> bool:
+    """Whether a test goes through the source tree and may see these files there. Not one that
+    lists only folders it made, nor, when no code changed, one that names the endings it looks at
+    and none of theirs."""
+    lines = text.split("\n")
+    ours = set(re.findall(_SCRATCH, text))
+    grown = bool(ours)
+    while grown:  # what is worked out from such a folder is in it
+        names = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, ours))) + r")\b")
+        more = {m.group(1) for line in lines for m in [re.search(r"\b(\w+)\s*(?::[^=\n]+)?=(?![=>])(.*)", line)] if m and names.search(m.group(2))}
+        more |= {m.group(1) for line in lines for m in [re.search(r"\b(\w+)\s*:\s*(?:" + _SCRATCH + r")\b", line)] if m}
+        grown = not more <= ours
+        ours |= more
+    scans = 0
+    for match in _SCANS.finditer(text):
+        first = last = text.count("\n", 0, match.start())
+        while first and lines[first].lstrip().startswith("."):
+            first -= 1
+        if lines[last].rstrip().endswith("(") and last + 1 < len(lines):
+            last += 1
+        if not (ours and names.search("\n".join(lines[first:last + 1]))):
+            scans += 1
+    if not scans or any(CODE.search(path) or _OTHER_CODE.search(path) for path in changed):
+        return bool(scans)
+    named = re.findall(r"[\"'](?:[^\"'\n]*\*)?\.?(\w{1,10}|\{[\w,]+\})[\"']", text)
+    endings = [each for each in named if each.strip("{}").split(",")[0] in _ENDINGS]
+    if len(endings) < scans or "\\." in text:  # one of them may look at every file, or say which in another way
+        return True
+    looked = {ending for each in endings for ending in each.strip("{}").split(",")}
+    return any(PurePosixPath(path).suffix[1:] in looked for path in changed)
+
+
+_ENDINGS = frozenset("kt kts java groovy scala swift ts tsx js jsx mjs cjs css scss html vue svelte ex exs heex eex py go rs rb sh sql xml json yaml yml toml "
+                     "properties txt md mdx csv png svg webp jpg strings xcstrings plist gradle".split())
 
 
 def _is_doc(path: str) -> bool:
@@ -229,7 +267,7 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
                         using += [(found.group().split()[-1], place, project.text(place)[:found.end()].count("\n") + 1)
                                   for place in project.files if project.is_source(place) and place not in tests for found in [pattern.search(project.text(place))] if found]
             _reaching(store, root, starts + [("", place, [number], f", which uses {name}") for name, place, number in using if place not in tests], tests, picks, texts)
-        _naming_or_scanning(root, texts, changes, projects, picks, all(_is_doc(p) or _LOOKS.search(p) for p in seen))
+        _naming_or_scanning(root, texts, changes, projects, picks, list(seen))
         for name, place, _ in using:
             if place in tests:
                 picks.add(place, f"it uses {name}, which changed")
@@ -407,8 +445,9 @@ def _plan(project: Project, need: Need) -> Optional[Dict[str, Any]]:
     scope = "none" if not need.tests else "all" if need.everything else "module" if need.reason else "tests"
     return {
         "tool": project.tool, "root": project.root, "scope": scope, "reason": need.everything or need.reason, "total": len(project.tests),
-        # `only`: what to call it by for whoever runs it. See Swift.only.
-        "tests": [{"path": t, "why": why, **({} if project.known else {"only": project.only(t)})} for t, why in sorted(need.tests.items())],
+        # `only`: what to call it by for whoever runs it. See Swift.only. `tag`: the build leaves it to a task of its own.
+        "tests": [{"path": t, "why": why, **({"only": project.only(t)} if tag or not project.known else {}), **({"tag": tag} if tag else {})}
+                  for t, why in sorted(need.tests.items()) for tag in [project.tag(t)]],
         "build_commands": build, "test_commands": test,
         "known": project.known,  # False: the repository has to say how it is built and tested
     }
@@ -896,7 +935,8 @@ def _versions(root: Path, base: str, paths: Iterable[str]) -> Dict[str, Tuple[st
     return out
 
 
-def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], changes: Mapping[str, Sequence[int]], projects: Sequence[Project], picks: Picks, only_docs: bool) -> None:
+def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], changes: Mapping[str, Sequence[int]], projects: Sequence[Project], picks: Picks, seen: Sequence[str]) -> None:
+    only_docs = all(_is_doc(p) or _LOOKS.search(p) for p in seen)
     types: Dict[str, Set[str]] = {}
     within: Dict[Tuple[str, str], Tuple[str, str]] = {}  # a type and its file: the package, and the type it is in
     modules: Dict[str, Set[str]] = {}
@@ -952,7 +992,7 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
                         causes = {path for path in causes if _means_module(root, project, test, text, match, path)}
                     if causes:
                         picks.add(test, "it names " + match.group("name"), causes)
-            if _SCANS.search(text) and (not only_docs or re.search(r"\.mdx?\b|\bdocs\b", text)):
+            if project.beside_source and (not only_docs or re.search(r"\.mdx?\b|\bdocs\b", text)) and _goes_through(text, seen):
                 picks.add(test, "it reads the source tree")
 
 
@@ -1028,7 +1068,7 @@ def render(described: str, changes: Mapping[str, Any], result: Mapping[str, Any]
                 else "no test files")
         lines.append(f"\n{where}: {what}" + (f", because {project['reason']}" if project["reason"] else ""))
         if project["scope"] != "all" or not project["known"]:
-            lines += [f"  {t['path']}  ({t['why']})" for t in project["tests"][:_SHOWN]]
+            lines += [f"  {t['path']}  ({t['why']})" + (f", tagged {t['tag']}: not part of the test command" if t.get("tag") else "") for t in project["tests"][:_SHOWN]]
             if count > _SHOWN:
                 lines.append(f"  and {count - _SHOWN} more")
         cd = f"cd {shlex.quote(project['root'])} && " if project["root"] else ""

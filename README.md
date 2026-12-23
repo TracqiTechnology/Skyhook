@@ -577,7 +577,8 @@ skyhook affected --tool android              # the Android tests that need a dev
 
 The change is your working tree, committed or not, against the merge base. A test file is picked when it
 calls into a changed function (through up to three other files), names a changed file or a type declared in
-one, walks the source tree the way an architecture check does, or was edited itself. A changed data file
+one, walks the source tree the way an architecture check does, or was edited itself. One that walks the
+tree and names the endings it looks at isn't picked for a data file with another ending. A changed data file
 counts as the code that reads it, and a changed type as whatever makes one. A UI test, which calls nothing
 in the app, is picked by the text and identifiers it looks for on the nearest screens that show the change.
 
@@ -603,6 +604,10 @@ For an Xcode project it lists the tests and leaves the commands to you, and `--r
 leaves something out. In the JSON, each test's `only` is what `xcodebuild -only-testing:` takes:
 `["ShopTests/CartTests"]`. Android tests that need a device are listed, or run on the connected one, only
 with `--tool android`.
+
+A JUnit class with a tag that the Gradle build's own test task excludes, such as a slow suite with a task of
+its own, is listed with that `tag` and is no part of the commands. The job that has that suite can take its
+classes from the JSON: `.projects[].tests[] | select(.tag == "replay") | .only[]`.
 
 `--tested` takes a commit (or a tree) on which the tests this work needed have already passed. A test
 is then left out when nothing it reaches differs from that commit, and so is one that only reaches what
