@@ -668,6 +668,7 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
     where = {id: row["path"] for id, row in store.symbol_rows(label).items()}
     renamed = _renamed(root) if label else {}
     known: Dict[str, str] = {}
+    started: Dict[str, List[Dict[str, Any]]] = {}
     away: Dict[int, int] = dict.fromkeys(label, 0)  # how many files from the change
     for hops in range(_FILES_AWAY + 1):
         further: Set[int] = set()
@@ -681,7 +682,13 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
                     away.setdefault(view, hops)
                     causes[view] |= causes[body]
                     beside.add(view)
-            for edge in [*store.callers_of_ids(sorted(frontier)), *_renaming(root, store, frontier, renamed)]:
+            edges = [*store.callers_of_ids(sorted(frontier)), *_renaming(root, store, frontier, renamed)]
+            for edge in list(edges):
+                if not edge["callerId"] and edge["path"].endswith(".py") and edge["path"] not in tests:
+                    if edge["path"] not in started:
+                        started[edge["path"]] = _starting(root, store, edge["path"])
+                    edges += [{**place, "target": edge["target"]} for place in started[edge["path"]]]
+            for edge in edges:
                 target, caller, path = edge["target"], edge["callerId"], edge["path"]
                 if edge.get("resolution") == "global" and not _can_reach(root, path, edge, rows[target], known):
                     continue
@@ -697,6 +704,8 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
                     (beside if path == where.get(target) else further).add(caller)
             frontier = beside
         frontier = further
+    for test, name, maker, made in _given(store, root, tests, label, types):
+        picks.add(test, f"is given {name}, which {maker} makes", causes[made])
     for test, call, handler in _requests(store, root, tests, label, types):
         picks.add(test, f"requests {call}, which {'is' if handler in first else 'reaches'} {label[handler]}", causes[handler])
     if texts:
@@ -820,6 +829,74 @@ def _makers(store: Any, away: Mapping[int, int], causes: Mapping[int, Set[str]])
         for edge in store.callers_of_ids(types) if types else ():
             if edge["callerId"] and edge.get("kind") == "call" and edge["callerId"] not in away:
                 out.setdefault(edge["callerId"], set()).update(causes[id])
+    return out
+
+
+def _module_names(root: Path, path: str) -> List[str]:
+    """What `python -m` can call a file: from the folder that its package is in, or from one further
+    up when that is no package."""
+    parts = path[:-3].split("/")
+    parts = parts[:-1] if parts[-1] == "__main__" else parts
+    return [".".join(parts[n:]) for n in range(len(parts)) if not (root / "/".join(parts[:n]) / "__init__.py").is_file() or not n]
+
+
+_BY_NAME = r"-m[\"']?\s*,?\s*[\"']?"
+
+
+def _starting(root: Path, store: Any, path: str) -> List[Dict[str, Any]]:
+    """The code that starts a Python file as a program, with `-m` or by its path, as `callers_of_ids`
+    gives it: the callers of whatever the file does outside its functions."""
+    names, file = _module_names(root, path), PurePosixPath(path).name
+    only = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "--", file, f"*/{file}", check=False).split() == [path]
+    starts = re.compile("|".join([rf"{_BY_NAME}(?:{_either(names)})(?![\w.])"] * bool(names) + [rf"(?<=[\"'/]){re.escape(file)}(?=[\"'\s])"] * only) or "(?!)")
+    asked = sorted({name.rpartition(".")[2] for name in names} | {file})
+    out: List[Dict[str, Any]] = []
+    for place in _git(root, "grep", "-l", "-I", "--untracked", "-F", *(a for each in asked for a in ("-e", each)), check=False).split("\n"):
+        if place == path or not CODE.search(place):
+            continue
+        text = "\n".join(edits.plain(place, Project("", (), root).text(place)))
+        lines = sorted({text.count("\n", 0, match.end()) + 1 for match in starts.finditer(text)})
+        if lines:
+            callers = [s["id"] for s in store.symbols_at(place, lines, callable_first=True)] if store.file_exists(place) else []
+            out += [{"callerId": caller, "path": place, "kind": "call"} for caller in callers or [None]]
+    return out
+
+
+_NAMED = r"@(?:\w+:)?(?:%s)\s*(?:\(\s*(?:(?:name|value)\s*=\s*)?[\[{]?\s*(?P<name>\"[^\"\n]+\"|[A-Za-z_][\w.]*)\s*[\]}]?\s*[,)]|(?![\w(]))"
+
+
+def _given(store: Any, root: Path, tests: Set[str], label: Mapping[int, str], types: Set[int]) -> List[Tuple[str, str, str, int]]:
+    """``(test, the name, the function that makes it, what changed)`` for each test that a container
+    (Spring, Dagger) gives something by its name, where one of these symbols makes that or it is made
+    from one. Such a test needs name neither the function nor its type."""
+    asking = {path: "" for path in _git(root, "grep", "-l", "--untracked", "-E", "@([a-z]+:)?(Named|Qualifier)\\(", "--", "*.kt", "*.java", check=False).split("\n") if path in tests}
+    if not asking:
+        return []
+    makers = {id: id for id in label}
+    for edge in store.callers_of_ids(sorted(types)) if types else ():
+        if edge["callerId"] and edge["path"] not in tests:
+            makers.setdefault(edge["callerId"], edge["target"])
+    names: Dict[str, Tuple[str, int]] = {}
+    lines: Dict[str, List[str]] = {}
+    for id, row in store.symbol_rows(makers).items():
+        path = row["path"]
+        if path in tests or not path.endswith((".kt", ".java")) or (row["structuralKind"] or "") not in ("function", "method"):
+            continue
+        if path not in lines:
+            lines[path] = Project("", (), root).text(path).splitlines()
+        head = "\n".join(lines[path][(row["startLine"] or 1) - 1:row["endLine"] or 0])
+        head = head[:m.start()] if (m := re.search(rf"\b{re.escape(row['name'])}\s*\(", head)) else ""
+        if re.search(r"@(?:Bean|Provides|Binds|Produces)\b", head):
+            given = [m.group("name") for m in re.finditer(_NAMED % "Bean|Named|Qualifier", head) if m.group("name")]
+            for name in given or ([f'"{row["name"]}"'] if "@Bean" in head else []):
+                names.setdefault(name.rpartition(".")[2] if name[0] != '"' else name, (row["name"], makers[id]))
+    out: List[Tuple[str, str, str, int]] = []
+    for test in asking if names else ():
+        text = "\n".join(edits.plain(test, Project("", (), root).text(test)))
+        for name in sorted({m.group("name") for m in re.finditer(_NAMED % "Named|Qualifier", text) if m.group("name")}):
+            found = names.get(name.rpartition(".")[2] if name[0] != '"' else name)
+            if found:
+                out.append((test, name.strip('"'), *found))
     return out
 
 
@@ -990,6 +1067,7 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
     within: Dict[Tuple[str, str], Tuple[str, str]] = {}  # a type and its file: the package, and the type it is in
     modules: Dict[str, Set[str]] = {}
     packages: Dict[str, Set[str]] = {}  # Python modules in a package, never imported by their bare name
+    programs: Dict[str, Set[str]] = {}  # what `python -m` calls them
     names: Dict[str, Set[str]] = {}
     tests = {test for project in projects for test in project.tests}
     extended = _declared(root, {name for path in changes if path.endswith(".swift") for name in _EXTENDS.findall("\n".join(texts[path]))})
@@ -1018,6 +1096,8 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
             stem = PurePosixPath(path).parent.name if stem in ("index", "__init__") else stem
             packaged = path.endswith(".py") and (root / path).parent.joinpath("__init__.py").exists()
             (packages if packaged else modules).setdefault(stem, set()).add(path)
+            for program in _module_names(root, path) if path.endswith(".py") else ():
+                programs.setdefault(program, set()).add(path)
             continue
         for each in found:
             types.setdefault(each, set()).add(path)
@@ -1028,6 +1108,7 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
         (_any(r"^[ \t]*(?:(?:from|import)[ \t][^\n#]*\.|from[ \t][^\n#]*[ \t]import[ \t](?:[^\n#]*\W)?)", packages, r"\b"), packages),
         (_any(r"^[ \t]*(?:from|import)[ \t][^\n#]*\b", modules, r"\b"), modules),
         (_data_names(names), names),
+        (_any(_BY_NAME, programs, r"(?![\w.])"), programs),
     ]
     for project in projects:
         for test in project.tests:
@@ -1040,7 +1121,7 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
                     elif sources is modules:
                         causes = {path for path in causes if _means_module(root, project, test, text, match, path)}
                     if causes:
-                        picks.add(test, "it names " + match.group("name"), causes)
+                        picks.add(test, ("it runs " if sources is programs else "it names ") + match.group("name"), causes)
             if project.beside_source and (not only_docs or re.search(r"\.mdx?\b|\bdocs\b", text)) and _goes_through(text, seen):
                 picks.add(test, "it reads the source tree")
 
