@@ -22,7 +22,7 @@ except ImportError:  # Python 3.10
 _HASH = re.compile(r"\.(?:ya?ml|toml|py|properties|rb|sh|cfg|ini|exs?|lock)$|(?:^|/)(?:requirements[\w.-]*\.txt|\.tool-versions|\.npmrc)$")
 _SLASH = re.compile(r"\.(?:kts?|go|java|groovy|gradle|scala|swift|[cm]?[jt]sx?|xcconfig|pbxproj|mm?|h)$")
 #: Comments that a compiler or a tool obeys.
-_OBEYED = re.compile(r"^(?:#!|(?://|#)[ \t]*(?:@ts-|type:|eslint|swift-tools-version|-\*-|language=|pragma|noinspection)|//go:|/// <)|@(?:jest|vitest|jsx|vite)[\w-]*|^//[ \t]*(?:Unordered )?[Oo]utput:")
+_OBEYED = re.compile(r"^(?:#!|(?://|#)[ \t]*(?:@ts-|type:|eslint|swift-tools-version|-\*-|language=|pragma|noinspection)|//go:|/// <)|@(?:jest|vitest|jsx|vite)[\w-]*")
 
 
 def is_comment(path: str, line: str) -> bool:
@@ -72,10 +72,16 @@ def _leaves(path: str, text: str) -> Optional[List[Tuple[int, str, bytes]]]:
         return None
     out: List[Tuple[int, str, bytes]] = []
     waiting = [(root, 0)]
+    expected = -2  # the last line of what a Go example is to print
     while waiting:
         node, depth = waiting.pop()
-        if "comment" in node.type and not _OBEYED.search(node.text.decode("utf-8", "replace")):
-            continue
+        if "comment" in node.type:
+            comment = node.text.decode("utf-8", "replace")
+            listed = path.endswith("_test.go") and (re.match(r"//\s*(?:unordered )?output:", comment, re.I) or node.start_point[0] == expected + 1)
+            if listed:
+                expected = node.start_point[0]
+            elif not _OBEYED.search(comment):
+                continue
         out.append((depth, node.type, b"" if node.child_count else node.text))
         # Text that no child stands for: in a string, what is around an escape.
         ends = [node.start_byte, *(child.end_byte for child in node.children)]
@@ -365,7 +371,7 @@ def statements(text: str) -> List[str]:
 
 _TASK = re.compile(r"^(?:val\s+(\w+)\s+by\s+tasks\.(?:registering|creating)\b|(?:val\s+\w+\s*=\s*)?tasks\.(?:register|create)(?:<[\w.]+>)?\(\s*[\"']([\w-]+)[\"']|task\s+(\w+)\b)")
 _KIND = re.compile(r"^(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:(?:private|internal|abstract|open|public)\s+)*(?:class|fun|interface|object)\s+(\w+)")
-_TEST_TASK = re.compile(r"^(?:val\s+\w+\s*(?:=|by)\s*)?tasks\.(?:register|create|registering|creating)\w*\s*(?:<[\w.]*Test[\w.]*>|\([^)\n]*\bTest(?:::class|\b))")
+_TEST_TASK = re.compile(r"^task\s+\w+\s*\([^)\n]*\btype:\s*[\w.]*Test\b|^(?:val\s+\w+\s*(?:=|by)\s*)?tasks\.(?:register|create|registering|creating)\w*\s*(?:<[\w.]*Test[\w.]*>|\([^)\n]*\bTest(?:::class|\b))")
 _FOR_TESTS = re.compile(r"test|compile|process|generate|resources|sourceSets|classes|preBuild|assets|jar\b", re.I)
 
 

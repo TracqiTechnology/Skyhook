@@ -436,8 +436,15 @@ class Node(Project):
         name = PurePosixPath(path).name
         if name == "package.json":
             scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
-            data["scripts"] = {k: v for k, v in scripts.items() if self._FOR_TESTS.search(f"{k} {v}")}
-            return {k: v for k, v in data.items() if k not in self._ABOUT}
+            used = {k: str(v) for k, v in scripts.items() if self._FOR_TESTS.search(f"{k} {v}")}
+            waiting = list(used.values())
+            while waiting:  # and those that they run
+                line = waiting.pop()
+                found = {k: str(v) for k, v in scripts.items() if k not in used and re.search(rf"(?:npm|yarn|pnpm|bun|run-s|run-p|npm-run-all)\b[^&|;]*(?<![\w:-]){re.escape(k)}(?![\w:-])", line)}
+                used.update(found)
+                waiting += found.values()
+            data["scripts"] = used
+            return {k: v for k, v in data.items() if k == "name" or k not in self._ABOUT}
         if name in ("package-lock.json", "npm-shrinkwrap.json") and isinstance(data.get("packages"), dict):
             # What isn't in node_modules is this package or one beside it.
             data["packages"] = {k: v if "node_modules/" in k or not isinstance(v, dict) else {n: x for n, x in v.items() if n not in self._ABOUT}
@@ -636,7 +643,7 @@ class Swift(Project):
 
     def _with_users(self, folder: str) -> Set[str]:
         """The modules of a package, and of the packages beside it that use it."""
-        manifests = {f"{PurePosixPath(folder).parent}/{p.parent.name}": self.text(f"{PurePosixPath(folder).parent}/{p.parent.name}/Package.swift")
+        manifests = {str(PurePosixPath(folder).parent / p.parent.name): self.text(str(PurePosixPath(folder).parent / p.parent.name / "Package.swift"))
                      for p in (self.top / folder).parent.glob("*/Package.swift")}
         found, waiting = {folder}, [folder]
         while waiting:
@@ -651,7 +658,12 @@ class Swift(Project):
         return [["swift", "build", "--build-tests"]] if self.known and not testing else []
 
     def is_test(self, path: str) -> bool:
-        return path.endswith(".swift") and bool(re.search(r"\bXCTestCase\b|@Test\b|^[ \t]*import Testing\b", self.text(path), re.M))
+        """One that has tests. What else is in a test target helps them: a base class, a fake."""
+        text = self.text(path) if path.endswith(".swift") else ""
+        return bool(self._TESTS.search(text)) and ("@Test" in text or "import XCTest" in text or "XCTestCase" in text)
+
+    _TESTS = re.compile(r"@Test\b|^[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+)*(?:(?:override|public|open|final|nonisolated|internal)[ \t]+)*func test\w*\(\s*\)"
+                        r"|\bclass\s+\w+Tests?\s*:\s*\w|\bclass\s+\w+\s*:\s*\w+Tests\b", re.M)
 
     def suites(self, path: str) -> List[str]:
         return re.findall(r"^[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+|(?:public|final|open|internal)[ \t]+)*(?:class|struct|enum|actor)[ \t]+(\w+)", self.text(path), re.M)
@@ -690,7 +702,7 @@ class Swift(Project):
             if start.group(1) == "func":
                 if "@Test" in start.group():
                     return [target]
-            elif re.search(r"@Test\b|\bfunc test\w*\(|\bXCTestCase\b", body):
+            elif self._TESTS.search(body):
                 names.append(f"{target}/{start.group(2)}")
         return list(dict.fromkeys(names)) or [target]
 

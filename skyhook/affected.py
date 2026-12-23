@@ -213,7 +213,8 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
             read.update(cause for cause, _, _, reads in starts if reads)
             for cause, place, _, reads in starts:
                 if reads and place in tests:
-                    picks.add(place, f"it{reads.partition('which')[2]}", [cause])
+                    # One that touches a table needn't be what a migration of it breaks.
+                    picks.add(place, f"it{reads.partition('which')[2]}", [] if cause.endswith(".sql") else [cause])
             if strict:  # all of each file
                 starts = [(cause, path, range(1, 1 + max((s["endLine"] or 0 for s in store.symbols_in_file(path)), default=0)) if CODE.search(path) else lines, reads)
                           for cause, path, lines, reads in starts]

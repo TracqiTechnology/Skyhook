@@ -940,7 +940,7 @@ class Projects(Case):
     def test_mix_jest_pytest_and_swift(self):
         tests = {"test/a_test.exs", "a/x.test.js", "py/test_a.py", "ios/Tests/ATests.swift"}
         more = {f"test/{n}_test.exs": "" for n in "bc"} | {f"a/{n}.test.js": "" for n in "yz"} | {f"py/test_{n}.py": "" for n in "bc"} \
-            | {f"ios/Tests/{n}Tests.swift": "import XCTest\nclass X: XCTestCase {}\n" for n in "BC"}
+            | {f"ios/Tests/{n}Tests.swift": f"import XCTest\nclass X{n}: XCTestCase {{\n    func testIt() {{}}\n}}\n" for n in "BC"}
         files = {"mix.exs": "", "test/a_test.exs": "", "a/package.json": '{"devDependencies": {"jest": "1"}}', "a/x.test.js": "",
                  "py/pyproject.toml": "[tool.pytest.ini_options]\n", "py/test_a.py": "", "ios/Package.swift": "",
                  "ios/Tests/ATests.swift": "import XCTest\nclass ATests: XCTestCase {}\n", **more}

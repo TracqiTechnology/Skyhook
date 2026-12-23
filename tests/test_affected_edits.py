@@ -933,7 +933,62 @@ class Reviewed(Edits):
         changed, _ = edits.catalog_uses("libs", before, before.replace('k = "1"', 'k = "2"'))
         self.assertTrue(changed.search("implementation(libs.ktor)"))
 
+    def test_a_test_that_mentions_the_table_does_not_stand_for_the_migration(self):
+        test = "package shop\n\nclass {0} {{\n    @Test\n    fun x() {{ {1} }}\n}}\n"
+        root = self.repo({**GRADLE, "core/src/test/kotlin/shop/ReportTest.kt": test.format("ReportTest", 'query("select 1 from people p")'),
+                          "core/src/test/kotlin/shop/PeopleMigrationTest.kt": test.format("PeopleMigrationTest", "migrate()"),
+                          "core/src/main/resources/db/V2__b.sql": "ALTER TABLE people ADD age INTEGER;\n"})
+        self.edit(root, "core/src/main/resources/db/V2__b.sql", "INTEGER", "TEXT NOT NULL")
+        self.assertEqual(self.scope(root), {"ReportTest.kt", "PeopleMigrationTest.kt"})
+
+    def test_a_script_that_the_test_script_runs(self):
+        for run in ("npm run gen", "yarn gen", "pnpm run gen", "npm-run-all gen"):
+            package = json.dumps({"scripts": {"test": f"{run} && vitest run", "gen": "node gen.js --a", "docs": "typedoc"}, "devDependencies": {"vitest": "1"}})
+            root = self.repo({**SITE, "package.json": package})
+            self.edit(root, "package.json", "typedoc", "typedoc --x")
+            self.assertEqual(self.scope(root), set(), run)
+            self.edit(root, "package.json", "--a", "--b")
+            self.assertEqual(self.scope(root), "all", run)
+
+    def test_a_package_that_is_renamed(self):
+        root = self.repo({**SITE, "package.json": json.dumps({"name": "@x/util", "scripts": {"test": "vitest run"}, "devDependencies": {"vitest": "1"}})})
+        self.edit(root, "package.json", "@x/util", "@x/utils")
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_package_folder_beside_the_project(self):
+        pins = lambda version: json.dumps({"pins": [{"identity": "alpha", "state": {"version": version}}], "version": 3})
+        root = self.repo({**XCODE, "Shop.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved": pins("1.0.0"),
+                          "Kit/Package.swift": 'let package = Package(name: "Kit", dependencies: [.package(url: "https://x.dev/alpha", from: "1.0.0")], targets: [.target(name: "KitUI")])\n',
+                          "ShopTests/KitTests.swift": "import XCTest\nimport KitUI\nfinal class KitTests: XCTestCase {\n    func testIt() {}\n}\n"})
+        self.write(root, {"Shop.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved": pins("1.0.1")})
+        self.assertEqual(self.scope(root), {"KitTests.swift"})
+
+    def test_a_groovy_test_task_and_a_long_example(self):
+        self.assertTrue(edits.script_alters("task smoke(type: Test) {\n    systemProperty 'u', '1'\n}\n", "task smoke(type: Test) {\n    systemProperty 'u', '2'\n}\n"))
+        self.assertFalse(edits.script_alters("task docs(type: Copy) {\n    from 'a'\n}\n", "task docs(type: Copy) {\n    from 'b'\n}\n"))
+        example = "package a\n\nfunc ExampleX() {{\n\tx()\n\t// {0}\n\t// Output:\n\t// {1}\n}}\n"
+        self.assertFalse(edits.same_code("a_test.go", example.format("a", "1"), example.format("a", "2")))
+        self.assertTrue(edits.same_code("a_test.go", example.format("a", "1"), example.format("b", "1")))
+
     def test_the_suites_a_test_plan_skips(self):
         plan = lambda *names, **more: json.dumps({"testTargets": [{"skippedTests": {"suites": [{"name": n} for n in names], **more}, "target": {"name": "T"}}]})
         self.assertEqual(edits.plan_tests(plan("A", "C"), plan("B", "C")), {"A", "B"})
         self.assertIsNone(edits.plan_tests(plan("A"), plan("A", testFunctions=["x()"])))
+
+
+class SwiftTests(Edits):
+    CASE = "import XCTest\n\n{0} {{\n    func testIt() {{ {1} }}\n}}\n"
+
+    def test_a_helper_of_the_tests_is_no_test(self):
+        root = self.repo({**XCODE, "ShopTests/XCTestCase+Wait.swift": "import XCTest\n\nextension XCTestCase {\n    func waitLong() -> Int { 1 }\n}\n",
+                          "ShopTests/Fakes.swift": "import Testing\n@testable import Shop\n\nfinal class FakeRadio {\n    func listen() -> Int { 1 }\n}\n",
+                          "ShopTests/BaseCase.swift": "import XCTest\n\nclass BaseCase: XCTestCase {\n    override func setUp() { start() }\n    func start() {}\n}\n",
+                          "ShopTests/WaitTests.swift": self.CASE.format("final class WaitTests: XCTestCase", "_ = waitLong()"),
+                          "ShopTests/RadioTests.swift": self.CASE.format("final class RadioTests: XCTestCase", "_ = FakeRadio().listen()"),
+                          "ShopTests/ChildTests.swift": self.CASE.format("final class ChildTests: BaseCase", "")})
+        for path, old, new, picked in (("ShopTests/XCTestCase+Wait.swift", "{ 1 }", "{ 2 }", {"WaitTests.swift"}), ("ShopTests/Fakes.swift", "{ 1 }", "{ 2 }", {"RadioTests.swift"}),
+                                       ("ShopTests/ChildTests.swift", "{  }", "{ start() }", {"ChildTests.swift"}), ("ShopTests/BaseCase.swift", "{}", "{ print(1) }", {"ChildTests.swift"})):
+            self.edit(root, path, old, new)
+            self.assertEqual(self.scope(root), picked, path)
+            self.assertEqual([t["path"] for t in self.report(root)["projects"][0]["tests"]], [f"ShopTests/{name}" for name in picked])
+            self.edit(root, path, new, old)
