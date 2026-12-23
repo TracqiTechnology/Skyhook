@@ -32,9 +32,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      # The mcp extra is required: without it the MCP tests skip.
+      # Both are required: without the mcp extra the MCP tests skip, and without pytest those that run it.
       - name: Install
-        run: python -m pip install -e '.[mcp]'
+        run: python -m pip install -e '.[mcp]' pytest
       - name: Check the scripts
         run: shellcheck -x affected/*.sh affected/passed/*.sh tests/action/*.sh tests/action/fake-gh .github/scripts/no-skips
       # The tests this change needs, once: the push that lands it repeats none that passed here.
