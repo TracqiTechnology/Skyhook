@@ -170,6 +170,70 @@ class Browser(Edits):
         self.assertEqual(self.after((file, "live.config.ts", "live.config.ts --headed"), app=app), set())
         self.assertEqual(self.after((file, "vitest run", "vitest run --coverage"), app=app), set())
 
+    def test_the_ways_an_import_is_written(self):
+        """Each time ``/x`` shows ``part``, and only ``x.spec.ts`` opens it."""
+        part = "export function Part() {\n  return <p>1</p>;\n}\n"
+        uses = page("X", 'import { Part } from "@/part";', body="<Part />")
+        for name, files, path in (
+            ("an index that imports first", {"src/part.ts": 'import { Part } from "./in/part";\nexport { Part };\n', "src/in/part.tsx": part}, "src/in/part.tsx"),
+            ("and by default", {"src/part.ts": 'import { Part } from "./in/part";\nexport default Part;\n', "src/in/part.tsx": part,
+                                "src/app/x/page.tsx": page("X", 'import Part from "@/part";', body="<Part />")}, "src/in/part.tsx"),
+            ("paths of a base", {"src/part.tsx": part, "tsconfig.json": '{ "extends": "./tsconfig.base.json" }',
+                                 "tsconfig.base.json": '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"] } } }'}, "src/part.tsx"),
+            ("jsconfig", {"src/part.jsx": part, "tsconfig.json": None, "jsconfig.json": '{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }'}, "src/part.jsx"),
+            ("baseUrl alone", {"src/parts/part.tsx": part, "tsconfig.json": '{ "compilerOptions": { "baseUrl": "src" } }',
+                               "src/app/x/page.tsx": page("X", 'import { Part } from "parts/part";', body="<Part />")}, "src/parts/part.tsx"),
+            ("a package beside it", {"packages/ui/package.json": '{ "name": "@shop/ui" }', "packages/ui/index.tsx": part,
+                                     "src/app/x/page.tsx": page("X", 'import { Part } from "@shop/ui";', body="<Part />")}, "packages/ui/index.tsx"),
+            ("a file chosen as it runs", {"src/say/en.json": '{ "a": 1 }\n', "src/app/x/page.tsx": "export default async function X({ l }) {\n  return (await import(`../../say/${l}.json`)).default.a;\n}\n"}, "src/say/en.json"),
+            ("a style's part", {"src/app/x/x.module.scss": '@use "./sizes";\n', "src/app/x/_sizes.scss": "$a: 1px;\n",
+                                "src/app/x/page.tsx": page("X", 'import s from "./x.module.scss";', body="<p className={s.a} />")}, "src/app/x/_sizes.scss"),
+            ("a style beside it", {"src/app/x/x.module.css": '.a { composes: b from "./base.css" }\n', "src/app/x/base.css": ".b { color: red } /* 1 */\n",
+                                   "src/app/x/page.tsx": page("X", 'import s from "./x.module.css";', body="<p className={s.a} />")}, "src/app/x/base.css"),
+            ("a page in Markdown", {"src/part.tsx": part, "src/app/x/page.tsx": None, "src/app/x/page.mdx": 'import { Part } from "@/part";\n\n<Part />\n'}, "src/part.tsx"),
+            ("the older folder", {"src/app/x/page.tsx": None, "src/pages/x.tsx": uses, "src/part.tsx": part}, "src/part.tsx"),
+            ("a language in front", {"src/app/x/page.tsx": None, "src/app/[locale]/x/page.tsx": uses, "src/part.tsx": part}, "src/part.tsx"),
+            ("a page object beside the specs", {"src/part.tsx": part, "playwright.config.ts": 'export default { testDir: "./e2e/specs" };\n', "e2e/pages/x.ts": 'export const open = (page) => page.goto("/x");\n',
+                                                "e2e/specs/x.spec.ts": spec("await open(page);", imports='import { test } from "@playwright/test";\nimport { open } from "../pages/x";'),
+                                                "e2e/specs/home.spec.ts": spec('await page.goto("/");')}, "src/part.tsx"),
+            ("a second folder of specs", {"src/part.tsx": part, "playwright.config.ts": 'export default { projects: [{ testDir: "./e2e" }, { testDir: "./more" }] };\n',
+                                          "e2e/x.spec.ts": None, "more/x.spec.ts": spec('await page.goto("/x");')}, "src/part.tsx"),
+            ("specs by another name", {"src/part.tsx": part, "playwright.config.ts": 'export default { testDir: "./more", testMatch: "**/*.e2e.ts" };\n', "more/home.e2e.ts": spec('await page.goto("/");'),
+                                       "more/x.e2e.ts": spec('await page.goto("/x");')}, "src/part.tsx"),
+            ("the start of the address by name", {"src/part.tsx": part, "src/app/x/page.tsx": None, "src/app/shop/x/page.tsx": uses,
+                                                  "e2e/x.spec.ts": 'const AT = "/shop";\n' + spec("await page.goto(`${AT}/x`);")}, "src/part.tsx"),
+        ):
+            with self.subTest(name):
+                app = {**APP, "src/part.tsx": None, "src/app/x/page.tsx": uses, "e2e/x.spec.ts": spec('await page.goto("/x");'), **files}
+                root = self.repo({k: v for k, v in app.items() if v is not None})
+                self.edit(root, path, "1" if "1" in app[path] else "red", "2" if "1" in app[path] else "blue")
+                self.assertEqual(self.scope(root), {"x.e2e.ts" if "more/x.e2e.ts" in files else "x.spec.ts"})
+
+    def test_what_runs_before_the_specs(self):
+        for name, files in (("a project of its own", {"e2e/login.setup.ts": spec('await page.goto("/shop/bills/new");')}),
+                            ("globalSetup", {"start/login.ts": spec('await page.goto("/shop/bills/new");'), "playwright.config.ts": 'export default { testDir: "./e2e", globalSetup: "./start/login" };\n'})):
+            with self.subTest(name):
+                self.assertEqual(self.after(("src/app/(shop)/shop/bills/new/page.tsx", "<main>", "<main id='a'>"), app={**APP, **files}), "all")
+
+    def test_a_file_that_only_its_name_leads_to(self):
+        reads = 'import fs from "fs";\n\nexport default function X() {\n  return fs.readFileSync(path.join(process.cwd(), "content", "a.json"));\n}\n'
+        app = {**APP, "src/app/x/page.tsx": reads, "content/a.json": '{ "a": 1 }\n', "other/b.json": '{ "a": 1 }\n'}
+        self.assertEqual(self.after(("content/a.json", "1", "2"), app=app), "all")
+        self.assertEqual(self.after(("other/b.json", "1", "2"), app=app), set())
+
+    def test_a_suite_in_a_folder_of_its_own(self):
+        """It drives the app above it, or the only one, and what is around that app is its own."""
+        for suite in ("shots", "apps/shots"):
+            with self.subTest(suite):
+                app = {k: v for k, v in APP.items() if not k.startswith(("e2e/", "live/", "playwright"))} if suite == "shots" else {
+                    f"apps/web/{k}": v for k, v in APP.items() if not k.startswith(("e2e/", "live/", "playwright"))}
+                home = "" if suite == "shots" else "apps/web/"
+                app.update({f"{suite}/playwright.config.ts": 'export default { testDir: "." };\n', f"{suite}/bills.spec.ts": spec('await page.goto("/shop/bills");'),
+                            f"{suite}/home.spec.ts": spec('await page.goto("/");')})
+                self.assertEqual(self.after((home + "src/features/list.tsx", "<ul />", "<ol />"), app=app), {"bills.spec.ts"})
+                self.assertEqual(self.after((home + "next.config.ts", "false", "true"), app=app), "all")
+                self.assertEqual(self.after((home + "package.json", "next dev", "next dev --turbo"), app=app), "all")
+
     def test_an_app_whose_pages_nothing_names(self):
         app = {k: v for k, v in APP.items() if not k.startswith("src/app/")}
         self.assertEqual(self.after(("src/lib/prices.ts", "[1]", "[2]"), app=app), "all")
@@ -189,7 +253,7 @@ class Browser(Edits):
 class Addresses(Edits):
     def test_the_pages_an_address_means(self):
         root = self.repo(APP)
-        site = Site("", list(APP), root, "e2e/")
+        site = Site("", list(APP), root)
 
         def opened(text):
             return sorted(re.sub(r"^src/app/|\(\w+\)/|/?(?:page|route)\.tsx?$", "", p) or "/" for p in site.opened(text))

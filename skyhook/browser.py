@@ -17,18 +17,31 @@ from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Op
 from . import edits, grammars
 
 _CODE = re.compile(r"\.[cm]?[jt]sx?$")
-_ENDINGS = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".css", ".json",
-            "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs")
+_STYLE = re.compile(r"\.(?:css|s[ac]ss|less)$")
+_ENDINGS = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".css", ".scss", ".sass", ".less", ".json",
+            "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs", "/_index.scss")
+_TEST = re.compile(r"\.(?:test|spec|stories)\.[cm]?[jt]sx?$|(?:^|/)__(?:tests|mocks)__/")
 #: What Next.js puts around a page, from every folder above it.
-_AROUND = re.compile(r"/(?:layout|template|loading|error|not-found|default|global-error|forbidden|unauthorized)\.[jt]sx?$")
-_ROUTE = re.compile(r"^(?P<folder>(?:.*/)?)(?P<kind>page|route)\.[jt]sx?$")
+_AROUND = re.compile(r"(?:^|/)(?:layout|template|loading|error|not-found|default|global-error|forbidden|unauthorized"
+                     r"|sitemap|robots|manifest|icon|apple-icon|opengraph-image|twitter-image)\.[jt]sx?$")
+_ROUTE = re.compile(r"^(?P<folder>(?:.*/)?)(?P<kind>page|route)\.(?:[jt]sx?|mdx?)$")
+#: The older `pages/` folder: what is around every page there, and a page.
+_AROUND_OLD = re.compile(r"^_(?:app|document|error)\.[jt]sx?$|^(?:404|500)\.[jt]sx?$")
+_ROUTE_OLD = re.compile(r"^(?P<name>(?!_)[^.]+(?:\.\.\.[^.]+)?)\.[jt]sx?$")
 #: And what runs in front of every page.
 _ALWAYS = re.compile(r"^(?:src/)?(?:proxy|middleware|instrumentation|instrumentation-client)\.[jt]s$")
+#: What runs before the specs.
+_BEFORE = re.compile(r"\.(?:setup|teardown)\.[cm]?[jt]s$")
+#: A first folder that a visitor needn't write.
+_LANGUAGE = re.compile(r"^\[(?:locale|lang|language|lng)\]$")
 #: How the app is built and served.
-_CONFIG = re.compile(r"^(?:next|postcss|tailwind|playwright)\.config\.\w+$|^tsconfig\.json$|^\.env(?:\.\w+)?$|^\.npmrc$|^\.nvmrc$")
+_CONFIG = re.compile(r"^(?:next|postcss|tailwind|playwright)\.config\.\w+$|^[jt]sconfig[\w.]*\.json$|^\.env(?:\.\w+)*$|^\.npmrc$|^\.nvmrc$|^\.browserslistrc$")
 #: Used without anything importing them.
 _EVERYWHERE = frozenset(("next", "react", "react-dom", "typescript"))
 ALL = "*"
+#: How a declaration is come by: from a spec, whose addresses are pages it opens; from a page, whose
+#: addresses are links, and only its own handlers are called; or by import alone.
+SPEC, PAGE, IMPORT = "spec", "page", "import"
 
 Node = Tuple[str, str]  # a file, and the name of a top-level declaration in it: "" for what runs on import, ALL for any
 
@@ -152,19 +165,42 @@ def parse(path: str, text: str) -> Module:
 
 
 class Site:
-    """A web app and the specs that drive it."""
+    """A web app and the specs that drive it. ``root`` is the folder of the app, ``suite`` that of the
+    Playwright configuration, and ``files`` all of the repository's."""
 
-    def __init__(self, root: str, files: Iterable[str], top: Path, folder: str) -> None:
-        self.root, self.top, self.folder = root, top, folder
+    def __init__(self, root: str, files: Iterable[str], top: Path, suite: Optional[str] = None) -> None:
+        self.root, self.top = root, top
+        self.suite = root if suite is None else suite
         self.files = set(files)
         self._parsed: Dict[str, Module] = {}
-        self._led: Dict[Tuple[Node, bool], FrozenSet[Node]] = {}
+        self._led: Dict[Tuple[Node, str], FrozenSet[Tuple[Node, str]]] = {}
+        self._aliased: Dict[str, List[Tuple[str, str]]] = {}
+
+    @classmethod
+    def of(cls, suite: str, files: Iterable[str], top: Path) -> "Site":
+        """The app that a suite drives: the one in its folder, or in the nearest folder above, or the only one there is."""
+        files = set(files)
+        above = [str(p) for p in PurePosixPath(suite).parents if str(p) != "."] + [""] if suite else []
+        apps = {posixpath.dirname(p) for p in files if re.fullmatch(r"next\.config\.\w+", posixpath.basename(p))}
+        for root in [suite, *above, *(apps if len(apps) == 1 else ())]:
+            site = cls(root, files, top, suite)
+            if site.pages:
+                return site
+        return cls(suite, files, top)
+
+    def is_config(self, path: str) -> bool:
+        """Whether a file says how the app, or this suite, is built and started."""
+        folder, _, name = path.rpartition("/")
+        return bool(_CONFIG.search(name)) and (folder == self.suite or (folder == self.root and not name.startswith("playwright.")))
 
     def path(self, inner: str) -> str:
         return f"{self.root}/{inner}".lstrip("/") if self.root else inner
 
     def inner(self, path: str) -> str:
         return path[len(self.root) + 1:] if self.root else path
+
+    def is_inside(self, path: str) -> bool:
+        return not self.root or path.startswith(self.root + "/")
 
     def text(self, path: str) -> str:
         try:
@@ -177,69 +213,160 @@ class Site:
             self._parsed[path] = parse(path, self.text(path)) if _CODE.search(path) else _NOTHING
         return self._parsed[path]
 
-    @cached_property
-    def _aliases(self) -> List[Tuple[str, str]]:
-        """``paths`` in tsconfig.json, as ``(the start of a name, the folder it stands for)``."""
-        text = "\n".join(edits.plain("tsconfig.js", self.text(self.path("tsconfig.json"))))
-        try:
-            options = json.loads(re.sub(r",(\s*[}\]])", r"\1", text)).get("compilerOptions") or {}
-        except (ValueError, AttributeError):
-            return []
-        base = options.get("baseUrl") or "."
-        return sorted(((name.rstrip("*"), posixpath.join(base, to.rstrip("*"))) for name, places in (options.get("paths") or {}).items() for to in places), key=lambda a: -len(a[0]))
+    # -- what an import means ----------------------------------------------------------------------
 
-    def find(self, origin: str, place: str) -> str:
-        """The file that an import in the one at ``place`` means, or "" for a package."""
-        tried = [posixpath.join(posixpath.dirname(place), origin)] if origin.startswith(".") else [
-            self.path(posixpath.join(to, origin[len(name):])) for name, to in self._aliases if name and origin.startswith(name)]
+    def _options(self, path: str, seen: Tuple[str, ...] = ()) -> Tuple[Optional[str], Dict[str, List[str]]]:
+        """``baseUrl`` and ``paths`` of a tsconfig.json, or of the one that it extends, as paths of the repository."""
+        text = "\n".join(edits.plain("tsconfig.js", self.text(path)))
+        try:
+            whole = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
+            options = whole.get("compilerOptions") or {}
+        except (ValueError, AttributeError):
+            return None, {}
+        folder = posixpath.dirname(path)
+        base: Optional[str] = None
+        paths: Dict[str, List[str]] = {}
+        above = whole.get("extends")
+        for each in above if isinstance(above, list) else [above]:
+            found = [p for p in (posixpath.normpath(posixpath.join(folder, str(each) + end)) for end in ("", ".json")) if each and p in self.files and p not in seen]
+            if found:
+                theirs = self._options(found[0], (*seen, path))
+                base, paths = theirs[0] if theirs[0] is not None else base, theirs[1] or paths
+        if isinstance(options.get("baseUrl"), str):
+            base = posixpath.normpath(posixpath.join(folder, options["baseUrl"]))
+        if isinstance(options.get("paths"), dict):
+            start = base if base is not None else folder
+            paths = {name: [posixpath.join(start, str(to)) for to in places] for name, places in options["paths"].items() if isinstance(places, list)}
+        return base, paths
+
+    def _aliases(self, place: str) -> List[Tuple[str, str]]:
+        """``(the start of a name, the folder it stands for)`` for the code at ``place``."""
+        homes = [self.suite, self.root] if place.startswith(self.suite + "/") else [self.root]
+        config = next((p for home in homes for name in ("tsconfig.json", "jsconfig.json") for p in [f"{home}/{name}".lstrip("/")] if p in self.files), "")
+        if config not in self._aliased:
+            base, paths = self._options(config) if config else (None, {})
+            out = [(name.rstrip("*"), to.rstrip("*")) for name, places in paths.items() for to in places]
+            self._aliased[config] = sorted(out, key=lambda a: -len(a[0])) + ([("", base + "/" if base not in ("", ".") else "")] if base is not None else [])
+        return self._aliased[config]
+
+    @cached_property
+    def _packages_here(self) -> Dict[str, str]:
+        """The packages of this repository, by name, each with its folder."""
+        out = {}
+        for path in self.files:
+            if path.endswith("/package.json") and "node_modules/" not in path:
+                data = edits.from_json(self.text(path))
+                if isinstance(data, dict) and isinstance(data.get("name"), str):
+                    out[data["name"]] = posixpath.dirname(path)
+        return out
+
+    def find(self, origin: str, place: str) -> List[str]:
+        """The files that an import in the one at ``place`` may mean. None of them for a package from elsewhere."""
+        if origin.startswith("."):
+            tried = [posixpath.join(posixpath.dirname(place), origin)]
+        else:
+            tried = [to + origin[len(name):] for name, to in self._aliases(place) if origin.startswith(name)]
+            package = next((name for name in self._packages_here if origin == name or origin.startswith(name + "/")), "")
+            if package:
+                folder, below = self._packages_here[package], origin[len(package):]
+                shown = [self._entry(folder)] if not below else []
+                tried += [folder + (below or "/" + each) for each in shown] + [f"{folder}/src{below}", folder + below]
         for each in tried:
-            plain = posixpath.normpath(each)
-            for ending in _ENDINGS:
-                if plain + ending in self.files:
-                    return plain + ending
-            bare = re.sub(r"\.[cm]?js$", "", plain)
-            found = next((bare + e for e in (".ts", ".tsx", ".mts") if bare != plain and bare + e in self.files), "")
+            found = self._file(each)
             if found:
                 return found
-        return ""
+            if not origin.startswith(".") and any(origin == n or origin.startswith(n + "/") for n in self._packages_here) and each == tried[-1]:
+                # Its entry may be made by a build: any of its code, then.
+                return sorted(p for p in self.files if p.startswith(folder + "/") and _CODE.search(p) and not _TEST.search(p))
+        return []
+
+    def _entry(self, folder: str) -> str:
+        data = edits.from_json(self.text(f"{folder}/package.json"))
+        shown = data.get("exports") if isinstance(data, dict) else None
+        shown = shown.get(".") if isinstance(shown, dict) and "." in shown else shown
+        for given in (shown, data.get("module"), data.get("main")) if isinstance(data, dict) else ():
+            while isinstance(given, dict):
+                given = given.get("source") or given.get("import") or given.get("default")
+            if isinstance(given, str):
+                return given
+        return "index"
+
+    def _file(self, given: str) -> List[str]:
+        plain = posixpath.normpath(given)
+        if "\0" in plain:  # `import(`./${name}.json`)`
+            if not plain.strip("\0/.") or plain.startswith("\0"):
+                return []
+            like = re.compile("[^/]*".join(map(re.escape, plain.split("\0"))) + r"(?:\.\w+|/index\.\w+)?")
+            return sorted(p for p in self.files if like.fullmatch(p))
+        for ending in _ENDINGS:
+            if plain + ending in self.files:
+                return [plain + ending]
+        folder, _, name = plain.rpartition("/")
+        partial = [p for ending in ("", ".scss", ".sass") for p in [f"{folder}/_{name}{ending}".lstrip("/")] if p in self.files]
+        bare = re.sub(r"\.[cm]?jsx?$", "", plain)
+        return partial[:1] or [bare + e for e in (".ts", ".tsx", ".mts") if bare != plain and bare + e in self.files][:1]
 
     # -- the pages ---------------------------------------------------------------------------------
 
     @cached_property
-    def app(self) -> str:
-        """The folder of the app's pages, or "" when it isn't a Next.js app with one."""
-        return next((folder for folder in ("src/app/", "app/") if any(p.startswith(self.path(folder)) and _ROUTE.search(p) for p in self.files)), "")
+    def _folders(self) -> List[Tuple[str, bool]]:
+        """The folders with the app's pages, each with whether it is the older `pages/`."""
+        out = []
+        for folder, old in (("src/app/", False), ("app/", False), ("src/pages/", True), ("pages/", True)):
+            start = self.path(folder)
+            if any(p.startswith(start) and (_CODE.search(p) if old else _ROUTE.search(p)) for p in self.files):
+                out.append((start, old))
+        return out
 
     @cached_property
     def pages(self) -> List[Tuple[Tuple[str, ...], str]]:
         """``(the parts of the address, the file)``. A part that is filled in is ``[x]``, and several are ``[...x]``."""
-        start = self.path(self.app)
         out = []
-        for path in sorted(self.files) if self.app else ():
-            found = _ROUTE.search(path[len(start):]) if path.startswith(start) else None
-            if found:
-                parts = [p for p in found.group("folder").split("/") if p and not re.match(r"\((?!\.)[^)]*\)$|@", p)]
-                out.append((tuple(re.sub(r"^\(\.+\)", "", p) for p in parts), path))
+        for start, old in self._folders:
+            for path in sorted(self.files):
+                inner = path[len(start):] if path.startswith(start) and not _TEST.search(path) else ""
+                if old:
+                    folder, _, file = inner.rpartition("/")
+                    found = _ROUTE_OLD.search(file) if not _AROUND_OLD.search(inner) else None
+                    parts = [p for p in folder.split("/") if p] + ([found.group("name")] if found and found.group("name") != "index" else [])
+                else:
+                    found = _ROUTE.search(inner)
+                    parts = [re.sub(r"^(?:\(\.+\))+", "", p) for p in (found.group("folder") if found else "").split("/") if p and not re.match(r"\((?!\.)[^)]*\)$|@", p)]
+                if found:
+                    out.append((tuple(parts), path))
         return out
+
+    def is_handler(self, page: str) -> bool:
+        """Whether code calls it, and nobody opens it."""
+        return bool(re.search(r"(?:^|/)route\.[jt]sx?$", page)) or any(old and page.startswith(start + "api/") for start, old in self._folders)
 
     def around(self, page: str) -> List[str]:
         """The layouts and the like around a page."""
-        folders = [str(p) for p in PurePosixPath(page).parents]
-        slots = [str(PurePosixPath(p).parent) for p in self._special]
-        return [path for path, folder in zip(self._special, slots) if folder in folders or (PurePosixPath(folder).name.startswith("@") and str(PurePosixPath(folder).parent) in folders)]
+        old = next((start for start, old in self._folders if old and page.startswith(start)), "")
+        if old:
+            return [p for p in self.files if p.startswith(old) and _AROUND_OLD.search(p[len(old):])]
+        folders = {str(p) for p in PurePosixPath(page).parents}
+        out = []
+        for path in self._special:
+            folder = PurePosixPath(path).parent
+            slot = next((p.parent for p in [folder, *folder.parents] if p.name.startswith("@")), None)
+            if str(folder) in folders or (slot is not None and str(slot) in folders):
+                out.append(path)
+        return out
 
     @cached_property
     def _special(self) -> List[str]:
-        return sorted(p for p in self.files if self.app and p.startswith(self.path(self.app)) and (_AROUND.search("/" + p) or "/@" in p and _ROUTE.search(p)))
+        return sorted(p for start, old in self._folders if not old for p in self.files
+                      if p.startswith(start) and not _TEST.search(p) and (_AROUND.search(p) or "/@" in p and _ROUTE.search(p)))
 
     def opened(self, text: str) -> List[str]:
         """The pages and handlers that an address in the code may mean. ``\\0`` in it stands for anything."""
-        pattern = text.startswith("\1")
-        if pattern:  # a regular expression
+        if text.startswith("\1"):  # a regular expression
             text = re.sub(r"\\([/.?+-])", r"\1", text[1:])
             text = re.sub(r"\[\^?[^\]]*\][*+]?|\\[dws][*+]?|\([^()]*\)[?*+]?|\.[*+]", "\0", text).replace("^", "").replace("$", "")
             text = text[text.index("/"):] if "/" in text else ""
-        text = re.sub(r"^(?:https?://(?:localhost|127\.0\.0\.1|\0)(?::[\d\0]+)?|\*\*|\0)(?=/)", "", text)
+        started = text.startswith("\0/")  # `${BASE}/bills`: a site, or a page above it
+        text = re.sub(r"^(?:https?://(?:localhost|127\.0\.0\.1|\0)(?::[\d\0]+)?|\*\*|\0|\.)(?=/)", "", text)
         address = re.split(r"[?#]", text, maxsplit=1)[0]
         if not address.startswith("/") or address.startswith("//") or re.search(r"\s", address):
             return []
@@ -247,79 +374,100 @@ class Site:
         parts = [p for p in address.split("/") if p] + (["\0"] if unfinished else [])
         if parts and not any(p.strip("\0") for p in parts):
             return []
-        fits = [(score, page) for page_parts, page in self.pages for score in [_fits(page_parts, parts)] if score is not None]
+        fits = self._fitting(parts)
         if unfinished:
-            fits += [(score, page) for page_parts, page in self.pages for score in [_fits(page_parts, parts[:-1])] if score is not None]
-            return [page for _, page in fits]
+            return [page for _, page in fits + self._fitting(parts[:-1])]
         best = max((score for score, _ in fits), default=None)
-        return [page for score, page in fits if score == best or "\0" in address]
+        out = [page for score, page in fits if score == best or "\0" in address]
+        if started and any("\0" not in part for part in parts):
+            out += [page for given, page in self.pages if len(given) > len(parts) and page not in out
+                    and all(a == b for a, b in zip(given[-len(parts):], parts) if "\0" not in b)]
+        # The app may add the visitor's language to it.
+        return out + [page for score, page in self._fitting(parts, True) if page not in out]
+
+    def _fitting(self, parts: Sequence[str], spoken: bool = False) -> List[Tuple[Tuple[int, ...], str]]:
+        return [(score, page) for page_parts, page in self.pages if not spoken or (page_parts and _LANGUAGE.search(page_parts[0]))
+                for score in [_fits(page_parts[1:] if spoken else page_parts, parts)] if score is not None]
 
     # -- the graph ---------------------------------------------------------------------------------
 
-    def _next(self, node: Node, addresses: bool = True) -> Set[Node]:
+    def _next(self, node: Node, by: str) -> Set[Tuple[Node, str]]:
         path, name = node
-        if path.endswith(".css"):
+        out: Set[Tuple[Node, str]] = set()
+
+        def lead(files: Iterable[str], theirs: str = ALL, by: str = by) -> bool:
+            before = len(out)
+            out.update(((file, theirs if _CODE.search(file) else ALL), by) for file in files if file != path)
+            return len(out) > before
+
+        if re.search(r"\.mdx?$", path):
+            for each in re.findall(r"^\s*(?:import|export)\b[^\"']*[\"']([^\"']+)[\"']", self.text(path), re.M):
+                lead(self.find(each, path))
+            return out
+        if _STYLE.search(path):
             text = self.text(path)
-            named = re.findall(r"@import\s+(?:url\()?[\"']([^\"']+)", text)
-            return {(f, ALL) for each in named for f in [self.find(each if each.startswith((".", "@", "~")) else "./" + each, path)] if f} | {
-                (self.path("public" + each), ALL) for each in re.findall(r"url\([\"']?(/[^\"')?#]+)", text) if self.path("public" + each) in self.files}
+            for each in re.findall(r"@(?:import|use|forward|reference|config|plugin)\s+(?:url\()?[\"']([^\"']+)|\bfrom\s+[\"']([^\"']+)[\"']", text):
+                given = each[0] or each[1]
+                _ = lead(self.find(given, path)) or lead(self.find("./" + given, path))
+            for each in re.findall(r"url\([\"']?([^\"')?#]+)", text):
+                lead(self._served(each) if each.startswith("/") else self.find("./" + each, path))
+            return out
         module = self.module(path)
-        out: Set[Node] = {(path, "")} if name else set()
+        if name:
+            out.add(((path, ""), by))
         if name == ALL:
-            return out | {(path, each) for each in module.names} | {n for each in module.passed_on for n in self._passed(path, each)} | {
-                (found, ALL) for origin in module.stars for found in [self.find(origin, path)] if found}
+            out |= {((path, each), by) for each in module.names}
+            for each in module.passed_on:
+                self._pass_on(path, each, lead)
+            for origin in module.stars:
+                lead(self.find(origin, path))
+            return out
         given = module.names.get(name)
         if given is None:
-            return out | self._passed(path, name)
+            self._pass_on(path, name, lead)
+            return out
         for word in given.words:
             if word in module.names and word != name:
-                out.add((path, word))
+                out.add(((path, word), by))
             elif word in module.imports:
                 origin, theirs = module.imports[word]
-                found = self.find(origin, path)
-                if found:
-                    out.add((found, theirs if _CODE.search(found) else ALL))
-        ours = path.startswith(self.path(self.folder))
+                lead(self.find(origin, path), theirs)
         for text in given.strings:
-            if text.startswith((".", "@", "~")) or "/" in text and not text.startswith(("/", "\1")):
-                found = self.find(text, path) or (self.path(posixpath.normpath(text)) if self.path(posixpath.normpath(text)) in self.files else "")
-                if found and found != path:
-                    out.add((found, ALL))
+            if "/" in text and not text.startswith(("/", "\1", "\0")) and not re.search(r"\s", text):
+                if lead(self.find(text, path) or self._file(self.path(text))):
                     continue
-            if text.startswith("/") and self.path("public" + text) in self.files:
-                out.add((self.path("public" + text), ALL))
-            elif not addresses:
-                continue
-            elif not ours and "/" in text:  # the app calls its own handlers; which of its links a spec follows, the spec says
-                out.update((page, ALL) for page in self.opened(text) if "/route." in page)
-            elif ours:
+            if text.startswith("/"):
+                lead(self._served(text))
+            if by != IMPORT and "/" in text:
                 for page in self.opened(text):
-                    out.add((page, ALL))
-                    out.update((each, ALL) for each in self.around(page))
+                    if by == SPEC or self.is_handler(page):
+                        lead([page, *(self.around(page) if not self.is_handler(page) else [])], ALL, PAGE)
         return out
 
-    def _passed(self, path: str, name: str) -> Set[Node]:
-        module = self.module(path)
-        if name in module.passed_on:
-            origin, theirs = module.passed_on[name]
-            found = self.find(origin, path)
-            return {(found, theirs)} if found else set()
-        return {(found, name) for origin in module.stars for found in [self.find(origin, path)] if found}
+    def _served(self, address: str) -> List[str]:
+        """The files in `public/` that an address means."""
+        return self._file(self.path("public" + address)) if address.strip("/\0") else []
 
-    def reach(self, starts: Iterable[Node], addresses: bool = True) -> Dict[str, Set[str]]:
-        """``{file: the names in it}`` for all that these lead to, through ``addresses`` too or only by import."""
-        seen: Set[Node] = set()
-        waiting = list(starts)
+    def _pass_on(self, path: str, name: str, lead: Any) -> None:
+        module = self.module(path)
+        found = module.passed_on.get(name) or module.imports.get(name)  # `import { a } from "./a"; export { a }`
+        for origin, theirs in [found] if found else [(origin, name) for origin in module.stars]:
+            lead(self.find(origin, path), theirs)
+
+    def reach(self, starts: Iterable[Node], by: str) -> Dict[str, Set[str]]:
+        """``{file: the names in it}`` for all that these lead to."""
+        seen: Set[Tuple[Node, str]] = set()
+        waiting = [(node, by) for node in starts]
         while waiting:
-            node = waiting.pop()
-            if node in seen:
+            each = waiting.pop()
+            if each in seen:
                 continue
-            seen.add(node)
-            if (node, addresses) not in self._led:
-                self._led[node, addresses] = frozenset(self._next(node, addresses))
-            waiting += self._led[node, addresses] - seen
+            seen.add(each)
+            if each not in self._led:
+                self._led[each] = frozenset(self._next(*each))
+            waiting += self._led[each] - seen
         out: Dict[str, Set[str]] = {}
-        for path, name in seen:
+        for (path, name), _ in seen:
             out.setdefault(path, set()).add(name)
         return out
 
@@ -338,43 +486,111 @@ class Site:
         out |= {name for name in {*old.passed_on, *new.passed_on} if old.passed_on.get(name) != new.passed_on.get(name)}
         return out | ({ALL} if old.stars != new.stars else set())
 
-
     # -- what a change comes to --------------------------------------------------------------------
 
     @cached_property
     def _set_up(self) -> Set[str]:
         """The files that say how the app and the browser are started, with all that these name."""
-        starts = [p for p in self.files if _CONFIG.search(self.inner(p))]
-        found = set(self.reach(((p, ALL) for p in starts), False))
+        found = set(self.reach([(p, ALL) for p in self.files if self.is_config(p)], IMPORT))
         for path in list(found):
             for name in self.module(path).names.values():
-                words = {word for text in name.strings for word in text.split()}  # `"node e2e/server.mjs --port 1"`
-                found |= {p for word in words for p in [self.path(posixpath.normpath(word))] if "/" in word and p in self.files and not p.startswith(self.path(self.app or "\0"))}
-        return found | set(self.reach(((p, ALL) for p in found if _CODE.search(p)), False))
+                words = {word for text in name.strings for word in text.split() if "/" in word and "\0" not in word}  # `"node e2e/server.mjs --port 1"`
+                found |= {p for word in words for p in self._file(self.path(word)) if not any(p.startswith(start) for start, _ in self._folders)}
+        return found | set(self.reach([(p, ALL) for p in found if _CODE.search(p)], IMPORT))
+
+    @cached_property
+    def _app(self) -> Dict[str, Set[str]]:
+        """All that any page leads to."""
+        return self.reach([(p, ALL) for _, page in self.pages for p in [page, *self.around(page)]] + self._in_front, PAGE)
+
+    @cached_property
+    def _in_front(self) -> List[Node]:
+        return [(p, ALL) for p in self.files if self.is_inside(p) and _ALWAYS.search(self.inner(p))]
 
     def need(self, specs: Sequence[str], texts: Mapping[str, Tuple[str, str]]) -> Tuple[Dict[str, str], str]:
         """``({spec: why}, the reason to run them all)`` for files with these texts before and after."""
         changed: Dict[str, Set[str]] = {}
         for path, (before, after) in texts.items():
-            inner = self.inner(path)
-            if inner == "package.json" or PurePosixPath(inner).name in _LOCKS:
-                packages = _packages(before, after) if inner in ("package.json", "package-lock.json") else None
+            folder, _, name = path.rpartition("/")
+            homes = (self.root, self.suite)
+            if name in _LOCKS or (name == "package.json" and folder in homes):
+                if not any(not folder or home == folder or home.startswith(folder + "/") for home in homes):  # a workspace's is in a folder above
+                    continue
+                packages = _packages(before, after) if name in ("package.json", "package-lock.json") else None
                 using = self._using(packages) if packages is not None else None
                 if using is None:
                     return {}, f"{path} changed"
                 for place, names in using.items():
                     changed.setdefault(place, set()).update(names)
-            elif path in self._set_up or _CONFIG.search(inner):
+            elif path in self._set_up or self.is_config(path):
                 return {}, f"{path} changed"
             else:
-                changed.setdefault(path, set()).update(self.changed(path, before, after))
-        if not self.app and any(_CODE.search(p) and not p.startswith(self.path(self.folder)) for p in changed):
-            return {}, "nothing says which pages there are"
-        first = self._hit(self.reach([(p, ALL) for p in self.files if _ALWAYS.search(self.inner(p))], False), changed)
-        if first:
-            return {}, f"{first} runs in front of every page"
-        found = ((spec, self._hit(self.reach([(spec, ALL)]), changed)) for spec in specs)
-        return {spec: "changed" if spec in changed else f"opens a page that {path} is part of" for spec, path in found if path}, ""
+                names = self.changed(path, before, after)
+                if names:
+                    changed.setdefault(path, set()).update(names)
+        if not self.pages:
+            first = next((p for p in changed if p not in specs and (_CODE.search(p) or _STYLE.search(p)) and not _TEST.search(p)), "")
+            if first:
+                return {}, f"nothing says which pages {first} is part of"
+        before_all = [p for p in self.files if p in self._config_strings or (_BEFORE.search(p) and any(p.startswith(posixpath.dirname(s) + "/") or posixpath.dirname(s).startswith(posixpath.dirname(p)) for s in specs))]
+        for starts, by, why in ((self._in_front, IMPORT, "runs in front of every page"), ([(p, ALL) for p in before_all], SPEC, "is part of what every spec starts with")):
+            first = self._hit(self.reach(starts, by), changed)
+            if first:
+                return {}, f"{first} {why}"
+        out: Dict[str, str] = {}
+        met: Set[str] = set()
+        pages = {page for _, page in self.pages if not self.is_handler(page)}
+        for spec in specs:
+            reached = self.reach([(spec, ALL)], SPEC)
+            met.update(reached)
+            path = self._hit(reached, changed)
+            if path:
+                out[spec] = "changed" if spec in changed else f"opens a page that {path} is part of"
+            elif not pages & set(reached) and pages:
+                path = self._hit(self._app, changed)
+                if path:
+                    out[spec] = f"names no page that is known, and {path} is part of one"
+        unknown = next((p for p in sorted(changed) if p not in met and p not in self._app and self._is_named(p)), "")
+        return ({}, f"{unknown} changed, and nothing says which pages it is part of") if unknown else (out, "")
+
+    @cached_property
+    def _config_strings(self) -> Set[str]:
+        """What `globalSetup` and `globalTeardown` name."""
+        out: Set[str] = set()
+        for path in self.files:
+            if self.is_config(path) and posixpath.basename(path).startswith("playwright."):
+                for given in re.findall(r"\bglobal(?:Setup|Teardown)\s*:[^\"'`\n]*[\"'`]([^\"'`]+)", self.text(path)):
+                    out.update(self.find(given if given.startswith(".") else "./" + given, path))
+        return out
+
+    def _is_named(self, path: str) -> bool:
+        """Whether the app may use a file that no page was found to lead to: some code of it names the file, or the folder of a file that is no code."""
+        if _TEST.search(path):
+            return False
+        file = PurePosixPath(path)
+        stem = file.name.partition(".")[0].lstrip("_")
+        if _CODE.search(path) or _STYLE.search(path):
+            return (file.parent.name if stem == "index" else stem) in self._unfound or file.name in self._unfound
+        return file.name in self._said or (bool(({stem, file.parent.name} - {""}) & self._said) and any(each.endswith(file.suffix) for each in self._said))
+
+    @cached_property
+    def _said(self) -> Set[str]:
+        """The parts of every path in the app's code, and every word on its own: `path.join("content", "a.json")`."""
+        return {part for path in self._app for name in self.module(path).names.values() for text in name.strings if not re.search(r"\s", text)
+                for part in re.split(r"[/\0]", text)}
+
+    @cached_property
+    def _unfound(self) -> Set[str]:
+        """The parts of what the app's code imports from the repository, where nothing was found."""
+        out: Set[str] = set()
+        for path in self._app:
+            module = self.module(path)
+            given = {origin for origin, _ in [*module.imports.values(), *module.passed_on.values()]} | set(module.stars)
+            given |= {text for name in module.names.values() for text in name.strings if text.startswith(("./", "../")) and not re.search(r"\s", text)}
+            for origin in given:
+                if (origin.startswith(".") or any(name and origin.startswith(name) for name, _ in self._aliases(path))) and not self.find(origin, path):
+                    out.update(re.split(r"[/\0]", origin))
+        return out
 
     @staticmethod
     def _hit(reached: Mapping[str, Set[str]], changed: Mapping[str, Set[str]]) -> str:
@@ -383,7 +599,8 @@ class Site:
 
     def _using(self, packages: Set[str]) -> Optional[Dict[str, Set[str]]]:
         """The code that uses these packages. None when one is used without saying so."""
-        dev = edits.from_json(self.text(self.path("package.json"))).get("devDependencies") or {}
+        dev = {name for home in (self.root, self.suite) for data in [edits.from_json(self.text(f"{home}/package.json".lstrip("/")))]
+               if isinstance(data, dict) for name in data.get("devDependencies") or ()}
         config = "\n".join(self.text(p) for p in self._set_up if _CODE.search(p))
         out: Dict[str, Set[str]] = {}
         for package in packages:

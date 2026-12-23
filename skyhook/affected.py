@@ -403,8 +403,8 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], te
 def _in_a_browser(root: Path, project: Playwright, changes: Mapping[str, Sequence[int]], texts: Mapping[str, Tuple[str, str]], every: str) -> Need:
     """The specs that open a page which what changed is part of."""
     ci = next((p for p in changes if _CI.search(p) and edits.workflow_alters(p, *texts[p], project.called, project.tool)), "") or _ahead(root, project, list(changes), texts)
-    mine = {p: texts[p] for p in changes if p.startswith(project.root) and not _is_doc(p) and not _CI.search(p)}
-    chosen, everything = ({}, every or f"{ci} changed") if every or ci else Site(project.root, {*project.files, *mine}, root, project.folder).need(project.tests, mine)
+    mine = {p: texts[p] for p in changes if not _is_doc(p) and not _CI.search(p)}
+    chosen, everything = ({}, every or f"{ci} changed") if every or ci else Site.of(project.root, {*project.all_files, *mine}, root).need(project.tests, mine)
     everything = everything if project.tests else ""
     return Need({t: everything for t in project.tests} if everything else chosen, everything, "", set(), False, set(), [])
 

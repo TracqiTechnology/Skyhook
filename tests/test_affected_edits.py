@@ -126,6 +126,16 @@ class Workflows(Edits):
             with self.subTest(new):
                 self.assertEqual(self.after(old, new), "all")
 
+    def test_values_that_start_on_the_next_line(self):
+        """As Prettier writes them."""
+        long = WORKFLOW.replace("    timeout-minutes: 10\n", "    needs:\n      [\n        lint,\n        other,\n      ]\n    if:\n      github.event_name == 'push' ||\n      github.ref == 'x'\n    timeout-minutes: 10\n")
+        self.assertNotEqual(long, WORKFLOW)
+        for old, new, scope in (("timeout-minutes: 10", "timeout-minutes: 20", set()), ("        other,\n", "", set()), ("node-version: 22", "node-version: 26", "all")):
+            with self.subTest(new):
+                root = self.repo({**SITE, ".github/workflows/ci.yml": long})
+                self.edit(root, ".github/workflows/ci.yml", old, new)
+                self.assertEqual(self.scope(root), scope)
+
     def test_a_job_that_starts_to_test_runs_them_all(self):
         self.assertEqual(self.after("./lint.sh", "npm test"), "all")
 

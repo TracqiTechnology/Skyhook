@@ -642,18 +642,18 @@ class Playwright(Project):
     #: Not a suite with a configuration of its own.
     called = re.compile(r"\bplaywright[ \t]+test\b(?!.*[ \t](?:--config|-c)\b)")
 
-    @property
-    def folder(self) -> str:
-        """Where the specs are, below ``root``."""
-        config = next((p for p in self.files if re.fullmatch(r"playwright\.config\.\w+", self.inner(p))), "")
-        found = re.search(r"^\s*testDir:\s*[\"'](?:\./)?([^\"']*)", self.text(config), re.M)
-        return found.group(1).strip("/") + "/" if found and found.group(1).strip("./") else ""
+    #: Every file of the repository: an app may use packages beside it.
+    all_files: Sequence[str] = ()
 
     @cached_property
     def tests(self) -> List[str]:
-        folder = self.folder
+        config = self.text(next((p for p in self.files if re.fullmatch(r"playwright\.config\.\w+", self.inner(p))), ""))
+        folders = {posixpath.normpath(found) for found in re.findall(r"\btestDir\s*:\s*[\"'`]([^\"'`]*)", config)} or {"."}
+        # `testMatch: "**/*.e2e.ts"`. Any other pattern only narrows what the names below say.
+        endings = tuple(e for each in re.findall(r"\btestMatch\s*:\s*(\[[^\]]*\]|[\"'`][^\"'`]*)", config) for e in re.findall(r"\*(\.[\w.]+\.[cm]?[jt]sx?)\b", each))
         node = Node(self.root, self.files, self.top)
-        return [p for p in self.files if self.inner(p).startswith(folder) and Node._TESTS.search(p) and node.drives_a_browser(p)]
+        return [p for p in self.files if any(f == "." or self.inner(p).startswith(f + "/") for f in folders)
+                and (Node._TESTS.search(p) or (endings and p.endswith(endings))) and node.drives_a_browser(p)]
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         return [["npx", "playwright", "test"] + ([] if tests is None else [self.inner(t) for t in sorted(tests)])]
@@ -735,11 +735,18 @@ class Python(Project):
             return [["python3", "-m", "pytest"] + ([f"--ignore={inner}" for inner in self.nested] if chosen is self.tests else [self.inner(t) for t in chosen])]
         # `discover` puts its start folder on the path, so files in one that is not a package
         # may import each other by bare name. Naming files doesn't, so it is added here.
-        folders = {str(PurePosixPath(self.inner(t)).parent) for t in chosen}
+        folders: Dict[str, List[str]] = {}
+        for test in map(self.inner, chosen):
+            folders.setdefault(str(PurePosixPath(test).parent), []).append(test)
         known = set(map(self.inner, self.files))
         loose = sorted(f for f in folders if f != "." and f"{f}/__init__.py" not in known)
-        path = ["env", "PYTHONPATH=" + ":".join(loose)] if loose else []
-        return [path + ["python3", "-m", "unittest"] + [self.inner(t) for t in chosen]]
+        # No module's name can hold a dot, so what is in `.github/scripts` is named from there.
+        apart = [f for f in loose if "." in f]
+        near = [f for f in loose if f not in apart]
+        named = [test for folder, tests in folders.items() if folder not in apart for test in tests]
+        path = ["env", "PYTHONPATH=" + ":".join(near)] if near else []
+        return ([path + ["python3", "-m", "unittest"] + named] if named else []) + [
+            ["env", f"PYTHONPATH={folder}", "python3", "-m", "unittest"] + [PurePosixPath(test).stem for test in folders[folder]] for folder in apart]
 
 
 class Swift(Project):
@@ -999,6 +1006,7 @@ def find_projects(top: Path, files: Iterable[str], device: bool = False, browser
         folder, _, name = path.rpartition("/")
         if re.fullmatch(r"playwright\.config\.\w+", name):
             projects.append(Playwright(folder, [f for f in files if not folder or f.startswith(folder + "/")], top))
+            projects[-1].all_files = files
     return projects
 
 
