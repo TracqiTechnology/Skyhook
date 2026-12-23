@@ -632,7 +632,7 @@ def cmd_affected(args: argparse.Namespace) -> int:
             print(f"skyhook: no map of the code: {error}", file=sys.stderr)
     try:
         result = affected.affected(root, store, base, changes, "--all was given" if args.all else "", tested, since,
-                                   device="android" in (args.tool or ()))
+                                   device="android" in (args.tool or ()), browser="playwright" in (args.tool or ()))
     finally:
         if store is not None:
             store.close()

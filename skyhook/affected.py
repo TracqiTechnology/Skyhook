@@ -37,8 +37,9 @@ from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Seq
 
 from . import edits
 from .astextract import extract_file
+from .browser import Site
 from .impact import _readers, diff_hunks
-from .runners import CODE, Project, find_projects
+from .runners import CODE, Playwright, Project, find_projects
 from .scanner import SOURCE_EXTENSIONS, is_test_path
 
 _FILES_AWAY = 3
@@ -206,15 +207,15 @@ def _both(project: Project, need: Need, since: Need) -> Need:
 
 
 def affected(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int]], every: str = "",
-             tested: str = "", since: Mapping[str, Sequence[int]] = {}, device: bool = False) -> Dict[str, Any]:
+             tested: str = "", since: Mapping[str, Sequence[int]] = {}, device: bool = False, browser: bool = False) -> Dict[str, Any]:
     """``projects``: for each one the change concerns, what to build, which tests, why, and the commands.
     ``untested``: changed code that none of them stands for. ``unknown``: the part of it whose
     tests, if any, no known build tool runs. ``store`` is None when there is no map, and then every
     project whose code changed runs in full. ``every`` is a reason to do everything, whatever changed.
     ``tested`` is a tree whose tests passed, and ``since`` what changed from it. ``device`` adds the
-    Android tests that need one."""
+    Android tests that need one, and ``browser`` the Playwright specs."""
     files = [p for p in _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0") if p]
-    projects = find_projects(root, [p for p in files if (root / p).is_file()], device)
+    projects = find_projects(root, [p for p in files if (root / p).is_file()], device, browser)
     if tested and not since:  # the very tree that passed
         return {"projects": [], "untested": [], "unknown": []}
     needs, untested = _needs(root, projects, store, base, changes, every)
@@ -309,6 +310,8 @@ _OTHER_CODE = re.compile(r"\.(?:go|rs|rb|php|cs|c|cc|cpp|dart|clj|lua|zig|sh)$|(
 
 def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], texts: Mapping[str, Tuple[str, str]], picks: Picks, mapped: bool,
           whole: Set[str], read: Set[str], placed: Set[str], every: str, strict: bool, inside: Sequence[str] = ()) -> Need:
+    if isinstance(project, Playwright):
+        return _in_a_browser(root, project, changes, texts, every)
     prefix = project.root + "/" if project.root else ""
     chosen = {t: picks.why[t] for t in project.tests if t in picks.why}
     setups = [p for p in changes if project.is_setup(p)]
@@ -395,6 +398,15 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], te
     again = [p for p in changes if p in shared or project.is_bundling(p)]
     return Need({t: everything for t in project.tests} if everything else chosen, everything, reason, in_doubt, bool(built or again or every),
                 None if again or every else modules, project.files if every else [*mine, *again])
+
+
+def _in_a_browser(root: Path, project: Playwright, changes: Mapping[str, Sequence[int]], texts: Mapping[str, Tuple[str, str]], every: str) -> Need:
+    """The specs that open a page which what changed is part of."""
+    ci = next((p for p in changes if _CI.search(p) and edits.workflow_alters(p, *texts[p], project.called, project.tool)), "") or _ahead(root, project, list(changes), texts)
+    mine = {p: texts[p] for p in changes if p.startswith(project.root) and not _is_doc(p) and not _CI.search(p)}
+    chosen, everything = ({}, every or f"{ci} changed") if every or ci else Site(project.root, {*project.files, *mine}, root, project.folder).need(project.tests, mine)
+    everything = everything if project.tests else ""
+    return Need({t: everything for t in project.tests} if everything else chosen, everything, "", set(), False, set(), [])
 
 
 #: So few test files that running them all is no worse than choosing.

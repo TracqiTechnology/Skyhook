@@ -610,7 +610,11 @@ class Node(Project):
         # the tests of its own runner.
         text = self.text(path)
         own = self._NODES.search(text) and not re.search(r"[\"'](?:vitest|@jest/globals)[\"']", text)
-        return not own and not self._BROWSER.search(text) and not any(
+        return not own and not self.drives_a_browser(path)
+
+    def drives_a_browser(self, path: str) -> bool:
+        text = self.text(path)
+        return bool(self._BROWSER.search(text)) or any(
             self._BROWSER.search(self.text(near)) for given in self._TAKES_TEST.findall(text) for near in self._beside(path, given))
 
     _BROWSER = re.compile(r"@playwright/test|\bcy\.visit\(")
@@ -628,6 +632,31 @@ class Node(Project):
             return [start]
         exact = ["--runTestsByPath"] if self.runner == "jest" else []
         return [start + exact + [self.inner(t) for t in sorted(tests)]] if tests else []
+
+
+class Playwright(Project):
+    """The browser suite beside a web app: the specs in the folder that its configuration names. See `browser`."""
+
+    tool = "playwright"
+    sources = re.compile(r"\.[cm]?[jt]sx?$")
+    #: Not a suite with a configuration of its own.
+    called = re.compile(r"\bplaywright[ \t]+test\b(?!.*[ \t](?:--config|-c)\b)")
+
+    @property
+    def folder(self) -> str:
+        """Where the specs are, below ``root``."""
+        config = next((p for p in self.files if re.fullmatch(r"playwright\.config\.\w+", self.inner(p))), "")
+        found = re.search(r"^\s*testDir:\s*[\"'](?:\./)?([^\"']*)", self.text(config), re.M)
+        return found.group(1).strip("/") + "/" if found and found.group(1).strip("./") else ""
+
+    @cached_property
+    def tests(self) -> List[str]:
+        folder = self.folder
+        node = Node(self.root, self.files, self.top)
+        return [p for p in self.files if self.inner(p).startswith(folder) and Node._TESTS.search(p) and node.drives_a_browser(p)]
+
+    def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
+        return [["npx", "playwright", "test"] + ([] if tests is None else [self.inner(t) for t in sorted(tests)])]
 
 
 class Mix(Project):
@@ -914,12 +943,13 @@ class Go(Project):
 #: Code some project may own.
 CODE = re.compile("|".join(kind.sources.pattern for kind in (Gradle, Node, Mix, Python, Swift, Go)))
 #: The names of the build tools.
-TOOLS = ("gradle", "android", "node", "mix", "python", "swift", "go")
+TOOLS = ("gradle", "android", "node", "playwright", "mix", "python", "swift", "go")
 
 
-def find_projects(top: Path, files: Iterable[str], device: bool = False) -> List[Project]:
+def find_projects(top: Path, files: Iterable[str], device: bool = False, browser: bool = False) -> List[Project]:
     """Every project in the repository, innermost first, each with the files it owns. The tests
-    of an Android app that need a ``device`` are a project of their own, for who has one."""
+    of an Android app that need a ``device`` are a project of their own, for who has one, and so are
+    the Playwright specs that need a ``browser``."""
     files = sorted(files)
     known = set(files)
     roots: Dict[str, List[Tuple[type, str]]] = {}
@@ -965,6 +995,10 @@ def find_projects(top: Path, files: Iterable[str], device: bool = False) -> List
             projects.append(project)
             if device and kind is Gradle and Device(root, project.files, top).tests:
                 projects.append(Device(root, project.files, top))
+    for path in files if browser else ():
+        folder, _, name = path.rpartition("/")
+        if re.fullmatch(r"playwright\.config\.\w+", name):
+            projects.append(Playwright(folder, [f for f in files if not folder or f.startswith(folder + "/")], top))
     return projects
 
 
