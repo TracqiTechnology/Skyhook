@@ -1275,3 +1275,50 @@ class SymbolsAt(unittest.TestCase):
                 self.assertEqual({s["name"] for s in store.symbols_at("a.py", range(1, 18), callable_first=outermost)}, one_by_one)
                 self.assertEqual({s["name"] for s in store.symbols_at("a.py", [17, 9, 13], callable_first=outermost)}, {"three", "two", "one" if outermost else "inner"})
             self.assertEqual(store.symbols_at("a.py", []), [])
+
+
+class OtherLanguages(Edits):
+    def test_a_name_that_a_script_lost_is_not_the_apps(self):
+        root = self.repo({**XCODE, "Shop/Host.swift": "final class Host {\n    func present(api: Api) -> Int {\n        api.runs + 1\n    }\n}\n",
+                          "ShopTests/HostTests.swift": "import XCTest\nfinal class HostTests: XCTestCase {\n    func testHost() { _ = Host().present(api: Api()) }\n}\n",
+                          "tools/check.py": "def runs(a):\n    return a\n\n\ndef other():\n    return 1\n",
+                          "tools/report.py": "import check\n\n\ndef report(value):\n    return value.runs\n",
+                          "tools/test_report.py": "from report import report\n\n\ndef test_report():\n    assert report\n"})
+        self.edit(root, "tools/check.py", "def runs(a):\n    return a\n\n\n", "")
+        self.assertEqual(set(self.picked(root)), {"test_report"})
+
+    def test_a_type_of_another_language(self):
+        root = self.repo({**GRADLE, "phone/Money.swift": "struct Money {\n    func rounded() -> Int { 1 }\n}\n",
+                          "phone/tests/MoneyTests.swift": "import XCTest\nfinal class MoneyTests: XCTestCase {\n    func testRounded() { XCTAssertEqual(Money().rounded(), 1) }\n}\n"})
+        self.edit(root, "phone/Money.swift", "{ 1 }", "{ 2 }")
+        self.assertNotIn("gradle", {p["tool"] for p in self.report(root)["projects"]})
+
+
+class ManyWords(Edits):
+    """`git grep` is slow with many names, so those are looked for in another way. It has to find the same."""
+
+    CODE = {
+        "a/Cart.kt": "class CartItemEntity(val id: Int)\n// FROM cart_item\n", "a/Query.kt": "val q = \"select id FROM Cart_Item where id = 1\"\n", "a/Orm.kt": '@Table(name = "cart_item")\nclass X\n',
+        "a/Not.kt": "class CartItemEntities\nval cart_item = 1\nval r = \"from cart_items\"\n", "a/Reads.kt": 'val a = load("data/price-list.json")\nval b = load("price-list")\nval c = load("my-price-list.json")\n',
+        "a/notes.txt": "FROM cart_item price-list.json\n",
+    }
+
+    def test_the_tables_of_a_migration(self):
+        from skyhook import affected
+        root = self.repo(self.CODE)
+        found = []
+        for more in (0, 40):
+            touched = {"cart_item", *(f"table_{n}" for n in range(more))}
+            found.append(sorted(affected._sites(root, affected._table_words(touched), affected._using_tables(touched))))
+        self.assertEqual(found[0], [("a/Cart.kt", [1], ", which uses CartItemEntity"), ("a/Orm.kt", [1], ", which uses cart_item"), ("a/Query.kt", [1], ", which uses Cart_Item")])
+        self.assertEqual(found[1], found[0])
+
+    def test_the_names_of_data_files(self):
+        from skyhook import affected
+        found = []
+        for more in (0, 40):
+            root = self.repo(self.CODE)
+            changes = {path: [1] for path in ("a/data/price-list.json", *(f"a/data/number-{n}.json" for n in range(more)))}
+            found.append([start for start in affected._starts(root, changes, dict.fromkeys(changes, ("", "{}")), set(), set()) if start[1] not in changes])
+        self.assertEqual([(s[1], s[2], s[3]) for s in found[0]], [("a/Reads.kt", [1], ", which reads price-list.json"), ("a/Reads.kt", [2], ", which reads price-list")])
+        self.assertEqual(found[1], found[0])

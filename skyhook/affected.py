@@ -483,7 +483,7 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], texts: Mapping[str
             continue
         if path.endswith(".sql"):
             touched = edits.tables("\n".join(line for text in texts[path] for line in text.splitlines() if not all(line in t for t in texts[path])))
-            sites = _sites(root, sorted(n for name in touched for n in (name, _pascal(name))), _using_tables(touched)) if touched else []
+            sites = _sites(root, _table_words(touched), _using_tables(touched)) if touched else []
             out += [(path, *site) for site in sites]
         if not CODE.search(path) and not _LOOKS.search(path) and not _CI.search(path) and not _is_doc(path) and len(PurePosixPath(path).name) > 4:
             names.setdefault(PurePosixPath(path).name, path)
@@ -491,15 +491,11 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], texts: Mapping[str
                 names.setdefault(PurePosixPath(path).stem, path)
     if not names or len(names) > 200:
         return out
-    wanted = [part for name in names for part in ("-e", name)]
-    shown = _git(root, "grep", "-n", "-I", "-z", "--untracked", "--no-color", "-F", *wanted, "--", check=False)
     exact = _data_names(names)
-    for line in shown.split("\n"):
-        place, _, rest = line.partition("\0")
-        number, _, text = rest.partition("\0")
-        if number.isdigit() and CODE.search(place) and place not in tests and exact and not edits.is_comment(place, text):
+    for place, number, text in _lines(root, list(names)):
+        if place not in tests and exact and not edits.is_comment(place, text):
             for match in exact.finditer(text):
-                out.append((names[match.group("name")], place, [int(number)], f", which reads {match.group('name')}"))
+                out.append((names[match.group("name")], place, [number], f", which reads {match.group('name')}"))
                 if _gives(root, place, text, match, names[match.group("name")]):
                     placed.add(names[match.group("name")])
     return out
@@ -522,6 +518,11 @@ def _pascal(name: str) -> str:
     return "".join(part.capitalize() for part in name.split("_"))
 
 
+def _table_words(names: Set[str]) -> List[str]:
+    """What `_using_tables` looks for, as words."""
+    return sorted({*names, *(_pascal(name) + more for name in names for more in ("", "Entity", "Record", "Row"))})
+
+
 def _using_tables(names: Set[str]) -> re.Pattern:
     """Where code uses a table: in SQL, as the name of what an ORM maps to it, or by an ORM's default for that."""
     listed = "|".join(map(re.escape, sorted(names)))
@@ -533,15 +534,40 @@ def _using_tables(names: Set[str]) -> re.Pattern:
 def _sites(root: Path, words: Sequence[str], exact: re.Pattern) -> List[Tuple[str, List[int], str]]:
     """The lines of code that match: ``(file, [line], how to put it)``."""
     out: List[Tuple[str, List[int], str]] = []
-    for i in range(0, len(words), 200):
-        shown = _git(root, "grep", "-n", "-I", "-i", "-z", "--untracked", "--no-color", "-F", *(a for word in words[i:i + 200] for a in ("-e", word)), "--", check=False)
+    for place, number, text in _lines(root, words):
+        found = exact.search(text)
+        if found and not edits.is_comment(place, text):
+            name = words[0] if len(words) == 1 else found.group().split()[-1].strip("\"'(")
+            out.append((place, [number], f", which uses {name}"))
+    return out
+
+
+_WORD = re.compile(r"\w+")
+
+
+def _lines(root: Path, wanted: Sequence[str]) -> Iterable[Tuple[str, int, str]]:
+    """``(file, line, text)`` for the lines of code that may have one of these, in any case, as a word of
+    its own. The caller has to look closer."""
+    if len(wanted) <= 8:
+        shown = _git(root, "grep", "-n", "-I", "-i", "-z", "--untracked", "--no-color", "-F", *(a for each in wanted for a in ("-e", each)), "--", check=False) if wanted else ""
         for line in shown.split("\n"):
             place, _, rest = line.partition("\0")
             number, _, text = rest.partition("\0")
-            found = exact.search(text) if number.isdigit() and CODE.search(place) and not edits.is_comment(place, text) else None
-            if found:
-                out.append((place, [int(number)], f", which uses {words[0] if len(words) == 1 else found.group().split()[-1].strip(chr(34) + chr(39) + '(')}"))
-    return out
+            if number.isdigit() and CODE.search(place):
+                yield place, int(number), text
+        return
+    # `git grep` takes minutes with hundreds of them. The words of a file say at once which it may have.
+    parts = [set(_WORD.findall(each.lower())) for each in wanted]
+    single = {word for part in parts if len(part) == 1 for word in part}
+    several = [part for part in parts if len(part) > 1]
+    for place in sorted(filter(CODE.search, _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0"))):
+        try:
+            text = (root / place).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        words = set(_WORD.findall(text.lower()))
+        if not single.isdisjoint(words) or any(part <= words for part in several):
+            yield from ((place, number, line) for number, line in enumerate(text.split("\n"), 1))
 
 
 _CONSTANT = re.compile(r"^(?:(?:export|const|let|var|val|private|internal|public|static|final)[ \t]+)*([A-Za-z_]\w*)[ \t]*(?::[^=\n]+)?=(?!=)", re.M)
@@ -553,7 +579,6 @@ def _defined(path: str, text: str) -> Set[Tuple[str, str]]:
     return {(d.scope or "", d.name) for d in found.defs} | {("", name) for name in _CONSTANT.findall(text)}
 
 
-_WORD = re.compile(r"\w+")
 _IMPORTS = re.compile(r"\b(?:import|from|require|use|alias|export)\b")
 
 
@@ -564,38 +589,39 @@ def _users(root: Path, store: Any, texts: Mapping[str, Tuple[str, str]], changes
     ``strict`` is for leaving tests out, where the map as it is now is not enough: what a caller
     reached before may have been another function of the same name, or come through an import. So it
     gives the users of anything the changed files define, or did, and whatever imports them."""
-    gone: Set[str] = set()
-    modules: Set[str] = set()
+    gone: Dict[str, Set[str]] = {}  # by language: a script's names are not the app's
+    modules: Dict[str, Set[str]] = {}
     for path in changes:
         if not CODE.search(path):
             continue
         before, after = (_defined(path, text) for text in texts[path])
-        gone |= {name for _, name in before - after}
+        gone.setdefault(_tongue(path), set()).update(name for _, name in before - after)
         if strict:
-            gone |= {name for scope, name in before | after if not scope}
+            gone[_tongue(path)].update(name for scope, name in before | after if not scope)
             stem = PurePosixPath(path).name.partition(".")[0]
-            modules.add(PurePosixPath(path).parent.name if stem in ("index", "__init__") else stem)
-    names = {n for n in gone if len(n) > 2 and re.fullmatch(r"\w+[?!]?", n) and (strict or not store.find_symbol(n, 1))}
-    wanted = names | (modules - {""})
-    if not wanted:
-        return []
-    words = {n for n in wanted if n.isidentifier()}
+            modules.setdefault(_tongue(path), set()).add(PurePosixPath(path).parent.name if stem in ("index", "__init__") else stem)
+    for tongue, found in gone.items():
+        gone[tongue] = {n for n in found if len(n) > 2 and re.fullmatch(r"\w+[?!]?", n) and (strict or not store.find_symbol(n, 1))}
+    words = {tongue: _any(r"(?<!\w)", gone[tongue] | modules.get(tongue, set()) - {""}, r"(?!\w)") for tongue in gone}
     out: List[Tuple[str, str, int]] = []
-    # Not `git grep`: with hundreds of names it takes minutes. The words of a file say at once which of them it has.
-    for place in _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0"):
-        if not CODE.search(place):
-            continue
-        try:
-            text = (root / place).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        here = words.intersection(_WORD.findall(text)) | {n for n in wanted - words if n in text}
-        word = _any(r"(?<!\w)", here, r"(?!\w)")
-        for number, line in enumerate(text.split("\n"), 1) if word else ():
-            found = next((m.group("name") for m in word.finditer(line) if m.group("name") in names or _IMPORTS.search(line)), None)
-            if found and not edits.is_comment(place, line):
-                out.append((found, place, number))
+    for place, number, text in _lines(root, sorted(set().union(*gone.values(), *modules.values()) - {""})):
+        tongue = _tongue(place)
+        word = words.get(tongue)
+        found = next((m.group("name") for m in word.finditer(text) if m.group("name") in gone[tongue] or _IMPORTS.search(text)), None) if word else None
+        if found and not edits.is_comment(place, text):
+            out.append((found, place, number))
     return out
+
+
+_TONGUES = {end: tongue for tongue, ends in {
+    "jvm": "kt kts java groovy gradle scala", "native": "swift m mm h c cc cpp hpp", "beam": "ex exs eex heex leex", "python": "py pyi",
+    "web": "js jsx mjs cjs ts tsx mts cts vue svelte astro html css scss"}.items() for end in ends.split()}
+
+
+def _tongue(path: str) -> str:
+    """The language of a file, as one name for all those whose code can call each other's."""
+    end = PurePosixPath(path).suffix.lower().lstrip(".")
+    return _TONGUES.get(end, end)
 
 
 def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], picks: Picks, texts: Optional[Mapping[str, Tuple[str, str]]] = None) -> None:
@@ -1005,7 +1031,7 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
                 for match in pattern.finditer(text) if pattern else ():
                     causes = sources[match.group("name")] - {test}
                     if sources is types:
-                        causes = {path for path in causes if _means_type(text, match, *within.get((match.group("name"), path), ("", "")))}
+                        causes = {path for path in causes if _tongue(path) == _tongue(test) and _means_type(text, match, *within.get((match.group("name"), path), ("", "")))}
                     elif sources is modules:
                         causes = {path for path in causes if _means_module(root, project, test, text, match, path)}
                     if causes:
