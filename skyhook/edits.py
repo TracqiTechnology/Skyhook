@@ -238,7 +238,9 @@ def _job(job: Any, called: Pattern[str], tool: str, around: Dict[str, Any]) -> O
         else:
             name = str(uses or "").strip("\"'").partition("@")[0]
             given = step.get("with")
-            tests = bool(_AFFECTED.search(name)) and tool in (str((given or {}).get("tools") or tool) if isinstance(given, dict) else str(given or tool))
+            # Without `tools` it leaves out what needs a device or a browser.
+            tools = (given.get("tools") if isinstance(given, dict) else given) or ("" if re.match(r"android$|playwright\b", tool) else tool)
+            tests = bool(_AFFECTED.search(name)) and tool in re.split(r"[\s,\"'\[\]]+", str(tools))
             if isinstance(given, dict):
                 given = {k: v for k, v in given.items() if k not in _NO_MATTER} or None
             seen = None if _ASIDE.search(name) and not (_AFFECTED.search(name) and given) else {"uses": name, "with": given, "env": step.get("env")}

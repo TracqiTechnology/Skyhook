@@ -26,7 +26,8 @@ inputs:
       Only these build tools' part, separated by spaces: gradle, android, node, playwright, mix,
       python, swift, go. For a job that has just those set up. Empty means every one the repository
       uses, less `android`, the tests of an Android app that need a device, and `playwright`, those
-      that need a browser and a running app.
+      that need a browser and a running app. `playwright:playwright.live.config.ts` is the suite of a
+      Playwright configuration with another name.
     required: false
     default: ""
   through:

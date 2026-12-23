@@ -574,6 +574,7 @@ skyhook affected --run --through "nice -n 10"     # put a command in front of ea
 skyhook affected --run --tool gradle         # one build tool's part, for a CI job that has only that
 skyhook affected --tool android              # the Android tests that need a device, for a job that has one
 skyhook affected --tool playwright           # the Playwright specs, for a job that has a browser
+skyhook affected --tool playwright:playwright.live.config.ts   # those of a configuration with another name
 ```
 
 The change is your working tree, committed or not, against the merge base. A test file is picked when it
@@ -612,6 +613,11 @@ it, and all that these import, name by name: a spec runs when what changed is in
 its helpers. What is behind every page (`proxy.ts`, `next.config`, the Playwright configuration and the
 servers that it starts) runs them all. So does any changed code when the repository has specs and no Next.js
 pages. A page that a spec only comes to by a click, and never names, isn't seen.
+
+`--tool playwright` means the configuration that `npx playwright test` takes by itself. A suite with
+another one, such as the specs that run against a deployed app, is asked for by its file name:
+`--tool playwright:playwright.live.config.ts`. That is also its `tool` in the JSON, so a job that asks for
+`playwright` never gets its specs. A script that starts it runs them all when it changes.
 
 A JUnit class with a tag that the Gradle build's own test task excludes, such as a slow suite with a task of
 its own, is listed with that `tag` and is no part of the commands. The job that has that suite can take its
