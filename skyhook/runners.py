@@ -401,7 +401,16 @@ class Gradle(Project):
         up = next((i for i, folder in enumerate(folders) if (self.top / folder / "gradlew").exists()), None)
         return ["gradle" if up is None else "../" * up + "gradlew" if up else "./gradlew"]
 
+    def _bare(self, module: str) -> bool:
+        """Whether this is the folder around the modules, with no plugin of its own: Gradle then has no
+        task for the code that lies there. `apply false` only offers a plugin to the modules."""
+        script = re.sub(r"//.*", "", self._scripts.get(module, ""))
+        script = re.sub(r"(?m)^.*\bapply\b[\s(]*false\b.*$", "", script)
+        return module == self.root and len(self.modules) > 1 and not re.search(r"\bplugins\s*\{\s*[^}\s]|\bapply\b", script)
+
     def _compile(self, module: str, changed: Sequence[str]) -> List[str]:
+        if self._bare(module):
+            return []
         mine = [p for p in self.files if self.module(p) == module]
         sets = {f.group(1) for f in (re.search(r"(?:^|/)src/(\w+)/", p) for p in mine) if f}
         out: List[str] = []
