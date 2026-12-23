@@ -107,9 +107,9 @@ class GraphFreshnessTests(unittest.TestCase):
             parsed = []
             real = astextract.extract_file
 
-            def spy(path, language, source, topics=None):
+            def spy(path, language, source, topics=None, **options):
                 parsed.append(path)
-                return real(path, language, source, topics)
+                return real(path, language, source, topics, **options)
 
             with patch.object(astextract, "extract_file", side_effect=spy):
                 _route(root, "Fix InvoiceService totals")
@@ -127,9 +127,9 @@ class GraphFreshnessTests(unittest.TestCase):
             parsed = []
             real = astextract.extract_file
 
-            def spy(path, language, source, topics=None):
+            def spy(path, language, source, topics=None, **options):
                 parsed.append(path)
-                return real(path, language, source, topics)
+                return real(path, language, source, topics, **options)
 
             with patch.object(astextract, "extract_file", side_effect=spy):
                 _query(root, "defs", "vat")

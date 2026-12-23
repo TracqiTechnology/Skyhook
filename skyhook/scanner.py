@@ -120,7 +120,7 @@ class RepoScan:
     #: ``{directory: source files}`` an exclude entry hid, most first. A name like
     #: ``build`` or ``coverage`` can be a module; ``scan.keep`` scans one.
     excluded_source: Dict[str, int] = field(default_factory=dict)
-    #: The ``wire.topics`` the topic anchors were extracted under (:func:`topics_key`).
+    #: The ``wire.topics`` and ``graph.fields`` the files were extracted under (:func:`topics_key`).
     topics_key: str = ""
 
     @property
@@ -189,7 +189,7 @@ def scan_file(root: Path, rel: str, config: SkyhookConfig) -> Optional[FileRecor
     record = FileRecord(path=rel, kind=kind, language=language, size=size)
     record.is_test = is_test_path(rel)
     if kind == "source" and language:
-        _enrich_source(abs_path, record, config.scan.max_file_bytes, topic_names(config))
+        _enrich_source(abs_path, record, config.scan.max_file_bytes, topic_names(config), config.graph.fields)
     if kind == "doc":
         _enrich_doc(abs_path, record, config.scan.max_doc_bytes)
     return record
@@ -520,14 +520,17 @@ def topic_names(config: SkyhookConfig):
 
 
 def topics_key(config: SkyhookConfig) -> str:
-    """What a graph's topic anchors depend on in the config: a graph built under
-    another ``wire.topics`` is rebuilt."""
+    """What extraction depends on in the config: a graph built under another
+    ``wire.topics`` or ``graph.fields`` is rebuilt."""
     topics = config.wire.topics
-    return json.dumps({"publish": list(topics.publish), "subscribe": list(topics.subscribe)}, sort_keys=True)
+    key = {"publish": list(topics.publish), "subscribe": list(topics.subscribe)}
+    if not config.graph.fields:
+        key["fields"] = False
+    return json.dumps(key, sort_keys=True)
 
 
 def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_MAX_FILE_BYTES,
-                   topics=None) -> None:
+                   topics=None, fields: bool = True) -> None:
     try:
         raw = abs_path.read_bytes()[:max_bytes]
     except OSError:
@@ -537,11 +540,11 @@ def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_
         # Indexed as a file, with no symbols: a bundle is not something to route to.
         file_ast = astextract.FileAST(language=record.language)
     else:
-        file_ast = astextract.extract_file(record.path, record.language, raw, topics)
+        file_ast = astextract.extract_file(record.path, record.language, raw, topics, fields=fields)
     record.file_ast = file_ast
 
     symbols: List[Dict[str, object]] = []
-    for d in file_ast.defs[:50]:
+    for d in [d for d in file_ast.defs if d.structural_kind != "field"][:50]:
         symbols.append(
             {
                 "name": d.name,
@@ -568,7 +571,7 @@ def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_
 
 def extract_symbols(path: str, language: str, text: str) -> List[Dict[str, str]]:
     """Backward-compatible shim: AST-derived ``[{name, kind}]`` for a source string."""
-    file_ast = astextract.extract_file(path, language, text.encode("utf-8", "replace"))
+    file_ast = astextract.extract_file(path, language, text.encode("utf-8", "replace"), fields=False)
     out: List[Dict[str, str]] = []
     for d in file_ast.defs[:50]:
         out.append({"name": d.name, "kind": _symbol_kind(path, d.name, d.kind_fallback)})

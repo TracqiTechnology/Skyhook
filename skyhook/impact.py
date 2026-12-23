@@ -92,7 +92,10 @@ def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[P
             changed.extend(readers)
             defined.extend(names)
     changed = [s for s in changed if not _is_test(store, s["path"])]
-    touched = list(changed)  # types included: a changed DTO is a changed contract, whatever else changed beside it
+    # A changed field is a change to its type: what makes one, names it or is wired to it.
+    owners = list({o["id"]: o for o in store.field_owners(
+        [s["id"] for s in changed if s["structuralKind"] == "field"]).values()}.values())
+    touched = list(changed) + owners  # types included: a changed DTO is a changed contract, whatever else changed beside it
     if not changed:
         empty: Dict[str, Any] = {"changed": [], "callers": [], "tests": [], "naming": []}
         if peers is not None:
@@ -105,6 +108,7 @@ def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[P
     leaf_paths = {s["path"] for s in changed if (s["structuralKind"] or "") not in _CONTAINERS}
     changed = [s for s in changed if (s["structuralKind"] or "") not in _CONTAINERS or s["path"] not in leaf_paths]
     containers = [s["id"] for s in changed if (s["structuralKind"] or "") in _CONTAINERS]
+    containers += [o["id"] for o in owners if o["id"] not in containers]
 
     changed_ids = [s["id"] for s in changed if s["id"] not in containers]
     changed_paths = {s["path"] for s in changed}
@@ -196,6 +200,7 @@ _ANNOTATIONS = frozenset(
     "doc moduledoc typedoc spec type typep opaque callback macrocallback impl behaviour derive "
     "enforce_keys dialyzer compile deprecated since external_resource on_load before_compile after_compile".split()
 )
+_VALUES = ("constant", "field")  # what holds a value, read by name in its file
 _LOOKBACK = 12  # lines above a changed line searched for the definition it continues
 _NAMING_SCAN = 80  # reaching tests read for the names of what changed
 
@@ -210,8 +215,9 @@ def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: S
         (path,),
     ).fetchall()
     leaves = [dict(r) for r in rows if (r["structuralKind"] or "") not in containers]
-    # A constant is a value, not code that runs: a change inside one reaches
-    # the code that reads it, as a module attribute's does.
+    # A constant is a value, not code that runs: a change inside one reaches the code
+    # that reads it, as a module attribute's does. A field is a value too (its name is
+    # read below), but its lines are its own: a local in a computed property is no value of the file.
     runs = [s for s in leaves if s.get("structuralKind") != "constant"]
 
     def in_leaf(number: int) -> bool:
@@ -219,7 +225,7 @@ def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: S
 
     names: Dict[str, bool] = {}  # name -> is a module attribute
     for s in symbols:
-        if s.get("structuralKind") == "constant" and len(s.get("name") or "") >= 3:
+        if s.get("structuralKind") in _VALUES and len(s.get("name") or "") >= 3:
             names[s["name"]] = False
     outside = [number for number in lines if not in_leaf(number)]
     if not names and not outside:
@@ -244,6 +250,20 @@ def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: S
         return [], []
     taken = {s["id"] for s in symbols}
     out: List[Dict[str, Any]] = []
+
+    def take(s: Mapping[str, Any]) -> None:
+        taken.add(s["id"])
+        out.append({
+            "id": s["id"], "name": s["name"], "path": path, "structuralKind": s.get("structuralKind"),
+            "startLine": s.get("startLine"), "endLine": s.get("endLine"),
+        })
+
+    # What the graph says reads a changed field here, however it names it (`Retry.LIMIT`, `self.items`).
+    fields = [s["id"] for s in symbols if s.get("structuralKind") == "field"]
+    by_id = {s["id"]: s for s in leaves}
+    for edge in store.callers_of_ids(fields) if fields else ():
+        if edge["path"] == path and edge["callerId"] in by_id and edge["callerId"] not in taken:
+            take(by_id[edge["callerId"]])
     pending = dict(names)
     for _ in range(3):  # a constant built from a changed one changes too: `z.array(rowSchema)`
         patterns = [re.compile((r"@" if attr else r"(?<![\w.])") + re.escape(name) + r"\b") for name, attr in pending.items()]
@@ -253,11 +273,7 @@ def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: S
                 continue
             body = "\n".join(text[(s.get("startLine") or 1) - 1 : s.get("endLine") or 0])
             if any(p.search(body) for p in patterns):
-                taken.add(s["id"])
-                out.append({
-                    "id": s["id"], "name": s["name"], "path": path, "structuralKind": s.get("structuralKind"),
-                    "startLine": s.get("startLine"), "endLine": s.get("endLine"),
-                })
+                take(s)
                 if s.get("structuralKind") == "constant" and s["name"] not in names:
                     names[s["name"]] = False
                     pending[s["name"]] = False

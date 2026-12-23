@@ -49,7 +49,8 @@ The important artifacts are:
 
 `skyhook init` builds the map **and** the graph in one pass. `skyhook graph
 query` answers structural questions (`callers`, `callees`, `blast-radius`,
-`exists`, `symbols-in-file`, `search`, `defs`); `skyhook mcp` serves the same as
+`exists`, `symbols-in-file`, `search`, `defs`, `implementations`,
+`supertypes`); `skyhook mcp` serves the same as
 read-only MCP tools for any agent/editor.
 
 `skyhook route` takes a task, issue, review note, or bug report and builds a smaller route pack from the map. For an edit task it starts with `startHere`: the file, line range and functions where the task's words appear in the code (string literals, comments, atoms and names, which is where a bug report's words live), the tests whose calls reach them, and their callers in other files. A request numbered "(1) ... (2) ..." gets starts for each part. Each sentence is also ranked on its own, so a report whose incident has rarer words than its cause still gets a start where the cause sentence lands. Text the request quotes (an error atom, a log line, a file pattern) is looked up verbatim in every tracked text file, parsed or not, and listed with its `file:line` when it appears in only a few places. Route packs are shaped by profile:
@@ -77,7 +78,36 @@ An edge is a call or a reference. A type that is only injected, annotated or
 inherited has no call site, so Kotlin, Swift, Java and TypeScript types named
 in a signature, property or supertype are `ref` edges, as is an object or
 Elixir module used through its members. React components are symbols, and
-using one as JSX is an edge. Calls resolve through a
+using one as JSX is an edge.
+
+Some code runs without a call to it, and the graph links it to what runs it:
+
+- **Inheritance.** A class, interface, protocol, Swift extension or Elixir
+  `@behaviour` names its supertypes, and each method or property overrides or
+  implements the one of its name in the nearest supertype that has it (a SCIP
+  index can name one of another name; an Elixir function implements the
+  `@callback` of its name and arity, and a behaviour's own `adapter.create(x)`
+  calls its callback). A call of `Repository.save` runs an
+  implementation, so a change to `RoomRepository.save` reaches the callers of
+  `Repository.save`. That reach is a guess (`approximate`) unless the change is
+  to the one implementation outside the tests of a member with no body of its
+  own (an interface's or protocol's, an Elixir `@callback`, or one marked
+  `abstract` or `@abstractmethod`), or to the one a Dagger/Hilt `@Binds` or `@Provides` binds
+  the interface to; and every link on the way is precise.
+- **Fields.** Properties and fields are symbols. A read or write on `this`,
+  `self`, a type's name (`Retry.LIMIT`) or a variable whose declaration gives
+  its type (`v: Vehicle`, `Vehicle v`, `y = Vehicle()`, `z := &Vehicle{}`,
+  `if let car = car`), or one a SCIP index names, is an edge into the field, so
+  a changed field reaches the code that uses it. Go reads one on a method's
+  receiver, and Elixir's `defstruct` declares them.
+  `graph.fields: false` leaves them out.
+- **Frameworks.** A Spring `publishEvent(OrderPlaced(...))` reaches each
+  `@EventListener` of `OrderPlaced` or of a supertype of it, and an Elixir
+  `GenServer.call(__MODULE__, {:list, x})`, `GenServer.cast` or `send(self(), :tick)`
+  reaches the `handle_call`, `handle_cast` or `handle_info` clause of that tag
+  (a guess when it is sent to a pid).
+
+Calls resolve through a
 staged ladder (same file, qualifier (`Foo.bar()` resolves to `bar` inside
 `Foo`), imports, same package, then a repo-wide name match as the last resort;
 production code never binds by name into a test file, and a name match never
@@ -257,6 +287,7 @@ graph:
   exportJson: false
   scip:  # SCIP indexes whose references bind calls exactly (see skyhook graph)
     - index.scip
+  fields: true  # properties and fields as symbols, and the code that reads them
 mcp:
   maxResultChars: 8000
   refreshSeconds: 10
@@ -327,7 +358,7 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.7.1 (graph schema 9)
+skyhook 0.13.0 (graph schema 12)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
@@ -452,6 +483,9 @@ skyhook graph query blast-radius src/billing.py      # what an edit impacts
 skyhook graph query exists src/billing.py            # does this path exist?
 skyhook graph query symbols-in-file src/billing.py
 skyhook graph query search Billing
+skyhook graph query implementations Repository       # what extends or implements it
+skyhook graph query implementations Repository.save  # what overrides it
+skyhook graph query supertypes RoomRepository        # what it extends or implements
 skyhook graph query consumers BillDetailDto --peer web=../web   # clients that call its routes
 skyhook graph query producers /bills/prioritized --peer api=../api  # the route that answers
 skyhook graph query consumers topic:{uid}/vehicle/upsert --peer android=../android  # its subscribers
@@ -482,6 +516,11 @@ landing in repo functions of the same name.
 | Java, Kotlin, Scala | `scip-java index` |
 | Go | `scip-go` |
 | Rust | `rust-analyzer scip .` |
+
+What the index says a type implements or a method overrides counts too, ahead
+of what the names say: a Swift protocol witness or a Kotlin override is linked to
+its requirement wherever the two are declared, and a read of a field the index
+names is an edge into the field.
 
 Each writes `index.scip` where it ran. `graph.scip` lists the indexes to read,
 relative to the repository root, and defaults to `index.scip`; a listed file
@@ -520,7 +559,7 @@ four by default:
   [`skyhook affected`](#skyhook-affected) answers it.
 
 `mcp.tools: all` adds `find_symbol`, `search`, `symbols_in_file`,
-`callees_of`, `blast_radius`, `file_exists` and `graph_stats`.
+`callees_of`, `blast_radius`, `implementations`, `file_exists` and `graph_stats`.
 
 ```sh
 skyhook mcp

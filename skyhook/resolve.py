@@ -64,6 +64,18 @@ _TYPES = ("class", "struct", "protocol", "interface", "enum", "object", "module"
 
 # Ladder order; index doubles as the candidate rank for ambiguous calls.
 STAGES = ("same_file", "qualified", "imported", "same_package", "global", "named")
+# How sure a resolution is, surest first: an index's, then the ladder's stages.
+GRADES = ("scip", *STAGES)
+
+
+def grade_rank(grade: Optional[str]) -> int:
+    """Where ``grade`` is in :data:`GRADES` (anything else is less sure than all of them)."""
+    return GRADES.index(grade) if grade in GRADES else len(GRADES)
+
+
+def weakest(*grades: Optional[str]) -> str:
+    """The least sure of resolutions, as what is made of them all is (none known: ``global``)."""
+    return max((g or "global" for g in grades), key=grade_rank)
 
 _SELF_QUALIFIERS = {"this", "self", "super", "__MODULE__"}
 _BY_RECEIVER = ("Python", "TypeScript", "JavaScript", "Go")  # a bare name is no method there, not even of its own class
@@ -144,6 +156,8 @@ class _Indexes:
             if row["structural_kind"] == "object" and row["scope"]:
                 object_parent[row["name"]] = row["scope"]
         for row in rows:
+            if (row["signature"] or "").startswith(("@callback", "@macrocallback")):
+                continue  # an Elixir callback has no code to call: `Mod.f(...)` runs a `def` (see links)
             self.sym_scope[row["id"]] = row["scope"]
             self.sym_name[row["id"]] = row["name"]
             if row["private"]:
@@ -186,7 +200,11 @@ class _Indexes:
                 self.opens.setdefault(row["file_id"], set()).add(row["target"])
 
         types = {name.rpartition(".")[2] for name in self.by_type_name}
-        for file_id, name, qualifier in conn.execute("SELECT src_file_id, callee_name, qualifier FROM calls"):
+        # What an extension conforms (`extension Scanner: Radio {}`, a supertype's row outside
+        # any symbol) is skyhook.links' to know: it names nothing the file's calls can mean.
+        for file_id, name, qualifier in conn.execute(
+            "SELECT src_file_id, callee_name, qualifier FROM calls WHERE role IS NOT 'super' OR src_symbol_id IS NOT NULL"
+        ):
             for each in (name, qualifier and qualifier.partition(".")[0]):
                 if each and each.rpartition(".")[2] in types:
                     self.types_in.setdefault(file_id, set()).add(each.rpartition(".")[2])
@@ -335,6 +353,8 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
             resolved_rows.append((exact[call["id"]], "scip", call["id"]))
             by_stage["scip"] = by_stage.get("scip", 0) + 1
             continue
+        if call["kind"] in ("field", "message"):
+            continue  # bound by skyhook.links, from types and tags the ladder does not know
         name = call["callee_name"]
         file_id = call["src_file_id"]
 
@@ -490,10 +510,14 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
     conn.executemany(
         "INSERT INTO call_candidates(call_id, symbol_id, rank) VALUES(?,?,?)", candidate_rows
     )
+    from . import links as _links
+
+    linked = _links.compute(store, covered)
     conn.commit()
     return {
         "resolved": len(resolved_rows),
         "ambiguous": ambiguous,
         "external": external,
         "byStage": by_stage,
+        "links": linked,
     }

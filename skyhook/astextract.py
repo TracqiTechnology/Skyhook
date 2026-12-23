@@ -15,6 +15,13 @@ empty :class:`FileAST` (graceful skip).
 Capture conventions: ``@name`` is the symbol; ``@qualifier`` its receiver;
 ``@prefix`` a module path to join onto an import's ``@name``; ``@skip`` marks a
 node that must not count as a call even if another pattern captured it.
+
+Four more queries say how code is tied together other than by a call:
+``supers`` (``@super``, a type that the type ``@name`` extends or implements, or
+that a Swift extension of ``@extended`` conforms it to), ``fields`` (properties,
+``@definition.field``), ``fieldreads`` (``@qualifier.@name`` on a variable or
+``this``) and ``frameworks``/``messages`` (what Dagger binds, Spring delivers and a
+GenServer is sent; see :mod:`skyhook.links`).
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import endpoints as _endpoints
 from . import grammars, kotlin, terms
+from .graphstore import TYPE_KINDS
 
 # Skyhook language string -> query subdirectory name.
 _LANG_DIR: Dict[str, str] = {
@@ -100,6 +108,15 @@ class SymbolDef:
     added: bool = False
     # Only its own file can use it.
     private: bool = False
+    # Of an Elixir handle_call/handle_cast/handle_info clause: the tag of the message
+    # it takes (``list`` for ``{:list, x}``), or ``*`` for any.
+    pattern: Optional[str] = None
+    # An interface or protocol, or a member with no body of its own that is in one or marked
+    # abstract: a call of such a member always runs an override.
+    abstract: bool = False
+    # How many arguments an Elixir function takes, which is part of what names it
+    # (`create/1` is not `create/2`); None where it is not counted or has defaults.
+    arity: Optional[int] = None
 
 
 @dataclass
@@ -118,7 +135,17 @@ class CallSite:
     # A type that is only ever injected or annotated has no call site; without
     # its references, "who uses this?" comes back empty. "value" for a name that
     # is a function's if there is one, passed on without a call: `xs.map(parse)`.
+    # "field" for a property read or written on a variable of a known type or on
+    # `this`, and "message" for one a GenServer is sent (``callee_name`` is the
+    # handler, ``qualifier`` the module, None when it is not known).
     kind: str = "call"
+    # What a reference is for, when it ties two symbols together: "super" (a
+    # supertype of ``enclosing``, or of ``qualifier`` for a Swift extension),
+    # "impl"/"bound" (Dagger), "listens"/"publishes" (Spring events), and
+    # "message:<tag>" for a message.
+    role: Optional[str] = None
+    # How many arguments an Elixir call passes (`adapter.open(config)` is of open/1).
+    arity: Optional[int] = None
 
 
 @dataclass
@@ -206,6 +233,139 @@ def _added_to(language: str, node) -> Optional[str]:
     return None
 
 
+# Nodes that are a written name, and those whose first child is the type they write.
+_NAME_NODES = frozenset({"identifier", "type_identifier", "simple_identifier", "property_identifier", "field_identifier"})
+_HEAD_FIRST = frozenset({"generic_type", "subscript", "constructor_invocation", "explicit_delegation", "nullable_type"})
+_NOT_NAMES = frozenset({"type_arguments", "value_arguments", "arguments", "argument_list", "type_parameters", "comment"})
+
+
+def _super_name(node) -> Optional[str]:
+    """The name of a written supertype: ``Base`` for ``shop.Base<T>``, ``base.Base``,
+    ``Base(x)`` and ``Generic[T]``; an Elixir alias in full."""
+    while node is not None:
+        if node.type in _NAME_NODES or node.type == "alias":
+            return node.text.decode("utf-8", "replace") or None
+        kids = [c for c in node.named_children if c.type not in _NOT_NAMES]
+        if not kids:
+            return None
+        node = kids[0] if node.type in _HEAD_FIRST else kids[-1]
+    return None
+
+
+def _receiver_name(node) -> Optional[str]:
+    """The name a Go method calls its receiver (``c`` of ``func (c *Cart) Count()``), from inside it."""
+    while node is not None and node.type not in ("method_declaration", "function_declaration", "func_literal"):
+        node = node.parent
+    receiver = node.child_by_field_name("receiver") if node is not None and node.type == "method_declaration" else None
+    param = next((c for c in receiver.named_children if c.type == "parameter_declaration"), None) if receiver else None
+    name = param.child_by_field_name("name") if param is not None else None
+    return name.text.decode("utf-8", "replace") if name is not None else None
+
+
+def _operator(node) -> bytes:
+    """A binary operator's operator: ``|>`` of ``a |> f()``."""
+    found = node.child_by_field_name("operator")
+    return found.text if found is not None else b""
+
+
+_HANDLER_NAMES = frozenset({b"handle_call", b"handle_cast", b"handle_info"})
+_HANDLERS = {"call": "handle_call", "cast": "handle_cast", "send": "handle_info", "send_after": "handle_info"}
+
+
+def _message_tag(node, catch_all: bool = False) -> Optional[str]:
+    """The tag of an Elixir message: ``list`` for ``:list``, ``list/2`` for ``{:list, x}``
+    (a tuple of another size is another message). In a clause's pattern, ``*`` for a
+    variable, which takes any; ``{:list, _} = request`` is the tuple's."""
+    if node.type == "atom":
+        return node.text.decode("utf-8", "replace").lstrip(":") or None
+    if node.type == "tuple" and node.named_children and node.named_children[0].type == "atom":
+        tag = _message_tag(node.named_children[0])
+        size = sum(1 for c in node.named_children if c.type != "comment")
+        return f"{tag}/{size}" if tag else None
+    if node.type == "binary_operator" and _operator(node) == b"=":
+        sides = [node.child_by_field_name("left"), node.child_by_field_name("right")]
+        tags = [_message_tag(side) for side in sides if side is not None]
+        return next((t for t in tags if t), "*" if catch_all else None)
+    if catch_all and node.type == "identifier":
+        return "*"
+    return None
+
+
+def _clause_pattern(name_node) -> Optional[str]:
+    """What message the clause whose name is ``name_node`` takes (see :func:`_message_tag`)."""
+    args = next((c for c in name_node.parent.named_children if c.type == "arguments"), None) if name_node.parent else None
+    return _message_tag(args.named_children[0], catch_all=True) if args is not None and args.named_children else None
+
+
+# Members that are only a signature: a Swift protocol's requirements, a TypeScript interface's or abstract class's.
+_SIGNATURE_ONLY = frozenset({"protocol_function_declaration", "protocol_property_declaration", "method_signature",
+                             "abstract_method_signature", "property_signature"})
+_MAY_HAVE_BODY = frozenset({"function_declaration", "method_declaration", "property_declaration"})
+_BODIES = frozenset({"function_body", "block", "statement_block", "getter", "setter", "property_delegate",
+                     "computed_property", "="})  # `=`: a Kotlin initializer or expression body
+_TYPE_NODES = frozenset({"class_declaration", "interface_declaration", "protocol_declaration", "object_declaration",
+                         "abstract_class_declaration", "enum_declaration", "struct_declaration"})
+
+
+def _declares_interface(node) -> bool:
+    """``interface``/``protocol`` declarations; Kotlin writes one as a class with an ``interface`` keyword."""
+    return node.type in ("interface_declaration", "protocol_declaration") or (
+        node.type == "class_declaration" and any(c.type == "interface" for c in node.children))
+
+
+def _abstract(node) -> bool:
+    """Whether ``node`` declares an interface, or a member with no body of its own that is in an
+    interface or marked ``abstract``: read from the tree, so an annotation on its own line hides nothing."""
+    if node is None:
+        return False
+    if _declares_interface(node) or node.type in _SIGNATURE_ONLY:
+        return True
+    if node.type == "unary_operator" and node.text.startswith((b"@callback", b"@macrocallback")):
+        return True  # an Elixir behaviour's callback
+    if node.type == "decorated_definition":  # Python's `@abstractmethod` (or `@abc.abstractmethod`)
+        node = node.child_by_field_name("definition") or node
+    if node.type == "function_definition" and node.parent is not None and node.parent.type == "decorated_definition":
+        return any(c.type == "decorator" and c.text.rstrip().endswith(b"abstractmethod") for c in node.parent.children)
+    if node.type not in _MAY_HAVE_BODY or any(c.type in _BODIES for c in node.children):
+        return False
+    if any(c.type == "modifiers" and b"abstract" in c.text.split() for c in node.children):
+        return True
+    owner = node.parent
+    while owner is not None and owner.type not in _TYPE_NODES:
+        owner = owner.parent
+    return owner is not None and _declares_interface(owner)
+
+
+def _passes(name_node) -> Optional[int]:
+    """The arguments an Elixir call passes: 2 for ``adapter.open(config, opts)``, and one more
+    when a pipe passes the first (``config |> adapter.open(opts)``)."""
+    call = name_node.parent
+    while call is not None and call.type != "call":
+        call = call.parent  # the name of `adapter.open(...)` is in its target's `dot`
+    if call is None:
+        return None
+    args = next((c for c in call.named_children if c.type == "arguments"), None)
+    count = len([c for c in args.named_children if c.type != "comment"]) if args is not None else 0
+    up = call.parent
+    if up is not None and up.type == "binary_operator" and _operator(up) == b"|>" \
+            and up.child_by_field_name("right") is not None and up.child_by_field_name("right").start_byte == call.start_byte:
+        count += 1
+    return count
+
+
+def _arity(name_node) -> Optional[int]:
+    """The arguments an Elixir function, clause or callback takes, from the name it is defined by:
+    ``2`` for ``def create(adapter, config)``, ``0`` for ``def tick, do:``; None for one with defaults."""
+    call = name_node.parent
+    if call is None or call.type != "call":
+        return 0  # `def tick, do: ...`
+    args = next((c for c in call.named_children if c.type == "arguments"), None)
+    params = [c for c in args.named_children if c.type != "comment"] if args is not None else []
+    if any(p.type == "binary_operator" and _operator(p) == b"\\\\" for p in params):
+        return None  # `def f(a, b \\ 1)` is f/1 and f/2
+    return len(params)
+
+
 def _signature(node, source: bytes) -> str:
     text = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
     first = text.splitlines()[0].strip() if text else ""
@@ -256,6 +416,13 @@ class _Around:
 # Per language: the nodes a declared name is visible inside, and of those, the
 # ones whose names are visible throughout (a class's properties, a function's
 # parameters) rather than from the declaration on (a local in a block).
+_JS_SCOPES = frozenset({
+    "program", "class_body", "function_declaration", "generator_function_declaration", "function_expression",
+    "function", "method_definition", "arrow_function", "statement_block", "for_statement", "for_in_statement",
+    "catch_clause",
+})
+_JS_WHOLE = frozenset({"program", "class_body", "function_declaration", "generator_function_declaration",
+                       "function_expression", "function", "method_definition", "arrow_function", "catch_clause"})
 _SCOPE_NODES = {
     "Kotlin": frozenset({
         "source_file", "class_declaration", "object_declaration", "class_body", "function_declaration",
@@ -263,52 +430,125 @@ _SCOPE_NODES = {
         "for_statement", "catch_block", "control_structure_body", "when_entry", "getter", "setter",
         "anonymous_initializer",
     }),
+    "Swift": frozenset({
+        "source_file", "class_body", "protocol_body", "enum_class_body", "function_declaration", "init_declaration",
+        "subscript_declaration", "lambda_literal", "statements", "computed_property", "computed_getter",
+        "computed_setter", "for_statement", "catch_block", "if_statement",
+    }),
+    "Java": frozenset({
+        "program", "class_body", "interface_body", "enum_body", "record_declaration", "method_declaration",
+        "constructor_declaration", "compact_constructor_declaration", "lambda_expression", "block", "for_statement",
+        "enhanced_for_statement", "catch_clause", "if_statement",
+    }),
+    "TypeScript": _JS_SCOPES,
+    "JavaScript": _JS_SCOPES,
+    # A Python name is the function's, wherever in it it is bound.
+    "Python": frozenset({"module", "class_definition", "function_definition", "lambda", "list_comprehension",
+                         "set_comprehension", "dictionary_comprehension", "generator_expression"}),
+    "Go": frozenset({"source_file", "function_declaration", "method_declaration", "func_literal", "block",
+                     "for_statement", "if_statement", "expression_switch_statement", "type_switch_statement",
+                     "expression_case", "type_case", "communication_case", "default_case"}),
 }
 _WHOLE_SCOPES = {
     "Kotlin": frozenset({"source_file", "class_declaration", "object_declaration", "class_body",
                          "function_declaration", "secondary_constructor", "anonymous_function"}),
+    "Swift": frozenset({"source_file", "class_body", "protocol_body", "enum_class_body", "function_declaration",
+                        "init_declaration", "subscript_declaration", "lambda_literal"}),
+    "Java": frozenset({"program", "class_body", "interface_body", "enum_body", "record_declaration",
+                       "method_declaration", "constructor_declaration", "compact_constructor_declaration",
+                       "lambda_expression", "catch_clause"}),
+    "TypeScript": _JS_WHOLE,
+    "JavaScript": _JS_WHOLE,
+    "Python": frozenset({"module", "class_definition", "function_definition", "lambda", "list_comprehension",
+                         "set_comprehension", "dictionary_comprehension", "generator_expression"}),
+    "Go": frozenset({"source_file", "function_declaration", "method_declaration", "func_literal"}),
 }
-_CLASS_SCOPES = frozenset({"class_declaration", "object_declaration", "class_body"})
+# Per language: the statements whose names are visible only once they end (`let x = x.y` reads an outer x).
+_DECLARATIONS = {
+    "Swift": frozenset({"property_declaration", "guard_statement"}),
+    "Java": frozenset({"local_variable_declaration"}),
+    "TypeScript": frozenset({"lexical_declaration", "variable_declaration"}),
+    "JavaScript": frozenset({"lexical_declaration", "variable_declaration"}),
+    "Go": frozenset({"var_declaration", "short_var_declaration"}),
+}
+_CLASS_SCOPES = frozenset({"class_declaration", "object_declaration", "class_body", "protocol_body",
+                           "enum_class_body", "interface_body", "enum_body", "record_declaration", "class_definition"})
+# Where a class's own members are named only through `this.` or `self.`, never bare.
+_MEMBERS_THROUGH_SELF = frozenset({"TypeScript", "JavaScript", "Python"})
+# Where a variable's type also binds the calls made on it (elsewhere it is read for fields only).
+_CALLS_TYPED = frozenset({"Kotlin"})
+_WRAPPED_TYPES = frozenset({"nullable_type", "optional_type", "pointer_type"})
+# The structural kinds that declare a type, whose members and supertypes are tied to it.
+_TYPE_KINDS = frozenset(TYPE_KINDS)
+_NAMES = frozenset({"identifier", "simple_identifier"})  # a bare name, not `a.b` or a call
 
 
 def _type_name(node) -> Optional[str]:
     """The simple name of a written type: ``Vehicle`` for ``Vehicle``,
     ``com.x.Vehicle``, ``Vehicle?`` and ``Vehicle<T>``."""
+    while node is not None and node.type in _WRAPPED_TYPES:  # `Vehicle?`, `*Vehicle`
+        node = node.named_children[0] if node.named_children else None
     if node is None:
         return None
-    if node.type == "nullable_type":
-        node = next((c for c in node.named_children if c.type == "user_type"), None)
-        if node is None:
-            return None
-    names = [c for c in node.named_children if c.type in ("identifier", "type_identifier", "simple_identifier")]
+    if node.type in ("identifier", "type_identifier", "simple_identifier"):
+        names = [node]
+    else:
+        names = [c for c in node.named_children if c.type in ("identifier", "type_identifier", "simple_identifier")]
     if not names:
         return None
-    return names[-1].text.decode("utf-8", "replace") or None
+    name = names[-1].text.decode("utf-8", "replace")
+    return name if name and name != "var" else None  # Java's `var x = ...` names no type
+
+
+_VAR_NAMES = frozenset({"identifier", "simple_identifier", "property_identifier"})
+
+
+def _member_of_self(node):
+    """The member name of ``this.car`` (``self.car``), or None for anything else."""
+    kids = node.named_children
+    if node.type == "navigation_expression" and len(kids) == 2:
+        if kids[0].type == "this_expression":  # Kotlin
+            return kids[1]
+        if kids[0].type == "self_expression" and kids[1].type == "navigation_suffix":  # Swift
+            return kids[1].child_by_field_name("suffix")
+    elif node.type == "field_access":  # Java
+        of = node.child_by_field_name("object")
+        return node.child_by_field_name("field") if of is not None and of.type == "this" else None
+    elif node.type == "member_expression":  # TypeScript, JavaScript
+        of = node.child_by_field_name("object")
+        return node.child_by_field_name("property") if of is not None and of.type == "this" else None
+    elif node.type == "attribute":  # Python
+        of = node.child_by_field_name("object")
+        return node.child_by_field_name("attribute") if of is not None and of.text == b"self" else None
+    return None
 
 
 class _VarTypes:
     """The declared names of one file and their types, to say what type the
-    variable a call is made on has."""
+    variable a call is made on, or a field is read on, has."""
 
     def __init__(self, language: str, root, source: bytes, query_src: Optional[str], ext: str):
         self.scopes = _SCOPE_NODES.get(language, frozenset())
         self.whole = _WHOLE_SCOPES.get(language, frozenset())
-        # name -> [(visible_from, scope_start, scope_end, scope_type, type)], in source order
-        self.decls: Dict[str, List[Tuple[int, int, int, str, Optional[str]]]] = {}
+        self.through_self = language in _MEMBERS_THROUGH_SELF
+        declarations = _DECLARATIONS.get(language, frozenset())
+        # name -> [[visible_from, scope_start, scope_end, scope_type, type]], in source order
+        self.decls: Dict[str, List[list]] = {}
         if not query_src or not self.scopes:
             return
         query = grammars.compile_query(language, query_src, ext)
-        found: Dict[int, list] = {}  # var node start -> [node, type]
+        found: Dict[int, list] = {}  # var node start -> [node, type, the name whose type it takes]
         for _pat, caps in grammars.run_matches(query, root):
             var_nodes = caps.get("var") or []
             if not var_nodes:
                 continue
             var = var_nodes[0]
-            parent = var.parent
-            first = next((c for c in parent.named_children if c.type == var.type), None) if parent else None
-            if first is None or first.start_byte != var.start_byte:
-                continue  # an identifier in a default value or an initializer, not the name declared
-            entry = found.setdefault(var.start_byte, [var, None])
+            if language == "Kotlin":
+                parent = var.parent
+                first = next((c for c in parent.named_children if c.type == var.type), None) if parent else None
+                if first is None or first.start_byte != var.start_byte:
+                    continue  # an identifier in a default value or an initializer, not the name declared
+            entry = found.setdefault(var.start_byte, [var, None, None])
             type_nodes = caps.get("type") or []
             ctor_nodes = caps.get("ctor") or []
             if type_nodes and entry[1] is None:
@@ -317,7 +557,10 @@ class _VarTypes:
                 ctor = ctor_nodes[0].text.decode("utf-8", "replace")
                 if ctor[:1].isupper():
                     entry[1] = ctor
-        for var, type_name in found.values():
+            if caps.get("alias"):
+                entry[2] = caps["alias"][0]
+        aliased = []
+        for var, type_name, alias in found.values():
             scope = var.parent
             while scope is not None and scope.type not in self.scopes:
                 scope = scope.parent
@@ -333,20 +576,28 @@ class _VarTypes:
             # A local is visible after its whole declaration (`val x = x.y()` uses the
             # outer x); a lambda, loop, catch or setter parameter right after its name.
             holder = var.parent
+            statement = holder
+            while statement is not None and statement is not scope and statement.type not in declarations:
+                statement = statement.parent
             if scope.type in self.whole:
                 visible_from = scope.start_byte
             elif holder is not None and holder.type == "variable_declaration" and holder.parent is not None \
                     and holder.parent.type == "property_declaration":
                 visible_from = holder.parent.end_byte
+            elif statement is not None and statement is not scope:
+                visible_from = statement.end_byte
             else:
                 visible_from = var.end_byte
-            name = var.text.decode("utf-8", "replace")
-            self.decls.setdefault(name, []).append(
-                (visible_from, scope.start_byte, scope.end_byte, scope.type, type_name))
+            decl = [visible_from, scope.start_byte, scope.end_byte, scope.type, type_name]
+            self.decls.setdefault(var.text.decode("utf-8", "replace"), []).append(decl)
+            if alias is not None and type_name is None:
+                aliased.append((decl, alias))
+        for decl, alias in aliased:  # `if let car = car`: the type of the car it unwraps
+            decl[4] = self.of(alias, skip=decl)
 
-    def of(self, qualifier) -> Optional[str]:
+    def of(self, qualifier, skip=None) -> Optional[str]:
         """The type of the variable ``qualifier`` (a call's receiver node) names
-        where it is used: ``entity``, ``entity!!`` or ``this.client``."""
+        where it is used: ``entity``, ``entity!!``, ``car!`` or ``this.client``."""
         if qualifier is None or not self.decls:
             return None
         members_only = False
@@ -354,19 +605,23 @@ class _VarTypes:
         if node.type == "unary_expression" and node.named_child_count == 1 and \
                 node.text.decode("utf-8", "replace").endswith("!!"):
             node = node.named_children[0]
-        elif node.type == "navigation_expression" and node.named_child_count == 2 and \
-                node.named_children[0].type == "this_expression":
-            node = node.named_children[1]
-            members_only = True
-        if node.type != "identifier":
+        elif node.type == "postfix_expression" and node.text.endswith(b"!") and node.named_children:
+            node = node.named_children[0]  # Swift's `car!`
+        else:
+            member = _member_of_self(node)
+            if member is not None:
+                node, members_only = member, True
+        if node.type not in _VAR_NAMES:
             return None
         at = qualifier.start_byte
         best = None
-        for visible_from, start, end, scope_type, type_name in self.decls.get(node.text.decode("utf-8", "replace"), ()):
-            if not (start <= at < end and visible_from <= at):
+        for decl in self.decls.get(node.text.decode("utf-8", "replace"), ()):
+            visible_from, start, end, scope_type, type_name = decl
+            if decl is skip or not (start <= at < end and visible_from <= at):
                 continue
-            if members_only and scope_type not in _CLASS_SCOPES:
-                continue
+            in_class = scope_type in _CLASS_SCOPES
+            if (members_only and not in_class) or (in_class and self.through_self and not members_only):
+                continue  # `this.car` is a member; in TypeScript or Python a bare `car` is not
             # The innermost scope declaring it wins; in a tie, the first declared.
             if best is None or end - start < best[0]:
                 best = (end - start, type_name)
@@ -396,10 +651,12 @@ def _joined(found: FileAST, first: FileAST) -> FileAST:
 
 
 def extract_file(path: str, language: str, source: bytes,
-                 topics: Optional["_endpoints.TopicNames"] = None, parsed_as: Optional[bytes] = None) -> FileAST:
+                 topics: Optional["_endpoints.TopicNames"] = None, parsed_as: Optional[bytes] = None,
+                 fields: bool = True) -> FileAST:
     """Parse ``source`` and return a :class:`FileAST`. Never raises. ``topics``
     says which calls and symbols publish or subscribe to message topics.
-    ``parsed_as`` is the same source spelled so that the grammar takes it."""
+    ``parsed_as`` is the same source spelled so that the grammar takes it.
+    ``fields`` (``graph.fields``) adds properties and what reads them."""
     result = FileAST(language=language)
     lang_dir = _LANG_DIR.get(language)
     if lang_dir is None:
@@ -454,6 +711,9 @@ def extract_file(path: str, language: str, source: bytes,
                     private=_is_private(language, anchor),
                     scope=(added_to := _added_to(language, anchor)),
                     added=bool(added_to),
+                    pattern=_clause_pattern(name_node) if language == "Elixir" and name_node.text in _HANDLER_NAMES else None,
+                    abstract=_abstract(anchor),
+                    arity=_arity(name_node) if language == "Elixir" and structural == "function" else None,
                 )
             )
             def_by_name_start[name_node.start_byte] = result.defs[-1]
@@ -505,6 +765,98 @@ def extract_file(path: str, language: str, source: bytes,
                 result.package = nodes[0].text.decode("utf-8", "replace").strip() or None
                 break
 
+    # --- supertypes: one `ref` with the role "super" for each (see skyhook.links) ---
+    def_index = {id(d): i for i, d in enumerate(result.defs)}
+    tied: Dict[Tuple[int, str], CallSite] = {}  # (id of the def, type name) -> the reference with a role
+    supers_src = _load_query(lang_dir, "supers")
+    for _pat, caps in grammars.run_matches(grammars.compile_query(language, supers_src, ext), root) if supers_src else ():
+        name = _super_name((caps.get("super") or [None])[0])
+        if not name:
+            continue
+        if caps.get("extended"):  # `extension Service: Keychain`: of the type named, wherever it is
+            extended = _type_name(caps["extended"][0])
+            if extended and extended != name:
+                result.calls.append(CallSite(callee_name=name, line=caps["super"][0].start_point[0] + 1,
+                                             qualifier=extended, kind="ref", role="super"))
+            continue
+        owner = def_by_name_start.get(caps["name"][0].start_byte) if caps.get("name") else next(
+            (d for d in around.all(caps["super"][0].start_byte) if d.structural_kind in _TYPE_KINDS), None)
+        if owner is None or owner.name == name or (id(owner), name) in tied:
+            continue
+        tied[(id(owner), name)] = CallSite(callee_name=name, line=caps["super"][0].start_point[0] + 1, enclosing=owner.name,
+                                           enclosing_index=def_index.get(id(owner)), kind="ref", role="super")
+
+    # --- fields: symbols that hold no other code (appended after every other def) ---
+    fields_src = _load_query(lang_dir, "fields") if fields else None
+    held: set = set()  # (scope, name) of each field found
+    field_names: set = set()  # where each field's own name is
+    for _pat, caps in grammars.run_matches(grammars.compile_query(language, fields_src, ext), root) if fields_src else ():
+        name_node, anchor = (caps.get("name") or [None])[0], (caps.get("definition.field") or [None])[0]
+        if name_node is None or anchor is None:
+            continue
+        owner = around.innermost(anchor.start_byte)
+        if owner is not None and owner.structural_kind in _TYPE_KINDS:
+            scope = owner.name
+        elif owner is not None and caps.get("_self") and owner.structural_kind == "method" and owner.scope:
+            scope = owner.scope  # `self.items = []` in a method
+        elif owner is None and language == "Swift":
+            scope = _added_to(language, anchor)  # a property an extension adds
+        else:
+            scope = None
+        name = name_node.text.decode("utf-8", "replace")
+        if language == "Elixir":  # `defstruct [:items, total: 0]`
+            name = name.strip().strip(":").strip()
+        if not scope or (scope, name) in held:
+            continue
+        held.add((scope, name))
+        field_names.add(name_node.start_byte)
+        result.defs.append(SymbolDef(
+            name=name, structural_kind="field", kind_fallback="other", start_line=anchor.start_point[0] + 1,
+            end_line=anchor.end_point[0] + 1, scope=scope, signature=_signature(anchor, source),
+            start_byte=anchor.start_byte, end_byte=anchor.end_byte, private=_is_private(language, anchor),
+            added=owner is None, abstract=_abstract(anchor)))
+    def_index = {id(d): i for i, d in enumerate(result.defs)}
+
+    typed_calls = language in _CALLS_TYPED
+    var_types = _VarTypes(language, root, source,
+                          _load_query(lang_dir, "vartypes") if fields or typed_calls else None, ext)
+    call_type = var_types.of if typed_calls else (lambda _node: None)
+
+    # --- what a framework ties together: Dagger bindings, Spring events ---
+    frameworks_src = _load_query(lang_dir, "frameworks")
+    for _pat, caps in grammars.run_matches(grammars.compile_query(language, frameworks_src, ext), root) if frameworks_src else ():
+        for role in ("impl", "bound", "listens", "publishes", "published"):
+            node = (caps.get(role) or [None])[0]
+            if role == "published":  # `publishEvent(event)`, `publishEvent(Placed(id))`: the event's type
+                name = (call_type(node) if node is not None and node.type == "identifier" else
+                        _super_name(node.named_children[0]) if node is not None and node.named_children else None)
+                role = "publishes"
+            else:
+                name = _super_name(node) if node is not None else None
+            enc = around.innermost(node.start_byte) if node is not None else None
+            if name and enc is not None and (id(enc), name) not in tied:
+                tied[(id(enc), name)] = CallSite(callee_name=name, line=node.start_point[0] + 1, enclosing=enc.name,
+                                                 enclosing_index=def_index.get(id(enc)), kind="ref", role=role)
+    result.calls.extend(tied.values())
+
+    # --- messages a GenServer is sent ---
+    messages_src = _load_query(lang_dir, "messages")
+    for _pat, caps in grammars.run_matches(grammars.compile_query(language, messages_src, ext), root) if messages_src else ():
+        how, target, message = caps["how"][0], caps["target"][0], caps["message"][0]
+        enc = around.innermost(how.start_byte)
+        call = how.parent if how.parent.type == "call" else how.parent.parent  # `send(..)` or `GenServer.call(..)`
+        pipe = call.parent if call is not None else None
+        piped = pipe is not None and pipe.type == "binary_operator" and _operator(pipe) == b"|>" \
+            and pipe.child_by_field_name("right") == call
+        if enc is None or (piped and target.start_byte >= call.start_byte):
+            continue  # `server |> GenServer.call(msg)` is sent to the server: its pipe's pattern says so
+        written = target.text.decode("utf-8", "replace")
+        module = "__MODULE__" if written in ("__MODULE__", "self()") else written if target.type == "alias" else None
+        result.calls.append(CallSite(
+            callee_name=_HANDLERS[how.text.decode("utf-8", "replace")], line=how.start_point[0] + 1, enclosing=enc.name,
+            enclosing_index=def_index.get(id(enc)), qualifier=module, kind="message",
+            role="message:" + (_message_tag(message) or "")))
+
     # --- imports ---
     imports_src = _load_query(lang_dir, "imports")
     if imports_src:
@@ -530,12 +882,11 @@ def extract_file(path: str, language: str, source: bytes,
                 break
 
     # --- calls ---
-    def_index = {id(d): i for i, d in enumerate(result.defs)}
     decorators = _Decorators(language, root)
+    called: set = set()  # where each call's name is
 
     calls_src = _query_source(lang_dir, "calls", ext)
     if calls_src:
-        var_types = _VarTypes(language, root, source, _load_query(lang_dir, "vartypes"), ext)
         query = grammars.compile_query(language, calls_src, ext)
         matches = list(grammars.run_matches(query, root))
         skipped = {node.start_byte for _pat, caps in matches for node in caps.get("skip") or []}
@@ -546,6 +897,7 @@ def extract_file(path: str, language: str, source: bytes,
             node = name_nodes[0]
             if node.start_byte in skipped or node.start_byte in def_name_starts:
                 continue
+            called.add(node.start_byte)
             enc = around.innermost(decorators.place(node))
             qual_nodes = caps.get("qualifier") or []
             # "" for a receiver that is no plain name: `made().save()` is no call to a `save` of its own.
@@ -557,7 +909,8 @@ def extract_file(path: str, language: str, source: bytes,
                     enclosing=enc.name if enc else None,
                     enclosing_index=def_index.get(id(enc)) if enc else None,
                     qualifier=qualifier,
-                    qualifier_type=var_types.of(qual_nodes[0]) if qual_nodes else None,
+                    qualifier_type=call_type(qual_nodes[0]) if qual_nodes else None,
+                    arity=_passes(node) if language == "Elixir" else None,
                 )
             )
             if len(result.calls) >= _CALLS_CAP:
@@ -580,7 +933,7 @@ def extract_file(path: str, language: str, source: bytes,
                 result.calls.append(
                     CallSite(callee_name=node.text.decode("utf-8", "replace"), line=node.start_point[0] + 1,
                              enclosing=enc.name if enc else None, enclosing_index=def_index.get(id(enc)) if enc else None,
-                             qualifier=qualifier, qualifier_type=var_types.of(of) if of else None, kind="value")
+                             qualifier=qualifier, qualifier_type=call_type(of) if of else None, kind="value")
                 )
 
     # --- type references ---
@@ -597,7 +950,7 @@ def extract_file(path: str, language: str, source: bytes,
                 name = node.text.decode("utf-8", "replace")
                 # One edge per (symbol, type): a reference outside any symbol has
                 # no source to hang an edge on, and a type naming itself is noise.
-                if enc is None or enc.name == name or (id(enc), name) in seen_refs:
+                if enc is None or enc.name == name or (id(enc), name) in seen_refs or (id(enc), name) in tied:
                     continue
                 seen_refs.add((id(enc), name))
                 result.calls.append(
@@ -607,6 +960,30 @@ def extract_file(path: str, language: str, source: bytes,
                 count += 1
             if count >= _REFS_CAP:
                 break
+
+    # --- properties read or written: on a variable of a known type, or on `this` ---
+    reads_src = _load_query(lang_dir, "fieldreads") if fields else None
+    seen_reads: set = set()
+    for _pat, caps in grammars.run_matches(grammars.compile_query(language, reads_src, ext), root) if reads_src else ():
+        node, of = caps["name"][0], caps["qualifier"][0]
+        if node.start_byte in called or node.start_byte in def_name_starts or node.start_byte in field_names:
+            continue  # `this.run()` is a call; `self.items = []` in `__init__` declares the field
+        enc = around.innermost(node.start_byte)
+        if enc is None:
+            continue
+        written = of.text.decode("utf-8", "replace")
+        if written in ("this", "self") or (language == "Go" and written == _receiver_name(node)):
+            owner = enc.name if enc.structural_kind in _TYPE_KINDS else enc.scope
+        else:
+            # `Retry.LIMIT`: a name written as a type's is that type, if the repo has one of that name
+            owner = var_types.of(of) or (written if written[:1].isupper() and of.type in _NAMES else None)
+        name = node.text.decode("utf-8", "replace")
+        if not owner or (id(enc), owner, name) in seen_reads:
+            continue
+        seen_reads.add((id(enc), owner, name))
+        result.calls.append(CallSite(callee_name=name, line=node.start_point[0] + 1, enclosing=enc.name,
+                                     enclosing_index=def_index.get(id(enc)), qualifier=written, qualifier_type=owner,
+                                     kind="field"))
 
     # --- what the file calls by another name: `alias Shop.Orders, as: Bought` ---
     renames_src = _load_query(lang_dir, "renames")
@@ -634,17 +1011,21 @@ def extract_file(path: str, language: str, source: bytes,
             c.callee_name, c.enclosing, c.qualifier = kotlin.named(c.callee_name), c.enclosing and kotlin.named(c.enclosing), c.qualifier and kotlin.named(c.qualifier)
 
     # --- endpoints served and called, for wire edges (see skyhook.endpoints) ---
-    result.endpoints = _endpoints.extract(language, root, source, result.defs, ext,
+    # Fields hold no code: no route, no ranking unit is theirs.
+    code = [d for d in result.defs if d.structural_kind != "field"]
+    result.endpoints = _endpoints.extract(language, root, source, code, ext,
                                           topics or _endpoints.DEFAULT_TOPICS)
 
     if parsed_as is None and result.had_error and language == "Kotlin":
         repaired = kotlin.repaired(source)
         if repaired != source:
-            result = _joined(extract_file(path, language, source, topics, repaired), result)
+            result = _joined(extract_file(path, language, source, topics, repaired, fields), result)
 
     # --- words, for ranking where a task lands (see skyhook.terms) ---
     try:
-        result.units = terms.unit_terms(source.decode("utf-8", "replace"), result.defs)
+        kept = [i for i, d in enumerate(result.defs) if d.structural_kind != "field"]
+        result.units = [(None if index is None else kept[index], *rest) for index, *rest in
+                        terms.unit_terms(source.decode("utf-8", "replace"), [result.defs[i] for i in kept])]
     except Exception:
         result.units = []
 

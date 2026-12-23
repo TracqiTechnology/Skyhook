@@ -636,7 +636,8 @@ def _named_symbols(graph: Any, task: str) -> List[Dict[str, Any]]:
         if len(bare) < 4 or not ("_" in bare.strip("_") or re.search(r"[a-z][A-Z]", bare)):
             continue
         try:
-            rows = [row for row in graph.find_symbol(word) if not _is_test_path(row.get("path", ""))]
+            rows = [row for row in graph.find_symbol(word)
+                    if not _is_test_path(row.get("path", "")) and row.get("structuralKind") != "field"]
         except Exception:
             continue
         if rows and len({row["path"] for row in rows}) <= 3:
@@ -692,7 +693,8 @@ def _hit_window(graph: Any, repo_root: Any, path: str, row: Mapping[str, Any], w
         nested = [
             (s.get("startLine") or 0, s.get("endLine") or 0)
             for s in graph.symbols_in_file(path)
-            if (s.get("startLine"), s.get("endLine")) != (row.get("startLine"), row.get("endLine"))
+            if s.get("structuralKind") != "field"  # a type's properties are its own lines
+            and (s.get("startLine"), s.get("endLine")) != (row.get("startLine"), row.get("endLine"))
             and first <= (s.get("startLine") or 0) <= last
         ]
 

@@ -20,12 +20,12 @@ from bisect import bisect_right
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from .resolve import STAGES
+from .resolve import STAGES, grade_rank, weakest
 
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
@@ -33,6 +33,9 @@ TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "mod
 # Kinds that hold other symbols rather than run: a change inside one of them is
 # attributed to the callable around it.
 CONTAINER_KINDS = frozenset(TYPE_KINDS) | {"impl", "trait"}
+
+# Links a caller walk follows into a symbol as it does a call (see skyhook.links).
+CALLER_LINKS = ("event", "message", "reads")
 
 # Resolution stages the resolver considers precise (vs heuristic "global"). "scip"
 # is a binding a SCIP index gave (skyhook.scip).
@@ -60,7 +63,10 @@ CREATE TABLE IF NOT EXISTS symbols (
     end_line INTEGER,
     signature TEXT,
     receiver TEXT,
-    private INTEGER NOT NULL DEFAULT 0
+    private INTEGER NOT NULL DEFAULT 0,
+    pattern TEXT,  -- an Elixir message handler clause: the tag it takes, or '*'
+    abstract INTEGER NOT NULL DEFAULT 0,  -- an interface or protocol, or a member with no body of its own in one
+    arity INTEGER  -- the arguments an Elixir function takes (`create/1`); NULL where not counted
 );
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY,
@@ -72,7 +78,9 @@ CREATE TABLE IF NOT EXISTS calls (
     resolved_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
     resolution TEXT,
     line INTEGER,
-    kind TEXT DEFAULT 'call'
+    kind TEXT DEFAULT 'call',  -- call, ref, value; field (reads or writes one); message (Elixir)
+    role TEXT,  -- what a reference ties together: super, impl, bound, listens, publishes, message:<tag>
+    arity INTEGER  -- the arguments an Elixir call passes; NULL elsewhere
 );
 CREATE TABLE IF NOT EXISTS imports (
     id INTEGER PRIMARY KEY,
@@ -122,6 +130,32 @@ CREATE TABLE IF NOT EXISTS scip_refs (
     def_line INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_scip_refs_site ON scip_refs(path, line, name);
+-- What a SCIP index says one symbol implements or overrides (Relationship.is_implementation).
+CREATE TABLE IF NOT EXISTS scip_rels (
+    path TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    parent_path TEXT NOT NULL,
+    parent_line INTEGER NOT NULL,
+    parent_name TEXT NOT NULL,
+    is_type INTEGER NOT NULL,  -- both are types (`Child#` implements `Base#`), else members
+    is_reference INTEGER NOT NULL,
+    doc_path TEXT NOT NULL  -- the document that says so (an extension's, for scip-swift)
+);
+-- Ties between symbols that are no call, recomputed by every resolve (skyhook.links):
+-- inherits (type -> supertype), overrides (member -> the one it implements),
+-- binds (implementation -> the type a production binding binds it to), event
+-- (publisher -> listener), message (sender -> handler clause) and reads (code -> field).
+CREATE TABLE IF NOT EXISTS links (
+    kind TEXT NOT NULL,
+    src_symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+    dst_symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+    line INTEGER,
+    resolution TEXT,
+    exclusive INTEGER NOT NULL DEFAULT 0  -- overrides: the one implementation a call of the base runs
+);
+CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst_symbol_id, kind);
+CREATE INDEX IF NOT EXISTS idx_links_src ON links(src_symbol_id, kind);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_endpoints_role ON endpoints(role);
 CREATE INDEX IF NOT EXISTS idx_endpoints_file ON endpoints(file_id);
@@ -140,7 +174,7 @@ CREATE INDEX IF NOT EXISTS idx_terms_term ON terms(term);
 CREATE INDEX IF NOT EXISTS idx_terms_unit ON terms(unit_id);
 """
 
-_TABLES = ("scip_refs", "scip_docs", "endpoints", "terms", "term_units", "call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
+_TABLES = ("links", "scip_rels", "scip_refs", "scip_docs", "endpoints", "terms", "term_units", "call_candidates", "calls", "imports", "symbols", "files", "file_stats", "meta")
 
 
 def _symbol_uid(path: str, structural_kind: str, scope: Optional[str], name: str, occ: int) -> str:
@@ -237,7 +271,7 @@ class GraphStore:
         existing: Dict[str, str] = {}
         topics_key = getattr(scan, "topics_key", "") or ""
         if not full and self._meta_get("topicsConfig") not in (None, topics_key):
-            full = True  # topics are read under another `wire.topics`: re-extract every file
+            full = True  # read under another `wire.topics` or `graph.fields`: re-extract every file
         if not full:
             for row in self.conn.execute("SELECT path, content_hash FROM files"):
                 existing[row["path"]] = row["content_hash"]
@@ -265,11 +299,12 @@ class GraphStore:
         self.conn.commit()
         return summary
 
-    def _prune_unbound_refs(self) -> None:
+    def _prune_unbound_refs(self, paths: Optional[Sequence[str]] = None) -> None:
         """Drop type references to names no type in the repo has, and values nothing in it has.
 
         Every `String` and `List` in a signature is extracted as a reference;
-        only the ones naming a repo type can ever resolve.
+        only the ones naming a repo type can ever resolve. With ``paths``, only
+        those files' rows: another file's row may name what a later change puts back.
         """
         kinds = ",".join("?" * len(TYPE_KINDS))
         names = set()
@@ -281,10 +316,24 @@ class GraphStore:
         self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS type_names (name TEXT PRIMARY KEY)")
         self.conn.execute("DELETE FROM type_names")
         self.conn.executemany("INSERT INTO type_names(name) VALUES(?)", [(name,) for name in names])
+        within = ""
+        if paths is not None:
+            self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS pruned_files (id INTEGER PRIMARY KEY)")
+            self.conn.execute("DELETE FROM pruned_files")
+            self.conn.executemany("INSERT OR IGNORE INTO pruned_files(id) SELECT id FROM files WHERE path=?",
+                                  [(path,) for path in paths])
+            within = " AND src_file_id IN (SELECT id FROM pruned_files)"
         self.conn.execute(
-            "DELETE FROM calls WHERE kind='ref' AND callee_name NOT IN (SELECT name FROM type_names)"
+            "DELETE FROM calls WHERE kind='ref' AND callee_name NOT IN (SELECT name FROM type_names)" + within
         )
-        self.conn.execute("DELETE FROM calls WHERE kind='value' AND callee_name NOT IN (SELECT name FROM symbols)")
+        self.conn.execute(
+            "DELETE FROM calls WHERE kind='value' AND callee_name NOT IN "
+            "(SELECT name FROM symbols WHERE structural_kind IS NOT 'field')" + within
+        )
+        self.conn.execute(
+            "DELETE FROM calls WHERE kind='field' AND callee_name NOT IN "
+            "(SELECT name FROM symbols WHERE structural_kind='field')" + within
+        )
 
     def _replace_file(self, record, summary: Optional[Dict[str, int]] = None) -> None:
         """Replace one scanned source file's rows (cascade clears its symbols/calls/imports)."""
@@ -311,15 +360,17 @@ class GraphStore:
             kind = self._record_symbol_kind(record, d.name)
             scur = self.conn.execute(
                 "INSERT OR IGNORE INTO symbols"
-                "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature, receiver, private)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature, receiver,"
+                " private, pattern, abstract, arity) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (uid, file_id, d.name, kind, d.structural_kind, d.scope,
-                 d.start_line, d.end_line, d.signature, getattr(d, "receiver", None), int(getattr(d, "private", False))),
+                 d.start_line, d.end_line, d.signature, getattr(d, "receiver", None), int(getattr(d, "private", False)),
+                 getattr(d, "pattern", None), int(getattr(d, "abstract", False)), getattr(d, "arity", None)),
             )
             sid = scur.lastrowid or self.conn.execute(
                 "SELECT id FROM symbols WHERE symbol_uid=?", (uid,)
             ).fetchone()["id"]
-            name_to_id.setdefault(d.name, sid)
+            if d.structural_kind != "field":
+                name_to_id.setdefault(d.name, sid)
             def_ids.append(sid)
             summary["symbols"] += 1
 
@@ -362,10 +413,10 @@ class GraphStore:
             else:
                 src_id = name_to_id.get(c.enclosing) if c.enclosing else None
             self.conn.execute(
-                "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, qualifier_type, line, kind)"
-                " VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, qualifier_type, line, kind, role,"
+                " arity) VALUES(?,?,?,?,?,?,?,?,?)",
                 (src_id, file_id, c.callee_name, getattr(c, "qualifier", None), getattr(c, "qualifier_type", None),
-                 c.line, getattr(c, "kind", "call")),
+                 c.line, getattr(c, "kind", "call"), getattr(c, "role", None), getattr(c, "arity", None)),
             )
             summary["calls"] += 1
 
@@ -380,7 +431,7 @@ class GraphStore:
         for record in records:
             if record.file_ast is not None:
                 self._replace_file(record)
-        self._prune_unbound_refs()
+        self._prune_unbound_refs([record.path for record in records if record.file_ast is not None])
 
     def content_hashes(self) -> Dict[str, str]:
         """``{path: content_hash}`` for every indexed file."""
@@ -458,7 +509,8 @@ class GraphStore:
         files: Dict[str, tuple] = {}
         for r in self.conn.execute(
             "SELECT f.path AS path, f.is_test AS is_test, s.name AS name "
-            "FROM files f LEFT JOIN symbols s ON s.file_id=f.id ORDER BY f.path, s.start_line"
+            "FROM files f LEFT JOIN symbols s ON s.file_id=f.id AND s.structural_kind IS NOT 'field' "
+            "ORDER BY f.path, s.start_line"
         ):
             entry = files.setdefault(r["path"], (bool(r["is_test"]), []))
             if r["name"]:
@@ -625,6 +677,17 @@ class GraphStore:
                 target_ids,
             ):
                 out.setdefault((r["name"], r["path"]), self._edge(r["name"], r["path"], r["line"], "candidate"))
+        # What a framework or a field ties to it, and calls of the methods it overrides.
+        for edge in self.callers_of_ids(target_ids):
+            if edge["kind"] not in CALLER_LINKS and not edge.get("via") or not edge["name"]:
+                continue
+            key = (edge["name"], edge["path"])
+            if key not in out or (out[key]["approximate"] and not edge["approximate"]):
+                found = self._edge(edge["name"], edge["path"], edge["line"], edge["resolution"], edge["kind"])
+                found["approximate"] = edge["approximate"]
+                if edge.get("via"):
+                    found["via"] = edge["viaName"]
+                out[key] = found
         return list(out.values())
 
     def callees_of(self, name: str) -> List[Dict]:
@@ -646,6 +709,16 @@ class GraphStore:
             edge["resolved"] = True
             if r["name"] not in out or (out[r["name"]]["approximate"] and not edge["approximate"]):
                 out[r["name"]] = edge
+        for r in self.conn.execute(
+            f"SELECT DISTINCT t.name AS name, f.path AS path, l.resolution AS resolution, l.kind AS kind "
+            f"FROM links l JOIN symbols t ON l.dst_symbol_id=t.id JOIN files f ON t.file_id=f.id "
+            f"WHERE l.src_symbol_id IN ({ph}) AND l.kind IN ({','.join('?' * len(CALLER_LINKS))})",
+            (*src_ids, *CALLER_LINKS),
+        ):
+            edge = self._edge(r["name"], r["path"], None, r["resolution"], r["kind"])
+            edge.pop("line", None)
+            edge["resolved"] = True
+            out.setdefault(r["name"], edge)
         for r in self.conn.execute(
             f"SELECT DISTINCT callee_name AS name FROM calls "
             f"WHERE src_symbol_id IN ({ph}) AND resolved_symbol_id IS NULL AND kind='call'",
@@ -703,6 +776,13 @@ class GraphStore:
             ):
                 callers.add(r["sid"])
                 heuristic_edges += 1
+            for edge in self.callers_of_ids(frontier):
+                if (edge["kind"] in CALLER_LINKS or edge.get("via")) and edge["callerId"]:
+                    callers.add(edge["callerId"])
+                    if edge["approximate"]:
+                        heuristic_edges += 1
+                    else:
+                        precise_edges += 1
             new = {sid for sid in callers if sid not in impacted and sid not in seed}
             for sid in new:
                 impacted[sid] = dist
@@ -815,6 +895,9 @@ class GraphStore:
                 at += 1
             open_ = [r for r in open_ if r["end_line"] >= line]
             around = list(open_)
+            # A field a method assigns (`self.items = []`) is that method's line.
+            if any((r["structural_kind"] or "") not in CONTAINER_KINDS and r["structural_kind"] != "field" for r in around):
+                around = [r for r in around if r["structural_kind"] != "field"]
             if not around:
                 continue
             around.sort(key=lambda r: r["end_line"] - r["start_line"])
@@ -823,16 +906,36 @@ class GraphStore:
                 callables = [r for r in around if (r["structural_kind"] or "") not in CONTAINER_KINDS]
                 if callables:
                     best = callables[-1]
-            if best is not None and best["id"] not in found:
-                found[best["id"]] = {
-                    "id": best["id"],
-                    "name": best["name"],
-                    "path": path,
-                    "structuralKind": best["structural_kind"],
-                    "startLine": best["start_line"],
-                    "endLine": best["end_line"],
-                }
+            # `data class Vehicle(val make: String, val model: String)`: the line is each field's.
+            picked = [r for r in around if r["structural_kind"] == "field"] if best["structural_kind"] == "field" else [best]
+            for best in picked:
+                if best["id"] not in found:
+                    found[best["id"]] = {
+                        "id": best["id"],
+                        "name": best["name"],
+                        "path": path,
+                        "structuralKind": best["structural_kind"],
+                        "startLine": best["start_line"],
+                        "endLine": best["end_line"],
+                    }
         return sorted(found.values(), key=lambda item: item["startLine"])
+
+    def field_owners(self, ids: Iterable[int]) -> Dict[int, Dict]:
+        """``{field id: the type it is a field of}`` (as :meth:`symbol_rows` gives it). A
+        changed field is a changed type too: what makes one or names it is reached."""
+        kinds = ",".join("?" * len(TYPE_KINDS))
+        owners: Dict[int, int] = {}
+        for field in dict.fromkeys(ids):
+            row = self.conn.execute(
+                f"SELECT t.id FROM symbols s JOIN symbols t ON t.name=s.scope AND t.structural_kind IN ({kinds}) "
+                f"WHERE s.id=? AND s.structural_kind='field' ORDER BY t.file_id IS NOT s.file_id, "
+                f"NOT (t.start_line<=s.start_line AND t.end_line>=s.end_line), t.end_line-t.start_line LIMIT 1",
+                (*TYPE_KINDS, field),
+            ).fetchone()
+            if row is not None:
+                owners[field] = row["id"]
+        rows = self.symbol_rows(owners.values())
+        return {field: rows[owner] for field, owner in owners.items() if owner in rows}
 
     def symbol_rows(self, ids: Iterable[int]) -> Dict[int, Dict]:
         """``{symbol id: name, path, kind, lines}``."""
@@ -857,7 +960,7 @@ class GraphStore:
                 }
         return out
 
-    def callers_of_ids(self, ids: Iterable[int]) -> List[Dict]:
+    def callers_of_ids(self, ids: Iterable[int], dispatch: bool = True) -> List[Dict]:
         """Resolved call/reference edges into the symbols ``ids``.
 
         Unlike :meth:`callers_of`, which takes a name and so matches every
@@ -866,9 +969,37 @@ class GraphStore:
         may be a member of several types its file names, to each of those. Other
         candidate (name-only) matches are left out. A call outside any symbol
         reports ``callerId`` None.
+
+        The links a framework or a field makes count as calls (``kind`` "event",
+        "message" or "reads"). With ``dispatch``, a call of a method that a target
+        overrides or implements is a call of the target too, with ``via`` the
+        method it named (see :meth:`dispatch_bases`): ``approximate`` unless the
+        call is sure and the target is the one implementation it runs.
         """
+        ids = list(dict.fromkeys(ids))
+        out = self._direct_callers(ids)
+        bases = self.dispatch_bases(ids) if dispatch else {}
+        if bases:
+            through: Dict[int, List[Tuple[int, bool]]] = {}
+            for target, found in bases.items():
+                for base, sure in found:
+                    through.setdefault(base, []).append((target, sure))
+            rows = self.symbol_rows(through)
+            for edge in self._direct_callers(list(through)):
+                if edge["qualifier"] == "super":
+                    continue  # `super.save()` runs the base's own, whatever overrides it
+                for target, sure in through[edge["target"]]:
+                    if edge["callerId"] == target:
+                        continue
+                    base = rows.get(edge["target"], {})
+                    out.append({**edge, "target": target, "via": edge["target"],
+                                "viaName": f"{base['scope']}.{base['name']}" if base.get("scope") else base.get("name"),
+                                "approximate": edge["approximate"] or not sure})
+        return out
+
+    def _direct_callers(self, ids: List[int]) -> List[Dict]:
         out: List[Dict] = []
-        for chunk in _chunks(list(dict.fromkeys(ids))):
+        for chunk in _chunks(ids):
             ph = ",".join("?" * len(chunk))
             columns = (
                 "c.src_symbol_id AS caller_id, s.name AS name, "
@@ -879,8 +1010,13 @@ class GraphStore:
             for r in self.conn.execute(
                 f"SELECT c.resolved_symbol_id AS target, {columns} FROM {tables} WHERE c.resolved_symbol_id IN ({ph}) "
                 f"UNION ALL SELECT k.symbol_id AS target, {columns} FROM {tables}JOIN call_candidates k ON k.call_id=c.id "
-                f"WHERE k.symbol_id IN ({ph}) AND k.symbol_id IS NOT c.resolved_symbol_id AND (c.resolved_symbol_id IS NOT NULL OR k.rank={STAGES.index('named')})",
-                [*chunk, *chunk],
+                f"WHERE k.symbol_id IN ({ph}) AND k.symbol_id IS NOT c.resolved_symbol_id AND (c.resolved_symbol_id IS NOT NULL OR k.rank={STAGES.index('named')}) "
+                f"UNION ALL SELECT l.dst_symbol_id AS target, l.src_symbol_id AS caller_id, s.name AS name, f.path AS path, "
+                f"f.is_test AS is_test, l.line AS line, l.resolution AS resolution, l.kind AS kind, t.name AS callee, NULL AS qualifier "
+                f"FROM links l JOIN symbols s ON l.src_symbol_id=s.id JOIN files f ON s.file_id=f.id "
+                f"JOIN symbols t ON l.dst_symbol_id=t.id WHERE l.dst_symbol_id IN ({ph}) "
+                f"AND l.kind IN ({','.join('?' * len(CALLER_LINKS))})",
+                [*chunk, *chunk, *chunk, *CALLER_LINKS],
             ):
                 out.append(
                     {
@@ -898,6 +1034,73 @@ class GraphStore:
                     }
                 )
         return out
+
+    def dispatch_bases(self, ids: Iterable[int]) -> Dict[int, List[Tuple[int, bool]]]:
+        """``{symbol: [(method it overrides or implements, sure)]}``, each base up the
+        overrides links once. ``sure``: every link on the way is precise and the one
+        implementation that a call of the base runs (``links.exclusive``)."""
+        # (start, symbol on the way, sure so far), a level at a time for all of them
+        found: Dict[int, Dict[int, bool]] = {}
+        frontier = [(start, start, True) for start in dict.fromkeys(ids)]
+        while frontier:
+            by_symbol: Dict[int, List[Tuple[int, bool]]] = {}
+            for start, symbol, sure in frontier:
+                by_symbol.setdefault(symbol, []).append((start, sure))
+            step = []
+            for chunk in _chunks(list(by_symbol)):
+                ph = ",".join("?" * len(chunk))
+                for r in self.conn.execute(
+                    f"SELECT src_symbol_id AS symbol, dst_symbol_id AS base, resolution, exclusive FROM links "
+                    f"WHERE src_symbol_id IN ({ph}) AND kind='overrides'",
+                    chunk,
+                ):
+                    for start, sure in by_symbol[r["symbol"]]:
+                        now = sure and bool(r["exclusive"]) and r["resolution"] in PRECISE_STAGES
+                        known = found.setdefault(start, {})
+                        if r["base"] != start and (r["base"] not in known or (now and not known[r["base"]])):
+                            known[r["base"]] = now
+                            step.append((start, r["base"], now))
+            frontier = step
+        return {start: list(bases.items()) for start, bases in found.items() if bases}
+
+    def implementations(self, name: str) -> List[Dict]:
+        """The types that extend or implement the type ``name``, or the members that
+        override or implement the method ``name`` (``Repository.save``), at any depth."""
+        return self._linked(name, "dst_symbol_id", "src_symbol_id")
+
+    def supertypes(self, name: str) -> List[Dict]:
+        """The types that the type ``name`` extends or implements, or the methods that
+        the member ``name`` overrides or implements, at any depth."""
+        return self._linked(name, "src_symbol_id", "dst_symbol_id")
+
+    def _linked(self, name: str, start: str, end: str) -> List[Dict]:
+        seed = self._symbol_ids_named(name)
+        found: Dict[int, Tuple[int, str]] = {}  # id -> (depth, the weakest link on the way to it)
+        frontier = {id: "scip" for id in seed}
+        depth = 0
+        while frontier:
+            depth += 1
+            step: Dict[int, str] = {}
+            for chunk in _chunks(list(frontier)):
+                ph = ",".join("?" * len(chunk))
+                for r in self.conn.execute(
+                    f"SELECT {start} AS via, {end} AS id, resolution FROM links "
+                    f"WHERE {start} IN ({ph}) AND kind IN ('inherits', 'overrides')",
+                    chunk,
+                ):
+                    grade = weakest(frontier[r["via"]], r["resolution"])
+                    if r["id"] in seed or (r["id"] in found and grade_rank(found[r["id"]][1]) <= grade_rank(grade)):
+                        continue
+                    if r["id"] not in found or found[r["id"]][0] == depth:
+                        found[r["id"]] = (depth, grade)
+                        step[r["id"]] = grade
+            frontier = step
+        rows = self.symbol_rows(found)
+        out = [{"name": row["name"], "scope": row["scope"], "path": row["path"], "line": row["startLine"],
+                "structuralKind": row["structuralKind"], "isTest": row["isTest"], "depth": found[id][0],
+                "resolution": found[id][1], "approximate": found[id][1] not in PRECISE_STAGES}
+               for id, row in rows.items()]
+        return sorted(out, key=lambda r: (r["depth"], r["path"], r["line"] or 0))
 
     def endpoints(self, role: Optional[str] = None) -> List[Dict]:
         """The HTTP routes this repo serves and the paths it calls, and the topics
@@ -960,17 +1163,27 @@ class GraphStore:
             "ORDER BY f.path, i.line, i.target"
         ).fetchall()
         calls = self.conn.execute(
-            "SELECT f.path AS path, c.callee_name, c.qualifier, c.line, c.kind FROM calls c "
-            "JOIN files f ON c.src_file_id=f.id ORDER BY f.path, c.line, c.callee_name, c.kind"
+            "SELECT f.path AS path, c.callee_name, c.qualifier, c.line, c.kind, c.role FROM calls c "
+            "JOIN files f ON c.src_file_id=f.id ORDER BY f.path, c.line, c.callee_name, c.kind, c.role"
         ).fetchall()
         call_entries = []
         for r in calls:
             entry = {"path": r["path"], "callee_name": r["callee_name"], "line": r["line"]}
             if r["qualifier"]:
                 entry["qualifier"] = r["qualifier"]
-            if r["kind"] in ("ref", "value"):
+            if r["kind"] != "call":
                 entry["kind"] = r["kind"]
+            if r["role"]:
+                entry["role"] = r["role"]
             call_entries.append(entry)
+        links = [
+            dict(r) for r in self.conn.execute(
+                "SELECT l.kind, sf.path AS path, s.name, s.scope, tf.path AS target_path, t.name AS target, "
+                "t.scope AS target_scope, l.line FROM links l JOIN symbols s ON l.src_symbol_id=s.id "
+                "JOIN files sf ON s.file_id=sf.id JOIN symbols t ON l.dst_symbol_id=t.id JOIN files tf ON t.file_id=tf.id "
+                "ORDER BY l.kind, sf.path, s.start_line, s.name, tf.path, t.start_line, t.name"
+            )
+        ]
         stats = self.stats()
         return {
             "schemaVersion": SCHEMA_VERSION,
@@ -985,6 +1198,7 @@ class GraphStore:
             "symbols": [dict(r) for r in symbols],
             "imports": [dict(r) for r in imports],
             "calls": call_entries,
+            "links": links,
         }
 
     def export_json(self, path: Path) -> None:
