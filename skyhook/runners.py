@@ -198,7 +198,20 @@ class Gradle(Project):
         return next((m for m in self.modules if not m or path.startswith(m + "/")), self.root)
 
     def is_test(self, path: str) -> bool:
-        return bool(self._TESTS.search(path)) and not self._DEVICE.search(path) and bool(self._classes(path))
+        if not self._TESTS.search(path) or self._DEVICE.search(path):
+            return False
+        left_out = self._left_out.get(self.module(path))
+        return any(not (left_out and left_out.fullmatch(name.replace(".", "/") + ".class")) for name in self._classes(path))
+
+    @cached_property
+    def _left_out(self) -> Dict[str, re.Pattern]:
+        """The classes that each module's build excludes from its tests. A run of just those fails."""
+        out: Dict[str, re.Pattern] = {}
+        for module, script in self._scripts.items():
+            given = [each for args in re.findall(r"\bexclude\s*\(?([^)\n]*)", re.sub(r"(?m)^\s*//.*$", "", script)) for each in re.findall(r"[\"']([^\"'$]*[*/][^\"'$]*)[\"']", args)]
+            if given:
+                out[module] = re.compile("|".join(re.sub(r"\*\*/|\*\*|\*|[^*]+", lambda m: {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}.get(m.group(), re.escape(m.group())), each) for each in given))
+        return out
 
     @cached_property
     def _scripts(self) -> Dict[str, str]:
@@ -404,7 +417,8 @@ class Gradle(Project):
             chosen = every if tests is None else [t for t in every if t in tests]
             if chosen:
                 argv.append(task)
-            if len(chosen) <= len(every) * _WHOLE:
+            # The release task has the tests of `src/test` too, which may need what only a debug build has.
+            if len(chosen) <= len(every) * _WHOLE or task.endswith("ReleaseUnitTest"):
                 for name in dict.fromkeys(n for t in chosen for n in self._classes(t)):
                     argv += ["--tests", name]
         # Gradle runs no more after the first failing module, which would hide the others' failures.
@@ -528,7 +542,7 @@ class Node(Project):
         name = PurePosixPath(path).name
         if name == "package.json":
             scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
-            used = {k: str(v) for k, v in scripts.items() if self._FOR_TESTS.search(f"{k} {v}")}
+            used = {k: str(v) for k, v in scripts.items() if self._FOR_TESTS.search(k) or self._RUNNER.search(str(v))}
             waiting = list(used.values())
             while waiting:  # and those that they run
                 line = waiting.pop()
@@ -546,7 +560,8 @@ class Node(Project):
 
     #: What a package says about itself, for whoever installs it.
     _ABOUT = frozenset(("name", "version", "description", "keywords", "homepage", "bugs", "license", "author", "contributors", "funding", "files", "repository", "private", "bin"))
-    _FOR_TESTS = re.compile(r"^(?:pre|post)?(?:install|prepare)\b|\b(?:pre|post)?test|vitest|jest|react-scripts")
+    _FOR_TESTS = re.compile(r"^(?:pre|post)?(?:install|prepare|test)$")
+    _RUNNER = re.compile(r"\b(?:vitest|jest|react-scripts)\b")
 
     def build(self, modules: Optional[Set[str]], changed: Sequence[str], testing: Sequence[Sequence[str]]) -> List[List[str]]:
         """Check the types, which running the tests doesn't. Bundle too when how that is done changed."""

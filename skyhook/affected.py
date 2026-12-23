@@ -66,10 +66,10 @@ _MODULES = re.compile(r"^[ \t]*(?:defmodule|defprotocol)[ \t]+(?:[A-Z]\w*\.)*([A
 CANNOT_RUN = 3
 
 
-def _goes_through(text: str, changed: Sequence[str]) -> bool:
+def _goes_through(text: str, changed: Sequence[str], test: str) -> bool:
     """Whether a test goes through the source tree and may see these files there. Not one that
-    lists only folders it made, nor, when no code changed, one that names the endings it looks at
-    and none of theirs."""
+    lists only folders it made, nor, when no code changed that its own can call, one that names the
+    endings it looks at and none of theirs."""
     lines = text.split("\n")
     ours = set(re.findall(_SCRATCH, text))
     plain = [re.sub(r"@[\w.:]+(?:\([^)\n]*\))?", "", line) for line in lines] if ours else []
@@ -84,7 +84,7 @@ def _goes_through(text: str, changed: Sequence[str]) -> bool:
         more |= {m.group(1) for line in lines for m in [re.search(r"\b(\w+)\s*:\s*(?:" + _SCRATCH + r")\b", line)] if m}
         grown = not more <= ours
         ours |= more
-    scans = 0
+    scans, near = 0, ""
     for match in _SCANS.finditer(text):
         first = last = text.count("\n", 0, match.start())
         while first and lines[first].lstrip().startswith("."):
@@ -93,11 +93,12 @@ def _goes_through(text: str, changed: Sequence[str]) -> bool:
             last += 1
         if not (ours and names.search("\n".join(lines[first:last + 1]))):
             scans += 1
-    if not scans or any(CODE.search(path) or _OTHER_CODE.search(path) for path in changed):
+            near += "\n".join(lines[first:last + 6]) + "\n"
+    if not scans or any(CODE.search(path) and _tongue(path) == _tongue(test) for path in changed):
         return bool(scans)
     named = re.findall(r"[\"'](?:[^\"'\n]*\*)?\.?(\w{1,10}|\{[\w,]+\})[\"']", text)
     endings = [each for each in named if each.strip("{}").split(",")[0] in _ENDINGS]
-    if len(endings) < scans or "\\." in text:  # one of them may look at every file, or say which in another way
+    if len(endings) < scans or "\\." in near:  # one of them may look at every file, or say which in another way
         return True
     looked = {ending for each in endings for ending in each.strip("{}").split(",")}
     return any(PurePosixPath(path).suffix[1:] in looked for path in changed)
@@ -1122,7 +1123,7 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
                         causes = {path for path in causes if _means_module(root, project, test, text, match, path)}
                     if causes:
                         picks.add(test, ("it runs " if sources is programs else "it names ") + match.group("name"), causes)
-            if project.beside_source and (not only_docs or re.search(r"\.mdx?\b|\bdocs\b", text)) and _goes_through(text, seen):
+            if project.beside_source and (not only_docs or re.search(r"\.mdx?\b|\bdocs\b", text)) and _goes_through(text, seen, test):
                 picks.add(test, "it reads the source tree")
 
 
