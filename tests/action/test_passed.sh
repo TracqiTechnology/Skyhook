@@ -4,6 +4,8 @@
 source "$(dirname "$0")/lib.sh"
 setup
 
+export WAITS="0 0" # don't wait for GitHub here
+listed="$FAKE_GH/repos_acme_app_actions_runs_99_attempts_1_jobs_per_page_100"
 work=$(mktemp -d)
 commit() { git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "$1"; }
 git init -q -b main "$work/origin" && cd "$work/origin" || exit 1
@@ -64,6 +66,8 @@ check "the order of the tools doesn't matter" "$(name "$(run PR=7 TOOLS="node gr
 jobs "$(job "unit (a-b)" mac-1)"; differs "another leg of the matrix, however alike" "$(name "$(run PR=7)")"
 jobs "$(job "unit (a/b)" mac-1),$(job other mac-1)"; check "a job it can't tell apart gets none" "" "$(run PR=7)"
 jobs "$(job "unit (a/b)" mac-2)"; check "nor does one it can't find" "" "$(run PR=7)"
+jobs "$(job "unit (a/b)" mac-1)"; mv "$listed" "$listed.next"; jobs "$(job "unit (a/b)" mac-1 queued)"
+check "nor is one lost that GitHub lists as running only later" "$mine" "$(name "$(run PR=7)")"
 jobs "$(job "unit (a/b)" mac-1)" 2
 again=$(run PR=7 RUN_ATTEMPT=2)
 refute "a second attempt looks at no record" "tested=$passed" "$again"
