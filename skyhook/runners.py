@@ -200,15 +200,40 @@ class Gradle(Project):
     def is_test(self, path: str) -> bool:
         if not self._TESTS.search(path) or self._DEVICE.search(path):
             return False
-        left_out = self._left_out.get(self.module(path))
-        return any(not (left_out and left_out.fullmatch(name.replace(".", "/") + ".class")) for name in self._classes(path))
+        return bool(self._classes(path)) and not self._is_left_out(path)
+
+    def _is_left_out(self, path: str) -> bool:
+        excluded = self._left_out.get(self.module(path))
+        names = self._classes(path) if excluded and self._TESTS.search(path) else []
+        return bool(names) and all(excluded.fullmatch(name.replace(".", "/") + ".class") for name in names)
+
+    #: The block of a build script that sets up the tests, and one that is about other files.
+    _TEST_BLOCK = re.compile(r"\bunitTests\b|<Test>|\(\s*Test\b|\btasks\.test\b|\bnamed\(\s*[\"']test|^\s*test\s*$")
+    _FILE_BLOCK = re.compile(r"\b(?:fileTree|matching|copy|sync|zipTree|classDirectories|sourceSets)\b")
+    _WHEN = re.compile(r"\b(?:if|when|switch|else|case)\b")
+    _UNLESS = re.compile(r"\bif\s*\((?:\s*!\s*[\w(]|.*(?:==\s*null|isNullOr\w+\(\))\s*\)\s*$)")
 
     @cached_property
     def _left_out(self) -> Dict[str, re.Pattern]:
-        """The classes that each module's build excludes from its tests. A run of just those fails."""
+        """The classes that each module's build excludes from its tests: a run of just those fails.
+        Not one that it excludes only when asked to."""
         out: Dict[str, re.Pattern] = {}
         for module, script in self._scripts.items():
-            given = [each for args in re.findall(r"\bexclude\s*\(?([^)\n]*)", re.sub(r"(?m)^\s*//.*$", "", script)) for each in re.findall(r"[\"']([^\"'$]*[*/][^\"'$]*)[\"']", args)]
+            script = re.sub(r"(?m)^\s*//.*$", "", script)
+            given: List[str] = []
+            for call in re.finditer(r"\bexclude\b\s*\(?([^)\n]*)", script):
+                blocks, at = [], 0  # what stands before each brace that is still open here
+                for brace in re.finditer(r"[{}]", script[: call.start()]):
+                    if brace.group() == "{":
+                        blocks.append(re.split(r"[\n{};]", script[at : brace.start()])[-1])
+                    elif blocks:
+                        blocks.pop()
+                    at = brace.end()
+                here = re.split(r"[\n{};]", script[at : call.start()])[-1]
+                around = [*blocks, re.sub(r"^.*->|[\w.]+$", "", here).strip()]
+                asked = [b for b in around if self._WHEN.search(b) and not self._UNLESS.search(b)]
+                if any(self._TEST_BLOCK.search(b) for b in blocks) and not asked and not any(self._FILE_BLOCK.search(b) for b in around):
+                    given += [each for each in re.findall(r"[\"']([^\"'$]*[*/][^\"'$]*)[\"']", call.group(1))]
             if given:
                 out[module] = re.compile("|".join(re.sub(r"\*\*/|\*\*|\*|[^*]+", lambda m: {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}.get(m.group(), re.escape(m.group())), each) for each in given))
         return out
@@ -235,7 +260,8 @@ class Gradle(Project):
         return {"" if folder == "." else folder.rstrip("/") for folder in out}
 
     def is_on_device(self, path: str) -> bool:
-        return bool(self._DEVICE.search(path)) and self.sources.search(path) is not None
+        """Or a test that the build excludes: here either can only be compiled."""
+        return bool(self._DEVICE.search(path)) and self.sources.search(path) is not None or self._is_left_out(path)
 
     def amounts_to(self, path: str, before: str, after: str) -> List[str]:
         name = PurePosixPath(path).name

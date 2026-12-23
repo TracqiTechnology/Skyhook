@@ -1483,6 +1483,22 @@ class Variants(Edits):
         own = ("app/src/test/kotlin/shop/ScreenShots.kt", ".size()", ".size() + 1")
         self.assertEqual(self.words("", None, own), [":app:testDebugUnitTest", "shop.ScreenShots"])
         self.assertEqual(self.words(left_out, None, own), [])  # Gradle fails when it finds no test
+        for script in ('tasks.withType<Test>().configureEach {\n    if (!project.hasProperty("shots")) {\n        exclude("**/ScreenShots*")\n    }\n}',
+                       'tasks.test { exclude("**/other/**", "shop/ScreenShots.class") }', "test {\n    exclude '**/ScreenShots*'\n}"):
+            with self.subTest(script):
+                self.assertEqual(self.words("\n" + script + "\n", None, own), [])
+
+    def test_an_exclude_that_leaves_no_test_out(self):
+        """It is about a coverage report, what is packaged or only some runs."""
+        own = ("app/src/test/kotlin/shop/ScreenShots.kt", ".size()", ".size() + 1")
+        for script in ('tasks.register<JacocoReport>("cover") {\n    classDirectories.setFrom(fileTree("build") { exclude("**/*Shots*.*", "**/R.class") })\n}',
+                       'tasks.withType<Test>().configureEach {\n    doLast { delete(fileTree("build") { exclude("**/*Shots*") }) }\n}',
+                       'android { packaging { resources.excludes += "**/*Shots*" } }',
+                       'tasks.test { if (project.hasProperty("fast")) exclude("**/ScreenShots*") }',
+                       'tasks.test {\n    when (System.getenv("SHARD")) {\n        "2" -> exclude("**/ScreenShots*")\n    }\n}',
+                       '// tasks.test { exclude("**/ScreenShots*") }'):
+            with self.subTest(script):
+                self.assertEqual(self.words("\n" + script + "\n", None, own), [":app:testDebugUnitTest", "shop.ScreenShots"])
 
 
 class NodeScripts(Edits):
