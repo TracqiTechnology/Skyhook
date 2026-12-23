@@ -42,6 +42,7 @@ _FILES_AWAY = 3
 _SHOWN = 12
 _CI = re.compile(r"^\.github/(?:workflows|actions)/|^\.gitlab-ci\.yml$|^\.circleci/")
 _DOC = re.compile(r"\.(?:mdx?|rst|adoc|pdf)$|^docs/|(?:^|/)(?:CODEOWNERS|(?:LICEN[SC]E|COPYING|NOTICE|OFL)(?:[-_.][\w.-]+)?)$", re.I)
+_UNREAD = re.compile(r"(?:^|/)\.(?:gitignore|gitattributes|gitkeep|editorconfig)$")
 _LOOKS = re.compile(r"\.(?:png|jpe?g|gif|webp|svg|ico|icns|pdf|ttf|otf|woff2?|mp[34]|wav|css|s[ac]ss|less)$", re.I)
 #: Where Markdown is an input to the program, not something written about it.
 _USED = re.compile(r"(?:^|/)(?:resources|templates|prompts|priv|fixtures|__fixtures__|testdata)/")
@@ -61,7 +62,7 @@ CANNOT_RUN = 3
 
 
 def _is_doc(path: str) -> bool:
-    return bool(_DOC.search(path)) and not _USED.search(path) and (path.startswith("docs/") or not CODE.search(path))
+    return bool(_UNREAD.search(path)) or bool(_DOC.search(path)) and not _USED.search(path) and (path.startswith("docs/") or not CODE.search(path))
 
 
 class NoBase(Exception):
@@ -207,7 +208,7 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
             if snapshot != path and snapshot in tests:
                 picks.add(snapshot, "its snapshot changed", [path])
         if store is not None:
-            starts = _starts(root, changes, tests, placed)
+            starts = _starts(root, changes, texts, tests, placed)
             read.update(cause for cause, _, _, reads in starts if reads)
             if strict:  # all of each file
                 starts = [(cause, path, range(1, 1 + max((s["endLine"] or 0 for s in store.symbols_in_file(path)), default=0)) if CODE.search(path) else lines, reads)
@@ -219,7 +220,9 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
             if place in tests:
                 picks.add(place, f"it uses {name}, which changed")
     whole: Set[str] = set()  # changed files in a module that runs whole
-    needs = [_need(root, project, changes, texts, picks, store is not None, whole, read, placed, every, strict) for project in projects]
+    roots = [project.root for project in projects]
+    needs = [_need(root, project, changes, texts, picks, store is not None, whole, read, placed, every, strict,
+                   [r for r in roots if r != project.root and (not project.root or r.startswith(project.root + "/"))]) for project in projects]
     return needs, [p for p in changes if (_is_code(p, projects) or p in read) and p not in tests | picks.covered | whole]
 
 
@@ -247,7 +250,7 @@ _OTHER_CODE = re.compile(r"\.(?:go|rs|rb|php|cs|c|cc|cpp|dart|clj|lua|zig|sh)$|(
 
 
 def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], texts: Mapping[str, Tuple[str, str]], picks: Picks, mapped: bool,
-          whole: Set[str], read: Set[str], placed: Set[str], every: str, strict: bool) -> Need:
+          whole: Set[str], read: Set[str], placed: Set[str], every: str, strict: bool, inside: Sequence[str] = ()) -> Need:
     prefix = project.root + "/" if project.root else ""
     chosen = {t: picks.why[t] for t in project.tests if t in picks.why}
     setups = [p for p in changes if project.is_setup(p)]
@@ -263,8 +266,9 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], te
     idle = set(setups) - set(stands.values())
     mine = [p for p in changes if p.startswith(prefix) and p not in idle]
     code = [p for p in mine if project.is_source(p) and p not in project.tests and not project.is_setup(p) and not project.is_bundling(p) and not project.is_on_device(p)]
-    inputs = [p for p in mine if project.is_input(p) and not CODE.search(p) and not _is_doc(p) and not _CI.search(p)]
-    data = [p for p in inputs if not _LOOKS.search(p) and not p.endswith(".snap") and p not in picks.covered]
+    # The data of a project inside this one is that one's.
+    inputs = [p for p in mine if project.is_input(p) and not any(p.startswith(r + "/") for r in inside) and not CODE.search(p) and not _is_doc(p) and not _CI.search(p)]
+    data = [p for p in inputs if not _LOOKS.search(p) and not p.endswith(".snap") and p not in picks.covered and edits.resources(p, *texts[p]) is None]
     own = [file for file in stands if project.sets_up_module(file)]
     shared = [path for file, path in stands.items() if file not in own]
     setup = next((p for p in changes if p in shared or (_CI.search(p) and edits.workflow_alters(p, *texts[p], project.called, project.tool))), None) or (
@@ -304,6 +308,13 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], te
         for module, using in stand_in.items():
             path = alone[module]
             more = [t for m in using or () for t in project.in_module(m)]
+            near = _nearest(project, [p for p in by_module.get(module, ()) if p not in picks.covered], project.tests if using is None else more) if path not in data else (
+                {t for t in (project.tests if using is None else more) if "migration" in t.rpartition("/")[2].lower()} or None if path.endswith(".sql") else None)
+            if near is not None:
+                reason = reason or f"no test was found for {path}" if near else reason
+                chosen.update({t: chosen.get(t, f"nearest to {PurePosixPath(path).name}, which no test was found for") for t in near})
+                whole.update([path] if near and path in data else [])
+                continue
             if using is None:
                 everything = everything or f"no test was found for {path}"
                 break
@@ -326,6 +337,18 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], te
     again = [p for p in changes if p in shared or project.is_bundling(p)]
     return Need({t: everything for t in project.tests} if everything else chosen, everything, reason, in_doubt, bool(built or again or every),
                 None if again or every else modules, project.files if every else [*mine, *again])
+
+
+#: So few test files that running them all is no worse than choosing.
+_FEW = 50
+
+
+def _nearest(project: Project, paths: Sequence[str], tests: Sequence[str]) -> Optional[Set[str]]:
+    """The tests to run for code that none of ``tests`` reaches. None for all of them: they are
+    few. Otherwise unrelated tests would say nothing, so none run when none are near."""
+    if len(tests) <= _FEW:
+        return None
+    return {t for path in paths for t in project.nearest(path, tests) or ()}
 
 
 _ACTION = re.compile(r"^(\.github/actions/.+)/action\.ya?ml$")
@@ -395,11 +418,20 @@ def _gives(root: Path, place: str, text: str, match: re.Match, path: str) -> boo
     return False
 
 
-def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str], placed: Set[str]) -> List[Start]:
+def _starts(root: Path, changes: Mapping[str, Sequence[int]], texts: Mapping[str, Tuple[str, str]], tests: Set[str], placed: Set[str]) -> List[Start]:
     """The changed code, and the code that reads a changed data file. Adds the files whose path it gives to ``placed``."""
     out: List[Start] = [(path, path, lines, "") for path, lines in changes.items()]
     names: Dict[str, str] = {}
     for path in changes:
+        called = edits.resources(path, *texts[path])
+        if called is not None:  # code can use it by no other name
+            placed.add(path)
+            out += [(path, *site) for name in called for site in _sites(root, [name], re.compile(rf"(?<![\w]){re.escape(name)}\b"), tests)]
+            continue
+        if path.endswith(".sql"):
+            touched = edits.tables("\n".join(line for text in texts[path] for line in text.splitlines() if not all(line in t for t in texts[path])))
+            sites = _sites(root, sorted(n for name in touched for n in (name, _pascal(name))), _using_tables(touched), tests) if touched else []
+            out += [(path, *site) for site in sites]
         if not CODE.search(path) and not _LOOKS.search(path) and not _CI.search(path) and not _is_doc(path) and len(PurePosixPath(path).name) > 4:
             names.setdefault(PurePosixPath(path).name, path)
     if not names or len(names) > 200:
@@ -415,6 +447,32 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str], p
                 out.append((names[match.group("name")], place, [int(number)], f", which reads {match.group('name')}"))
                 if _gives(root, place, text, match, names[match.group("name")]):
                     placed.add(names[match.group("name")])
+    return out
+
+
+def _pascal(name: str) -> str:
+    return "".join(part.capitalize() for part in name.split("_"))
+
+
+def _using_tables(names: Set[str]) -> re.Pattern:
+    """Where code uses a table: in SQL, as the name of what an ORM maps to it, or by an ORM's default for that."""
+    listed = "|".join(map(re.escape, sorted(names)))
+    classes = "|".join(re.escape(_pascal(name)) for name in sorted(names))
+    return re.compile(rf"\b(?i:from|join|into|update|table|schema|references)\b[\s(\"'`=]*(?:name\s*=\s*[\"'])?(?:\w+\.)?(?i:{listed})\b"
+                      rf"|\bname\s*=\s*[\"'](?i:{listed})[\"']|\bclass\s+(?:{classes})(?:Entity|Record|Row)?\b") if names else re.compile(r"(?!)")
+
+
+def _sites(root: Path, words: Sequence[str], exact: re.Pattern, tests: Set[str]) -> List[Tuple[str, List[int], str]]:
+    """The lines of code, outside tests, that match: ``(file, [line], how to put it)``."""
+    out: List[Tuple[str, List[int], str]] = []
+    for i in range(0, len(words), 200):
+        shown = _git(root, "grep", "-n", "-I", "-i", "-z", "--untracked", "--no-color", "-F", *(a for word in words[i:i + 200] for a in ("-e", word)), "--", check=False)
+        for line in shown.split("\n"):
+            place, _, rest = line.partition("\0")
+            number, _, text = rest.partition("\0")
+            found = exact.search(text) if number.isdigit() and CODE.search(place) and place not in tests and not edits.is_comment(place, text) else None
+            if found:
+                out.append((place, [int(number)], f", which uses {words[0] if len(words) == 1 else found.group().split()[-1].strip(chr(34) + chr(39) + '(')}"))
     return out
 
 
@@ -514,6 +572,66 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
                     (beside if path == where.get(target) else further).add(caller)
             frontier = beside
         frontier = further
+    for test, call, handler in _requests(store, root, tests, label, types):
+        picks.add(test, f"requests {call}, which {'is' if handler in first else 'reaches'} {label[handler]}", causes[handler])
+
+
+#: A request that a Phoenix test makes of its own app.
+_ELIXIR_REQUEST = re.compile(r"\b(get|post|put|patch|delete|live)\(\s*(?:[\w.]+(?:\([^()\n]*\))?\s*,\s*)?(?:~p)?\"(/[^\"\n]*)\"")
+
+
+def _requests(store: Any, root: Path, tests: Set[str], label: Mapping[int, str], types: Set[int]) -> List[Tuple[str, str, int]]:
+    """``(test, the request, the handler)`` for each test that asks the repository's own server for a
+    route one of these symbols answers. No call leads from the one to the other."""
+    from . import grammars
+    from .endpoints import normalize_path, pages
+    from .wirelink import _methods_agree, _resolve_handlers, _wins_for, match
+
+    served = [dict(e) for e in store.endpoints("served") if e["file"] not in tests]
+    _resolve_handlers(store, served)
+    routers = [path for path in _git(root, "grep", "-l", "--untracked", "-F", "pipe_through", "--", "*.ex", check=False).split("\n") if path]
+    parser = grammars.get_parser("Elixir", ".ex") if routers else None
+    for path in routers if parser else ():
+        source = (root / path).read_bytes()
+        served += [{"role": "served", "method": e.method, "path": e.path, "page": e.handler} for e in pages(parser.parse(source).root_node, source)]
+    if not served:
+        return []
+    rows = store.symbol_rows(label)
+    changed_types = {(rows[id]["path"], rows[id]["name"]): id for id in types if id in rows}
+    in_modules: Dict[str, int] = {}  # a page is any of its module's functions
+    for id, row in rows.items():
+        in_modules.setdefault(row["name"] if row["structuralKind"] == "module" else row["scope"] or "", id)
+    mine: List[Tuple[Dict[str, Any], int]] = []
+    for endpoint in served:
+        if "page" in endpoint:
+            found = next((id for name, id in in_modules.items() if name and (endpoint["page"] == name or endpoint["page"].startswith(name + "."))), None)
+        else:
+            found = endpoint.get("symbolId") if endpoint.get("symbolId") in label else None
+            handler = store.symbol_rows([endpoint["symbolId"]]).get(endpoint["symbolId"]) if found is None and changed_types and endpoint.get("symbolId") else None
+            found = changed_types.get((handler["path"], handler["scope"])) if handler else found  # its class changed
+        if found is not None:
+            mine.append((endpoint, found))
+    if not mine:
+        return []
+    called = [e for e in store.endpoints("called") if e["file"] in tests]
+    for path in tests if routers else ():
+        if path.endswith(".exs"):
+            for verb, asked in _ELIXIR_REQUEST.findall(Project("", (), root).text(path)):
+                normal = normalize_path(re.sub(r"#\{[^}]*\}", "\x00", asked)) or ("/" if asked.partition("?")[0] == "/" else None)
+                if normal:
+                    called.append({"method": verb.upper(), "path": normal, "file": path})
+    out: List[Tuple[str, str, int]] = []
+    seen: Set[Tuple[str, str, str]] = set()
+    for request in called:
+        for endpoint, id in mine:
+            key = (request["file"], f"{request['method'] or ''} {request['path']}".strip(), str(id))
+            home = request["path"] == endpoint["path"] == "/"
+            if key in seen or not _methods_agree(request["method"], endpoint["method"]) or not (home or match(request["path"], endpoint["path"])):
+                continue
+            if home or _wins_for(request, served, endpoint):
+                seen.add(key)
+                out.append((request["file"], key[1], id))
+    return out
 
 
 _RENAMED = re.compile(r"\b([A-Za-z_]\w*)[ \t]+as[ \t]+([A-Za-z_]\w*)")

@@ -662,3 +662,157 @@ class BeforeTheTests(Edits):
                 root = self.repo({**SITE, ".github/workflows/ci.yml": text})
                 self.edit(root, ".github/workflows/ci.yml", old, new)
                 self.assertEqual(self.scope(root), "all", new)
+
+
+class Nearest(Edits):
+    KOTLIN = "package {0}\n\n{1} {2} {{\n    {3}\n}}\n"
+
+    def big(self, extra, tests=60):
+        """A module with far more tests than the ones near the change."""
+        many = {f"core/src/test/kotlin/shop/more/M{n}Test.kt": self.KOTLIN.format("shop.more", "class", f"M{n}Test", "@Test\n    fun x() {}") for n in range(tests)}
+        return self.repo({**GRADLE, **many, **extra})
+
+    def test_code_that_no_test_reaches_runs_the_tests_beside_it(self):
+        code = "core/src/main/kotlin/shop/billing/plan/Lonely.kt"
+        near = {f"core/src/test/kotlin/shop/billing/{where}/{name}.kt": self.KOTLIN.format(f"shop.billing.{where}", "class", name, "@Test\n    fun x() {}")
+                for where, name in (("plan", "PlanTest"), ("card", "CardTest"))}
+        root = self.big({code: self.KOTLIN.format("shop.billing.plan", "object", "Lonely", "fun x() = 1"), **near})
+        self.edit(root, code, "= 1", "= 2")
+        report = self.report(root)
+        self.assertEqual(self.scope(root), {"PlanTest.kt"})
+        self.assertEqual(report["untested"], [code], "it still says so")
+        self.assertIn("nearest", report["projects"][0]["tests"][0]["why"])
+        root = self.big({code: self.KOTLIN.format("shop.billing.plan", "object", "Lonely", "fun x() = 1"),
+                         "core/src/test/kotlin/shop/billing/card/CardTest.kt": near["core/src/test/kotlin/shop/billing/card/CardTest.kt"]})
+        self.edit(root, code, "= 1", "= 2")
+        self.assertEqual(self.scope(root), {"CardTest.kt"}, "the closest folder that has any")
+
+    def test_code_with_nothing_beside_it_is_built_and_reported(self):
+        code = "core/src/main/kotlin/boot/Start.kt"
+        root = self.big({code: self.KOTLIN.format("boot", "object", "Start", "fun x() = 1")})
+        self.edit(root, code, "= 1", "= 2")
+        self.assertEqual((self.scope(root), self.report(root)["untested"]), (set(), [code]))
+        self.assertIn(":core:testClasses", self.builds(root)[0])
+
+    def test_a_small_module_runs_whole(self):
+        code = "core/src/main/kotlin/boot/Start.kt"
+        root = self.big({code: self.KOTLIN.format("boot", "object", "Start", "fun x() = 1")}, tests=5)
+        self.edit(root, code, "= 1", "= 2")
+        self.assertEqual(len(self.scope(root)), 9)
+
+
+class Resources(Edits):
+    FILES = {**GRADLE, "core/build.gradle.kts": 'plugins { id("com.android.library") }\n',
+             "core/src/main/kotlin/shop/Clock.kt": GRADLE["core/src/main/kotlin/shop/Clock.kt"].replace("return 5", "return R.drawable.ic_clock"),
+             "core/src/main/kotlin/shop/Money.kt": GRADLE["core/src/main/kotlin/shop/Money.kt"].replace("return 1", "return R.string.price_label"),
+             "core/src/main/res/drawable/ic_clock.xml": "<vector>1</vector>\n", "core/src/main/res/drawable-night/ic_other.xml": "<vector>1</vector>\n",
+             "core/src/main/res/values/strings.xml": '<resources>\n    <string name="price_label">Price</string>\n    <string name="unused">x</string>\n</resources>\n'}
+
+    def after(self, path, old, new):
+        root = self.repo(self.FILES)
+        self.edit(root, path, old, new)
+        return self.scope(root)
+
+    def test_an_android_resource_picks_the_tests_of_the_code_that_uses_it(self):
+        self.assertEqual(self.after("core/src/main/res/drawable/ic_clock.xml", "1", "2"), {"ClockTest.kt"})
+        self.assertEqual(self.after("core/src/main/res/values/strings.xml", ">Price<", ">Cost<"), {"BillTest.kt"})
+        self.assertEqual(self.after("core/src/main/res/values/strings.xml", ">x<", ">y<"), set())
+        self.assertEqual(self.after("core/src/main/res/drawable-night/ic_other.xml", "1", "2"), set())
+
+    def test_a_file_for_git_or_an_editor_is_no_input(self):
+        for name in (".gitignore", ".gitattributes", ".editorconfig"):
+            root = self.repo({**GRADLE, f"core/src/main/resources/{name}": "a\n"})
+            self.write(root, {f"core/src/main/resources/{name}": "b\n"})
+            self.assertEqual(self.scope(root), set(), name)
+
+    def test_the_data_of_a_project_inside_another_is_its_own(self):
+        root = self.repo({**PYTHON, "web/tool.py": "x = 1\n", "web/package.json": SITE["package.json"], "web/src/page.html": "a\n", "web/src/a.test.ts": "it('x', () => {})\n"})
+        self.write(root, {"web/src/page.html": "b\n"})
+        self.assertEqual({p["tool"] for p in self.report(root)["projects"] if p["tests"]}, {"node"})
+
+
+class Packages(Edits):
+    def test_a_package_s_manifest_concerns_the_tests_that_import_it(self):
+        test = "import XCTest\nimport {0}\nfinal class {1}: XCTestCase {{\n    func testIt() {{}}\n}}\n"
+        manifest = '// swift-tools-version: 6.0\nlet package = Package(name: "{0}", dependencies: [{1}], targets: [.target(name: "{0}")])\n'
+        root = self.repo({**XCODE, "Packages/Net/Package.swift": manifest.format("Net", '.package(url: "https://x.dev/a", from: "1.0.0")'),
+                          "Packages/Net/Sources/Net/Net.swift": "public struct Net {}\n",
+                          "Packages/Sync/Package.swift": manifest.format("Sync", '.package(path: "../Net")'), "Packages/Sync/Sources/Sync/Sync.swift": "import Net\n",
+                          "Packages/Art/Package.swift": manifest.format("Art", ""), "Packages/Art/Sources/Art/Art.swift": "public struct Art {}\n",
+                          "ShopTests/NetTests.swift": test.format("Net", "NetTests"), "ShopTests/SyncTests.swift": test.format("Sync", "SyncTests"),
+                          "ShopTests/ArtTests.swift": test.format("Art", "ArtTests")})
+        self.edit(root, "Packages/Net/Package.swift", "1.0.0", "1.0.1")
+        self.assertEqual(self.scope(root), {"NetTests.swift", "SyncTests.swift"})
+
+
+class Browser(Edits):
+    def test_a_spec_that_gets_playwright_from_its_fixtures(self):
+        root = self.repo({**SITE, "live/fixtures.ts": "import { test as base, expect } from '@playwright/test'\nexport const test = base.extend({})\nexport { expect }\n",
+                          "live/tap.spec.ts": "import { expect, test } from './fixtures'\ntest('x', async ({ page }) => {})\n",
+                          "src/own.spec.ts": "import { setup } from './setup'\nit('x', () => { setup() })\n", "src/setup.ts": "export function setup() {}\n"})
+        self.edit(root, "live/tap.spec.ts", "'x'", "'y'")
+        self.edit(root, "src/own.spec.ts", "'x'", "'y'")
+        self.assertEqual(self.scope(root), {"own.spec.ts"})
+
+
+class Tags(Edits):
+    def test_a_workflow_for_a_release_tag(self):
+        text = WORKFLOW.replace("  pull_request:\n", "  push:\n    tags: ['v*']\n  workflow_dispatch:\n")
+        root = self.repo(SITE)
+        self.write(root, {".github/workflows/release.yml": text})
+        self.assertEqual(self.scope(root), set())
+        self.write(root, {".github/workflows/release.yml": text.replace("    tags: ['v*']\n", "    tags: ['v*']\n    branches: [main]\n")})
+        self.assertEqual(self.scope(root), "all")
+
+
+class Routes(Edits):
+    def test_a_test_that_calls_the_route_reaches_its_handler(self):
+        test = "package shop\n\nclass {0} {{\n    @Test\n    fun x() {{\n        mockMvc.perform({1})\n    }}\n}}\n"
+        root = self.repo({**GRADLE, "core/src/main/kotlin/shop/BillController.kt":
+                          'package shop\n\n@RestController\n@RequestMapping("/api/bills")\nclass BillController(val x: Any) {\n    @GetMapping("/{id}")\n    fun one(id: Int): Int {\n        return Clock.now()\n    }\n\n'
+                          '    @PostMapping("/{id}")\n    fun save(id: Int): Int {\n        return 1\n    }\n}\n',
+                          "core/src/test/kotlin/shop/ReadApiTest.kt": test.format("ReadApiTest", 'get("/api/bills/7")'),
+                          "core/src/test/kotlin/shop/SaveApiTest.kt": test.format("SaveApiTest", 'post("/api/bills/7")'),
+                          "core/src/test/kotlin/shop/ListApiTest.kt": test.format("ListApiTest", 'get("/api/clients/7")')})
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        self.assertEqual(self.scope(root), {"ClockTest.kt", "ReadApiTest.kt"})
+        self.assertIn("requests GET /api/bills/7, which reaches now", {t["path"].rpartition("/")[2]: t["why"] for t in self.report(root)["projects"][0]["tests"]}["ReadApiTest.kt"])
+
+    def test_a_phoenix_page_and_controller(self):
+        test = 'defmodule ShopWeb.{0} do\n  use ShopWeb.ConnCase\n  test "x", %{{conn: conn}} do\n    {1}\n  end\nend\n'
+        root = self.repo({**MIX, "lib/shop_web/router.ex": 'defmodule ShopWeb.Router do\n  use Phoenix.Router\n\n  scope "/", ShopWeb do\n    pipe_through :browser\n    live "/", HomeLive\n    live "/carts/:id", CartLive, :show\n'
+                          '    get "/api/bills", BillController, :index\n  end\nend\n',
+                          "lib/shop_web/cart_live.ex": 'defmodule ShopWeb.CartLive do\n  use ShopWeb, :live_view\n\n  def render(assigns) do\n    1\n  end\nend\n',
+                          "lib/shop_web/bill_controller.ex": 'defmodule ShopWeb.BillController do\n  def index(conn, _) do\n    1\n  end\nend\n',
+                          "test/shop_web/cart_page_test.exs": test.format("CartPageTest", '{:ok, _, _} = live(conn, ~p"/carts/#{7}?tab=a")'),
+                          "test/shop_web/home_page_test.exs": test.format("HomePageTest", '{:ok, _, _} = live(conn, "/")'),
+                          "test/shop_web/bills_test.exs": test.format("BillsTest", 'conn |> get("/api/bills") |> json_response(200)')})
+        self.edit(root, "lib/shop_web/cart_live.ex", "    1\n", "    2\n")
+        self.assertEqual(self.scope(root), {"cart_page_test.exs"})
+        self.write(root, {"lib/shop_web/home_live.ex": 'defmodule ShopWeb.HomeLive do\n  def render(assigns) do\n    1\n  end\nend\n'})
+        self.assertEqual(self.scope(root), {"cart_page_test.exs", "home_page_test.exs"})
+        git(root, "add", "lib")
+        git(root, "commit", "-qm", "home")
+        git(root, "branch", "-f", "main")
+        self.edit(root, "lib/shop_web/cart_live.ex", "    2\n", "    3\n")
+        self.edit(root, "lib/shop_web/bill_controller.ex", "    1\n", "    2\n")
+        self.assertEqual(self.scope(root), {"cart_page_test.exs", "bills_test.exs"})
+
+
+class Tables(Edits):
+    def test_a_migration_picks_the_tests_of_the_code_that_uses_its_tables(self):
+        entity = 'package shop\n\n@Entity\n@Table(\n    name = "price_rows",\n)\nclass PriceRow {\n    val price = 1\n}\n'
+        many = {f"core/src/test/kotlin/shop/more/M{n}Test.kt": f"package shop.more\n\nclass M{n}Test {{\n    @Test\n    fun x() {{}}\n}}\n" for n in range(60)}
+        files = {**GRADLE, **many, "core/src/main/kotlin/shop/PriceRow.kt": entity,
+                 "core/src/main/kotlin/shop/Clock.kt": GRADLE["core/src/main/kotlin/shop/Clock.kt"].replace("return 5", 'return query("select 1 from open_hours h")'),
+                 "core/src/test/kotlin/shop/PriceTest.kt": "package shop\n\nclass PriceTest {\n    @Test\n    fun x() {\n        PriceRow()\n    }\n}\n",
+                 "core/src/test/kotlin/shop/SchemaMigrationTest.kt": "package shop\n\nclass SchemaMigrationTest {\n    @Test\n    fun x() {}\n}\n"}
+        for sql, picked in {"ALTER TABLE price_rows ADD COLUMN x int;": {"PriceTest.kt"},
+                            "create index if not exists i on public.open_hours (day);": {"ClockTest.kt"},
+                            "insert into price_rows values (1); delete from open_hours;": {"PriceTest.kt", "ClockTest.kt"}}.items():
+            root = self.repo(files)
+            self.write(root, {"core/src/main/resources/db/V2__b.sql": f"-- {sql}\n{sql}\n"})
+            self.assertEqual(self.scope(root), picked, sql)
+        root = self.repo(files)
+        self.write(root, {"core/src/main/resources/db/V2__b.sql": "create table nobody_yet (id int);\n"})
+        self.assertEqual(self.scope(root), {"SchemaMigrationTest.kt"}, "the tests of the migrations stand for it")

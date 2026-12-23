@@ -228,12 +228,21 @@ def _job(job: Any, called: Pattern[str], tool: str, around: Dict[str, Any]) -> O
             "matrix": strategy.get("matrix") if isinstance(strategy, dict) else strategy, "steps": steps[:max(last, 0)], "job env": job.get("env")}
 
 
+def _on_a_change(on: Any) -> bool:
+    """Whether a workflow starts when code changes, and not only by hand, by the clock or for a tag."""
+    if isinstance(on, dict):
+        push = on.get("push")
+        if isinstance(push, dict) and push and not {"branches", "branches-ignore", "paths", "paths-ignore"} & set(push):
+            on = {k: v for k, v in on.items() if k != "push"}
+    return bool(re.search(r"\b(?:push|pull_request|pull_request_target|merge_group|workflow_call)\b", json.dumps(on)))
+
+
 def _jobs(text: str, called: Pattern[str], tool: str) -> List[Dict[str, Any]]:
     whole = _yaml(text)
     if not isinstance(whole, dict) or not isinstance(whole.get("jobs", whole.get("runs")), dict):
         raise _Unread
-    if "jobs" in whole and not re.search(r"\b(?:push|pull_request|pull_request_target|merge_group|workflow_call)\b", json.dumps(whole.get("on"))):
-        return []  # started by hand or by the clock, whatever changes
+    if "jobs" in whole and not _on_a_change(whole.get("on")):
+        return []
     around = {f"every {k}": whole.get(k) for k in ("env", "defaults")}
     jobs = whole["jobs"].values() if "jobs" in whole else [whole["runs"]]
     return [seen for seen in (_job(job, called, tool, around) for job in jobs) if seen]
@@ -274,6 +283,38 @@ def action_alters(before: str, after: str) -> bool:
     except (_Unread, KeyError, TypeError):
         return True
     return old != new
+
+
+# --- Data ----------------------------------------------------------------------------------------
+
+_RES = re.compile(r"(?:^|/)res/([a-z]+)(?:-[\w-]+)?/([\w.]+?)(?:\.9)?\.\w+$")
+_ENTRY = re.compile(r"<(string-array|integer-array|array|string|plurals|color|dimen|bool|integer|style|item|declare-styleable|attr)\b[^>]*?\bname=\"([^\"]+)\"[^>]*?(?:/>|>.*?</\1>)", re.S)
+_TABLE = re.compile(r"\b(?:(?:create|alter|drop)\s+(?:unlogged\s+|temporary\s+|temp\s+)?(?:table|(?:materialized\s+)?view)(?:\s+if\s+(?:not\s+)?exists)?(?:\s+only)?"
+                    r"|insert\s+into|delete\s+from|update(?:\s+only)?|truncate(?:\s+table)?|references|\bon(?:\s+only)?|join|from)\s+(?:\"?\w+\"?\.)?\"?([a-z_]\w{2,})\"?", re.I)
+_SQL_WORDS = frozenset("select set delete update insert the conflict only cascade restrict values where table each row do not null exists lateral unnest generate_series jsonb_array_elements information_schema".split())
+
+
+def resources(path: str, before: str, after: str) -> Optional[List[str]]:
+    """What code calls the parts of an Android resource file that an edit changed. None for any other file."""
+    found = _RES.search(path)
+    if not found:
+        return None
+    kind, name = found.groups()
+    if kind != "values":
+        return [f"R.{kind}.{name}"]
+    before, after = (re.sub(r"\s+", " ", re.sub(r"<!--.*?-->", "", text, flags=re.S)).strip() for text in (before, after))
+    old, new = ({(tag, entry): whole.group() for whole in _ENTRY.finditer(text) for tag, entry in [whole.groups()]} for text in (before, after))
+    tags = {"string-array": "array", "integer-array": "array", "declare-styleable": "styleable"}
+    changed = [key for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key)]
+    if not changed and before != after:
+        return None
+    return [f"R.{tags.get(tag, tag)}.{re.sub(r'[.-]', '_', entry)}" for tag, entry in changed]
+
+
+def tables(text: str) -> Set[str]:
+    """The tables and views that SQL touches."""
+    code = re.sub(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", " ", text, flags=re.S)
+    return {name.lower() for name in _TABLE.findall(code)} - _SQL_WORDS
 
 
 # --- Gradle ---------------------------------------------------------------------------------------

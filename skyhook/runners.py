@@ -61,6 +61,21 @@ class Project:
     def is_test(self, path: str) -> bool:
         raise NotImplementedError
 
+    def nearest(self, path: str, tests: Sequence[str]) -> Optional[List[str]]:
+        """The tests in the folder that goes with a file's, or in the closest one that has any:
+        the one with the longest run of folder names in common. None when every test is as close."""
+        def common(test: str) -> int:
+            theirs = PurePosixPath(self.inner(test)).parts[:-1]
+            return max((length for i in range(len(mine)) for j in range(len(theirs))
+                        for length in [next((n for n, (a, b) in enumerate(zip(mine[i:], theirs[j:])) if a != b), min(len(mine) - i, len(theirs) - j))]), default=0)
+
+        mine = PurePosixPath(self.inner(path)).parts[:-1]
+        by_folder = {folder: common(folder + "/x") for folder in {str(PurePosixPath(t).parent) for t in tests}}
+        best, least = max(by_folder.values(), default=0), min(by_folder.values(), default=0)
+        if best == least:
+            return None
+        return [t for t in tests if by_folder[str(PurePosixPath(t).parent)] == best]
+
     @cached_property
     def tests(self) -> List[str]:
         return [path for path in self.files if self.is_test(path)]
@@ -447,7 +462,16 @@ class Node(Project):
         # the tests of its own runner.
         text = self.text(path)
         own = self._NODES.search(text) and not re.search(r"[\"'](?:vitest|@jest/globals)[\"']", text)
-        return not own and not re.search(r"@playwright/test|\bcy\.visit\(", text)
+        return not own and not self._BROWSER.search(text) and not any(
+            self._BROWSER.search(self.text(near)) for given in self._TAKES_TEST.findall(text) for near in self._beside(path, given))
+
+    _BROWSER = re.compile(r"@playwright/test|\bcy\.visit\(")
+    #: `test` from another file of the repository: a browser suite's own fixtures.
+    _TAKES_TEST = re.compile(r"^import\s*\{[^}]*\btest\b[^}]*\}\s*from\s*[\"'](\.[^\"']+)[\"']", re.M)
+
+    def _beside(self, path: str, given: str) -> List[str]:
+        target = re.sub(r"\.[cm]?js$", "", posixpath.normpath(posixpath.join(posixpath.dirname(path), given)))
+        return [target + ending for ending in ("", ".ts", ".tsx", ".js", ".mjs", "/index.ts", "/index.js")]
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         start = {"vitest": ["npx", "vitest", "run"], "react-scripts": ["npx", "react-scripts", "test", "--watchAll=false"]}.get(
@@ -572,8 +596,25 @@ class Swift(Project):
         return [] if not before and path.endswith((".xcscheme", ".xctestplan")) else super().amounts_to(path, before, after)
 
     def concerns(self, path: str, before: str, after: str) -> Optional[Set[str]]:
+        if path.endswith("/Package.swift") and not self.known:
+            modules = self._with_users(path.rpartition("/")[0])
+            using = re.compile(r"^\s*(?:@\w+\s+)*import\s+(?:\w+\s+)?(?:" + "|".join(map(re.escape, sorted(modules))) + r")\b", re.M)
+            return {t for t in self.tests if using.search(self.text(t))}
         named = edits.plan_tests(before, after) if path.endswith(".xctestplan") else None
         return None if named is None else {t for t in self.tests if named & set(self.suites(t))}
+
+    def _with_users(self, folder: str) -> Set[str]:
+        """The modules of a package, and of the packages beside it that use it."""
+        manifests = {f"{PurePosixPath(folder).parent}/{p.parent.name}": self.text(f"{PurePosixPath(folder).parent}/{p.parent.name}/Package.swift")
+                     for p in (self.top / folder).parent.glob("*/Package.swift")}
+        found, waiting = {folder}, [folder]
+        while waiting:
+            used = re.compile(rf"path:\s*\"[^\"]*/{re.escape(PurePosixPath(waiting.pop()).name)}/?\"")
+            for user, text in manifests.items():
+                if user not in found and used.search(text):
+                    found.add(user)
+                    waiting.append(user)
+        return {name for each in found for name in [PurePosixPath(each).name, *re.findall(r"target\(\s*name:\s*\"(\w+)\"", manifests.get(each, ""))]}
 
     def build(self, modules: Optional[Set[str]], changed: Sequence[str], testing: Sequence[Sequence[str]]) -> List[List[str]]:
         return [["swift", "build", "--build-tests"]] if self.known and not testing else []
