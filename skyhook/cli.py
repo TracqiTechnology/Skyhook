@@ -161,8 +161,9 @@ def build_parser() -> argparse.ArgumentParser:
     affected.add_argument("--not-passed", default=None, metavar="FILE",
                           help="with --run, write the tests that did not pass, as --failed takes them; no file when a build failed or some could not run")
     affected.add_argument("--expect", default=None, metavar="FILE", help="write what a JUnit report names for each test, as JSON (skyhook/reports.py reads it)")
-    affected.add_argument("--tool", action="append", choices=TOOLS,
-                          help="only this build tool's part, for a CI job that has just that one set up (repeatable)")
+    affected.add_argument("--tool", action="append", type=_tool, metavar="TOOL",
+                          help=f"only this build tool's part, for a CI job that has just that one set up (repeatable): {', '.join(TOOLS)}, or "
+                               "playwright:FILE for the specs of a Playwright configuration with another name")
 
     hook = sub.add_parser("hook", help="agent hooks (reads the hook payload on stdin)")
     hook.add_argument(
@@ -181,6 +182,13 @@ def build_parser() -> argparse.ArgumentParser:
     wire.add_argument("--mcp", action="store_true",
                       help="Claude Code and Codex: also register the MCP server (hooks alone are the default)")
     return parser
+
+
+def _tool(given: str) -> str:
+    tool, named, config = given.partition(":")
+    if tool not in TOOLS or (named and (tool != "playwright" or not config)):
+        raise argparse.ArgumentTypeError(f"not one of {', '.join(TOOLS)} or playwright:FILE: {given!r}")
+    return given
 
 
 def add_common_args(
@@ -637,7 +645,8 @@ def cmd_affected(args: argparse.Namespace) -> int:
             print(f"skyhook: no map of the code: {error}", file=sys.stderr)
     try:
         result = affected.affected(root, store, base, changes, "--all was given" if args.all else "", tested, since,
-                                   device="android" in (args.tool or ()), browser="playwright" in (args.tool or ()), failed=failed)
+                                   device="android" in (args.tool or ()), failed=failed,
+                                   browser=[t.partition(":")[2] for t in args.tool or () if t.partition(":")[0] == "playwright"])
     finally:
         if store is not None:
             store.close()

@@ -214,16 +214,20 @@ def _both(project: Project, need: Need, since: Need, failed: AbstractSet[str]) -
 
 
 def affected(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int]], every: str = "",
-             tested: str = "", since: Mapping[str, Sequence[int]] = {}, device: bool = False, browser: bool = False,
+             tested: str = "", since: Mapping[str, Sequence[int]] = {}, device: bool = False, browser: Sequence[str] = (),
              failed: AbstractSet[str] = frozenset()) -> Dict[str, Any]:
     """``projects``: for each one the change concerns, what to build, which tests, why, and the commands.
     ``untested``: changed code that none of them stands for. ``unknown``: the part of it whose
     tests, if any, no known build tool runs. ``store`` is None when there is no map, and then every
     project whose code changed runs in full. ``every`` is a reason to do everything, whatever changed.
     ``tested`` is a tree whose tests passed, but for the ``failed`` ones, and ``since`` what changed
-    from it. ``device`` adds the Android tests that need one, and ``browser`` the Playwright specs."""
+    from it. ``device`` adds the Android tests that need one, and ``browser`` the Playwright specs of
+    these configurations, ``""`` for the usual one."""
     files = [p for p in _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0") if p]
     projects = find_projects(root, [p for p in files if (root / p).is_file()], device, browser)
+    for config in browser:  # a plan without specs would read as nothing to run
+        if config and not any(isinstance(p, Playwright) and p.config == config and p.tests for p in projects):
+            raise ValueError(f"no specs were found for a Playwright configuration called {config}")
     if tested and not since and not failed:  # the very tree that passed
         return {"projects": [], "untested": [], "unknown": []}
     needs, untested = _needs(root, projects, store, base, changes, every)
@@ -410,9 +414,13 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], te
 
 def _in_a_browser(root: Path, project: Playwright, changes: Mapping[str, Sequence[int]], texts: Mapping[str, Tuple[str, str]], every: str) -> Need:
     """The specs that open a page which what changed is part of."""
-    ci = next((p for p in changes if _CI.search(p) and edits.workflow_alters(p, *texts[p], project.called, project.tool)), "") or _ahead(root, project, list(changes), texts)
     mine = {p: texts[p] for p in changes if not _CI.search(p)}
-    chosen, everything = ({}, every or f"{ci} changed") if every or ci else Site.of(project.root, {*project.all_files, *mine}, root).need(project.tests, mine)
+    site = Site.of(project.root, {*project.all_files, *mine}, root, project.config)
+    if project.config:
+        project.called = re.compile("|".join([rf"\bplaywright[ \t]+test\b.*[ \t](?:--config|-c)[ \t=]+\S*{re.escape(project.config)}",
+                                              *(rf"(?<![\w.-]){re.escape(PurePosixPath(p).name)}(?![\w-])" for p in site.runners)]))
+    ci = next((p for p in changes if _CI.search(p) and edits.workflow_alters(p, *texts[p], project.called, project.tool)), "") or _ahead(root, project, list(changes), texts)
+    chosen, everything = ({}, every or f"{ci} changed") if every or ci else site.need(project.tests, mine)
     everything = everything if project.tests else ""
     return Need({t: everything for t in project.tests} if everything else chosen, everything, "", set(), False, set(), [])
 

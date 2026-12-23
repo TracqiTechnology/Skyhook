@@ -169,10 +169,11 @@ def parse(path: str, text: str) -> Module:
 
 class Site:
     """A web app and the specs that drive it. ``root`` is the folder of the app, ``suite`` that of the
-    Playwright configuration, and ``files`` all of the repository's."""
+    Playwright configuration, ``files`` all of the repository's, and ``config`` the configuration's name
+    when Playwright has to be given it."""
 
-    def __init__(self, root: str, files: Iterable[str], top: Path, suite: Optional[str] = None) -> None:
-        self.root, self.top = root, top
+    def __init__(self, root: str, files: Iterable[str], top: Path, suite: Optional[str] = None, config: str = "") -> None:
+        self.root, self.top, self.config = root, top, config
         self.suite = root if suite is None else suite
         self.files = set(files)
         self._parsed: Dict[str, Module] = {}
@@ -180,21 +181,43 @@ class Site:
         self._aliased: Dict[str, List[Tuple[str, str]]] = {}
 
     @classmethod
-    def of(cls, suite: str, files: Iterable[str], top: Path) -> "Site":
+    def of(cls, suite: str, files: Iterable[str], top: Path, config: str = "") -> "Site":
         """The app that a suite drives: the one in its folder, or in the nearest folder above, or the only one there is."""
         files = set(files)
         above = [str(p) for p in PurePosixPath(suite).parents if str(p) != "."] + [""] if suite else []
         apps = {posixpath.dirname(p) for p in files if re.fullmatch(r"next\.config\.\w+", posixpath.basename(p))}
         for root in [suite, *above, *(apps if len(apps) == 1 else ())]:
-            site = cls(root, files, top, suite)
+            site = cls(root, files, top, suite, config)
             if site.pages:
                 return site
-        return cls(suite, files, top)
+        return cls(suite, files, top, suite, config)
 
     def is_config(self, path: str) -> bool:
         """Whether a file says how the app, or this suite, is built and started."""
         folder, _, name = path.rpartition("/")
-        return bool(_CONFIG.search(name)) and (folder == self.suite or (folder == self.root and not name.startswith("playwright.")))
+        return self._is_suites(path) or (bool(_CONFIG.search(name)) and not name.startswith("playwright.") and folder in (self.suite, self.root))
+
+    def _is_suites(self, path: str) -> bool:
+        """Whether it is the Playwright configuration."""
+        folder, _, name = path.rpartition("/")
+        return folder == self.suite and (name == self.config if self.config else bool(re.match(r"playwright\.config\.\w+$", name)))
+
+    @cached_property
+    def runners(self) -> List[str]:
+        """The scripts that give Playwright the ``config``, and those that run such a script: what has its
+        path in a string. One that asks for a ``--list`` runs nothing."""
+        out: List[str] = []
+        waiting = [posixpath.join(self.suite, self.config)] if self.config else []
+        while waiting:
+            named = waiting.pop()
+            for path in sorted(self.files):
+                if path in out or not _CODE.search(path) or _TEST.search(path) or self.is_config(path) or posixpath.basename(named) not in self.text(path):
+                    continue
+                words = {word for name in self.module(path).names.values() for text in name.strings for word in re.split(r"[\s=]+", text)}
+                if "--list" not in words and any(posixpath.normpath(posixpath.join(folder, word)) == named for word in words for folder in (self.suite, posixpath.dirname(path), "")):
+                    out.append(path)
+                    waiting.append(path)
+        return out
 
     def path(self, inner: str) -> str:
         return f"{self.root}/{inner}".lstrip("/") if self.root else inner
@@ -500,7 +523,7 @@ class Site:
     @cached_property
     def _set_up(self) -> Set[str]:
         """The files that say how the app and the browser are started, with all that these name."""
-        found = set(self.reach([(p, ALL) for p in self.files if self.is_config(p)], IMPORT))
+        found = set(self.reach([(p, ALL) for p in [*(p for p in self.files if self.is_config(p)), *self.runners]], IMPORT))
         for path in list(found):
             for name in self.module(path).names.values():
                 words = {word for text in name.strings for word in text.split() if "/" in word and "\0" not in word}  # `"node e2e/server.mjs --port 1"`
@@ -567,7 +590,7 @@ class Site:
         """What `globalSetup` and `globalTeardown` name."""
         out: Set[str] = set()
         for path in self.files:
-            if self.is_config(path) and posixpath.basename(path).startswith("playwright."):
+            if self._is_suites(path):
                 for given in re.findall(r"\bglobal(?:Setup|Teardown)\s*:[^\"'`\n]*[\"'`]([^\"'`]+)", self.text(path)):
                     out.update(self.find(given if given.startswith(".") else "./" + given, path))
         return out

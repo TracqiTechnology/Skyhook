@@ -716,6 +716,9 @@ class Node(Project):
         return [start + exact + [self.inner(t) for t in sorted(tests)]] if tests else []
 
 
+_PLAYWRIGHT = re.compile(r"playwright\.config\.\w+")
+
+
 class Playwright(Project):
     """The browser suite beside a web app: the specs in the folder that its configuration names. See `browser`."""
 
@@ -726,10 +729,12 @@ class Playwright(Project):
 
     #: Every file of the repository: an app may use packages beside it.
     all_files: Sequence[str] = ()
+    #: The name of the configuration, when Playwright has to be given it.
+    config = ""
 
     @cached_property
     def tests(self) -> List[str]:
-        config = self.text(next((p for p in self.files if re.fullmatch(r"playwright\.config\.\w+", self.inner(p))), ""))
+        config = self.text(next((p for p in self.files if (self.inner(p) == self.config if self.config else _PLAYWRIGHT.fullmatch(self.inner(p)))), ""))
         folders = {posixpath.normpath(found) for found in re.findall(r"\btestDir\s*:\s*[\"'`]([^\"'`]*)", config)} or {"."}
         # `testMatch: "**/*.e2e.ts"`. Any other pattern only narrows what the names below say.
         endings = tuple(e for each in re.findall(r"\btestMatch\s*:\s*(\[[^\]]*\]|[\"'`][^\"'`]*)", config) for e in re.findall(r"\*(\.[\w.]+\.[cm]?[jt]sx?)\b", each))
@@ -738,7 +743,8 @@ class Playwright(Project):
                 and (Node._TESTS.search(p) or (endings and p.endswith(endings))) and node.drives_a_browser(p)]
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
-        return [["npx", "playwright", "test"] + ([] if tests is None else [self.inner(t) for t in sorted(tests)])]
+        given = ["--config", self.config] if self.config else []
+        return [["npx", "playwright", "test", *given] + ([] if tests is None else [self.inner(t) for t in sorted(tests)])]
 
 
 class Mix(Project):
@@ -1040,14 +1046,15 @@ class Go(Project):
 
 #: Code some project may own.
 CODE = re.compile("|".join(kind.sources.pattern for kind in (Gradle, Node, Mix, Python, Swift, Go)))
-#: The names of the build tools.
+#: The names of the build tools. `playwright:live.config.ts` is Playwright with that configuration.
 TOOLS = ("gradle", "android", "node", "playwright", "mix", "python", "swift", "go")
 
 
-def find_projects(top: Path, files: Iterable[str], device: bool = False, browser: bool = False) -> List[Project]:
+def find_projects(top: Path, files: Iterable[str], device: bool = False, browser: Iterable[str] = ()) -> List[Project]:
     """Every project in the repository, innermost first, each with the files it owns. The tests
     of an Android app that need a ``device`` are a project of their own, for who has one, and so are
-    the Playwright specs that need a ``browser``."""
+    the Playwright specs that need a ``browser``: the names of the configurations to find, ``""`` for
+    the one that Playwright takes by itself."""
     files = sorted(files)
     known = set(files)
     roots: Dict[str, List[Tuple[type, str]]] = {}
@@ -1093,11 +1100,14 @@ def find_projects(top: Path, files: Iterable[str], device: bool = False, browser
             projects.append(project)
             if device and kind is Gradle and Device(root, project.files, top).tests:
                 projects.append(Device(root, project.files, top))
-    for path in files if browser else ():
-        folder, _, name = path.rpartition("/")
-        if re.fullmatch(r"playwright\.config\.\w+", name):
-            projects.append(Playwright(folder, [f for f in files if not folder or f.startswith(folder + "/")], top))
-            projects[-1].all_files = files
+    for config in sorted(set(browser)):
+        for path in files:
+            folder, _, name = path.rpartition("/")
+            if name == config if config else _PLAYWRIGHT.fullmatch(name):
+                suite = Playwright(folder, [f for f in files if not folder or f.startswith(folder + "/")], top)
+                suite.all_files, suite.config = files, config
+                suite.tool += f":{config}" if config else ""
+                projects.append(suite)
     return projects
 
 

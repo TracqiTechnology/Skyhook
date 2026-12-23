@@ -184,6 +184,62 @@ class Browser(Edits):
         self.assertEqual(self.after((file, "live.config.ts", "live.config.ts --headed"), app=app), set())
         self.assertEqual(self.after((file, "vitest run", "vitest run --coverage"), app=app), set())
 
+    def test_a_suite_with_a_configuration_of_its_own(self):
+        """`--tool playwright:NAME` asks for it, and nothing else brings it along."""
+        app = {**APP, "playwright.live.config.ts": 'import { USERS } from "./live/users";\n\n// not playwright.config.ts\nexport default { testDir: "./live", workers: USERS };\n',
+               "live/users.ts": "export const USERS = 2;\n", "live/clients.spec.ts": spec('await page.goto("/shop/clients");'),
+               "tools/live.mjs": 'import { hold } from "./lock.mjs";\n\nhold();\nspawn("npx", ["playwright", "test", "--config", "playwright.live.config.ts"]);\n',
+               "tools/lock.mjs": "export const hold = () => 1;\n", "tools/browser.mjs": 'spawn("node", ["tools/live.mjs"]);\n',
+               "tools/count.mjs": 'spawn("npx", ["playwright", "test", "--list", "--config", "playwright.live.config.ts"]);\n',
+               "tools/live.test.mjs": 'import { it } from "node:test";\nit("x", () => run("tools/live.mjs"));\n',
+               "tools/about.mjs": "// see playwright.live.config.ts\nexport const a = 1;\n",
+               ".github/workflows/ci.yml": "on: push\njobs:\n  smoke:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: a/b/affected@v0\n        with:\n          tools: playwright\n      - run: npx playwright test\n"
+                                           "  live:\n    runs-on: macos-latest\n    steps:\n      - uses: a/b/affected@v0\n        with:\n          tools: playwright:playwright.live.config.ts\n      - run: node tools/browser.mjs run a\n"
+                                           "  unit:\n    runs-on: windows-latest\n    steps:\n      - uses: a/b/affected@v0\n"}
+        for path, old, new, smoke, live in (
+            ("src/features/list.tsx", "<ul />", "<ol />", {"bills.spec.ts"}, {"bills.spec.ts"}),
+            ("src/features/chart.tsx", "<Pie />", "<Pie a />", {"clients.spec.ts"}, {"clients.spec.ts"}),
+            ("src/features/card.tsx", "<p>", "<p id='a'>", {"bill.spec.ts"}, set()),
+            ("src/app/globals.css", "red", "blue", "all", "all"),
+            ("live/bills.spec.ts", "/shop/bills", "/shop/clients", set(), {"bills.spec.ts"}),
+            ("playwright.live.config.ts", "./live", "live", set(), "all"),
+            ("live/users.ts", "2", "3", set(), "all"),
+            ("playwright.config.ts", "--port 1", "--port 2", "all", set()),
+            ("tools/live.mjs", "npx", "pnpx", set(), "all"),  # it runs the suite
+            ("tools/lock.mjs", "=> 1", "=> 2", set(), "all"),  # so does what that needs
+            ("tools/browser.mjs", '"node"', '"bun"', set(), "all"),  # and what runs that
+            ("tools/count.mjs", "npx", "pnpx", set(), set()),  # it only lists the specs
+            ("tools/live.test.mjs", '"x"', '"y"', set(), set()),
+            ("tools/about.mjs", "= 1", "= 2", set(), set()),  # a comment runs nothing
+            (".github/workflows/ci.yml", "browser.mjs run a", "browser.mjs run b", set(), "all"),
+            (".github/workflows/ci.yml", "macos-latest", "macos-26", set(), "all"),
+            (".github/workflows/ci.yml", "run: npx playwright test", "run: npx playwright test -x", "all", set()),
+            (".github/workflows/ci.yml", "windows-latest", "windows-2025", set(), set()),  # without `tools` it runs no specs
+        ):
+            with self.subTest(path, new=new):
+                root = self.repo(app)
+                self.edit(root, path, old, new)
+                for tool, specs in (("playwright", smoke), ("playwright:playwright.live.config.ts", live)):
+                    found = self.report(root, "--tool", tool)["projects"]
+                    self.assertLessEqual({p["tool"] for p in found}, {tool})
+                    total = {t["path"].rpartition("/")[2] for p in found for t in p["tests"]}
+                    self.assertEqual("all" if found and len(total) == found[0]["total"] else total, specs, tool)
+        root = self.repo(app)
+        self.edit(root, "src/features/list.tsx", "<ul />", "<ol />")
+        [project] = self.report(root, "--tool", "playwright:playwright.live.config.ts")["projects"]
+        self.assertEqual(project["test_commands"], [["npx", "playwright", "test", "--config", "playwright.live.config.ts", "live/bills.spec.ts"]])
+        self.assertEqual([p["test_commands"] for p in self.report(root, "--all", "--tool", "playwright:playwright.live.config.ts")["projects"]],
+                         [[["npx", "playwright", "test", "--config", "playwright.live.config.ts"]]])
+        both = self.report(root, "--tool", "playwright", "--tool", "playwright:playwright.live.config.ts")["projects"]
+        self.assertEqual([p["tool"] for p in both], ["playwright", "playwright:playwright.live.config.ts"])
+
+    def test_a_configuration_that_is_not_there(self):
+        """Nothing to run would read as nothing to test."""
+        root = self.repo(APP)
+        for tool in ("playwright:playwright.gone.config.ts", "playwright:", "selenium", "node:vitest.config.ts"):
+            with self.subTest(tool), self.assertRaises((SystemExit, AssertionError, ValueError)):
+                self.report(root, "--tool", tool)
+
     def test_the_ways_an_import_is_written(self):
         """Each time ``/x`` shows ``part``, and only ``x.spec.ts`` opens it."""
         part = "export function Part() {\n  return <p>1</p>;\n}\n"
