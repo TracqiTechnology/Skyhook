@@ -14,6 +14,7 @@ run() {
   file=$(env RECORD="$name base sha" RUN_ID=99 RUNNER_TEMP="$work" REPORTS="$work/shard 1
 $work/shard-2
 " "$@" bash "$ROOT/affected/passed/not-passed.sh" 2>/dev/null) || { echo none; return; }
+  [ -n "$file" ] || return 0
   tr '\n' ' ' < "$file"
 }
 
@@ -24,6 +25,11 @@ check "a job that left no reports passed none" "a/ATest.kt b/BTest.kt c/CTest.kt
 report shard-2 b.BTest
 report shard-2 c.CTest
 check "reports that know of no failure don't explain the job's" "none" "$(run)"
+check "when all went well there is nothing to look for" "" "$(run STATUS=success OUTCOME=success)"
+check "nor without reports, in the job of the tests" "" "$(run STATUS=success REPORTS=)"
+check "but another job's failure counts" "b/BTest.kt " "$(report shard-2 b.BTest "<failure/>"; run STATUS=success OUTCOME=failure)"
+check "without reports too" "none" "$(run STATUS=success OUTCOME=failure REPORTS=)"
+check "and one that isn't told goes by the reports" "b/BTest.kt " "$(run STATUS=success)"
 check "without the plan there is no telling" "none" "$(run RUN_ID=98)"
 check "nor without a place to look" "none" "$(run REPORTS=)"
 rm -rf "$work"

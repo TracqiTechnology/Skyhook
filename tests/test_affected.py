@@ -1097,17 +1097,39 @@ class Alone : GoneTestBase() {
 }
 
 class Rounding { @ParameterizedTest fun c(n: Int) {} }
+
+class Store(private val at: Clock) : MoneyContract() { @org.junit.Test fun keeps() {} }
+
+class Shop : MoneyTestBase(), Deals { @Test fun opens() {} }
+
+class Nest {
+    @Nested inner class A { @Test fun empty() {} }
+    @Nested inner class B { @Test fun empty() {} }
+}
+
+class FakeClock : MoneyClock()
 """), "src/test/kotlin/MoneyTestBase.kt": kotlin("abstract class MoneyTestBase {\n    @Test fun pays() {}\n}\n"),
+                 "src/test/kotlin/MoneyContract.kt": kotlin("abstract class MoneyContract {\n    @Test fun saves() {}\n}\n\nopen class MoneyClock {\n}\n"),
+                 "src/test/kotlin/Deals.kt": kotlin("interface Deals {\n    @Test fun deals() {}\n}\n"),
                  "src/test/kotlin/ManyTest.kt": kotlin("@RunWith(Parameterized::class)\nclass ManyTest(val n: Int) {\n    @Test fun a() {}\n}\n"),
                  "src/test/java/OldTest.java": "package shop;\npublic class OldTest {\n    @Test public void works() {}\n}\n",
                  "tests/test_a.py": "import pytest\n\ndef test_a(): pass\nclass TestB:\n    async def test_b(self): pass\n", "setup.py": ""}
         root = self.repo(files)
         gradle, python = sorted(find_projects(root, list(files)), key=lambda p: p.tool)
         self.assertEqual(gradle.reported("src/test/kotlin/BillTest.kt"),
-                         {"shop.BillTest": ["adds tax", "b"], "shop.Totals": ["sums", "pays"], "shop.Alone": [], "shop.Rounding": []})
+                         {"shop.BillTest": ["adds tax", "b"], "shop.Totals": ["sums", "pays"], "shop.Alone": [], "shop.Rounding": [],
+                          "shop.Store": ["keeps", "saves"], "shop.Shop": [], "shop.Nest": []})
         self.assertEqual(gradle.reported("src/test/kotlin/ManyTest.kt"), {"shop.ManyTest": []})
         self.assertEqual(gradle.reported("src/test/java/OldTest.java"), {"shop.OldTest": ["works"]})
         self.assertEqual(python.reported("tests/test_a.py"), {"tests.test_a": ["test_a", "test_b"]})
+        for text in ("import pytest\n@pytest.mark.parametrize('n', [1, 2])\ndef test_a(n): pass\n",
+                     "import pytest\nclass TestA:\n    def test(self): pass\nclass TestB:\n    def test(self): pass\n"):
+            root = self.repo({**files, "tests/test_a.py": text})
+            self.assertEqual([p.reported("tests/test_a.py") for p in find_projects(root, list(files)) if p.tool == "python"], [{"tests.test_a": []}], text)
+        same = {**files, "settings.gradle": "include 'a'\n", "a/build.gradle": "", "a/src/test/java/OldTest.java": files["src/test/java/OldTest.java"]}
+        root = self.repo(same)
+        [gradle] = [p for p in find_projects(root, list(same)) if p.tool == "gradle"]
+        self.assertEqual(gradle.reported("src/test/java/OldTest.java"), {"shop.OldTest": []}, "another module has one of that name")
         files["setup.cfg"] = "[tool:pytest]\naddopts = -q -x\n"
         root = self.repo(files)
         self.assertEqual([p.reported("tests/test_a.py") for p in find_projects(root, list(files)) if p.tool == "python"], [{}], "it stops half way")
