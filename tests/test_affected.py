@@ -226,6 +226,17 @@ class GradleChanges(Case):
         self.assertEqual(project["test_commands"], [["./gradlew", ":app:testDebugUnitTest", ":core:test", "--continue"]])
         self.assertEqual(project["build_commands"], [["./gradlew", ":app:compileDebugAndroidTestSources", ":cli:testClasses", "--continue"]])
 
+    def test_loose_code_beside_the_modules_has_no_task(self):
+        loose = {"theme/Color.kt": "package theme\n\nval ink = 1\n"}
+        offered = "plugins {\n    alias(libs.plugins.android.application) apply false\n    kotlin(\"jvm\") version \"2\" apply false // for :core\n}\n"
+        for script in (offered, None, "// kotlin(\"jvm\")\n"):
+            root = self.repo({**self.LAYERS, **loose, **({"build.gradle.kts": script} if script else {})})
+            self.assertEqual(self.affected(root, "--all")[0]["build_commands"],
+                             [["./gradlew", ":app:compileDebugAndroidTestSources", ":cli:testClasses", "--continue"]], script)
+        for script in ('plugins { kotlin("jvm") }\n', "apply plugin: 'java'\n", "allprojects { apply(plugin = \"java\") }\n"):
+            root = self.repo({**self.LAYERS, **loose, "build.gradle.kts": script})
+            self.assertIn(":testClasses", self.affected(root, "--all")[0]["build_commands"][0], script)
+
     def test_a_job_can_ask_for_one_build_tool(self):
         root = self.repo({**self.LAYERS, "requirements.txt": "", "tests/test_a.py": "import os\nimport unittest\n\n\nclass A(unittest.TestCase):\n    def test_a(self):\n        os.walk('.')\n",
                           "tools/run_test.go": "package tools\n", "tools/run.go": "package tools\n"})
