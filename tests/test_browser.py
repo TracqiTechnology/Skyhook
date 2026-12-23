@@ -16,13 +16,16 @@ def spec(*lines, imports='import { test } from "@playwright/test";'):
 
 
 PACKAGE = {"name": "shop", "dependencies": {"next": "16", "react": "19", "charts": "1", "sharp": "1"},
-           "devDependencies": {"@playwright/test": "1", "vitest": "1", "eslint": "9", "postcss-nested": "1"}, "scripts": {"dev": "next dev"}}
+           "devDependencies": {"@playwright/test": "1", "vitest": "1", "eslint": "9", "postcss-nested": "1", "motion-css": "1", "babel-plugin-fast": "1"}, "scripts": {"dev": "next dev"}}
 LOCK = {"lockfileVersion": 3, "packages": {
     "": PACKAGE,
     "node_modules/next": {"version": "16.0.0", "dependencies": {"semver": "7"}},
     "node_modules/react": {"version": "19.0.0"},
     "node_modules/sharp": {"version": "1.0.0"},
-    "node_modules/charts": {"version": "1.0.0", "dependencies": {"scales": "1"}},
+    "node_modules/charts": {"version": "1.0.0", "dependencies": {"scales": "1"}, "peerDependencies": {"shapes": "1"}},
+    "node_modules/shapes": {"version": "1.0.0"},
+    "node_modules/motion-css": {"version": "1.0.0"},
+    "node_modules/babel-plugin-fast": {"version": "1.0.0"},
     "node_modules/scales": {"version": "1.0.0"},
     "node_modules/semver": {"version": "7.0.0"},
     "node_modules/@playwright/test": {"version": "1.0.0"},
@@ -53,7 +56,7 @@ APP = {
     "src/features/list.tsx": "export function List() {\n  return <ul />;\n}\n",
     "src/features/chart.tsx": 'import { Pie } from "charts/pie";\n\nexport const Chart = () => <Pie />;\n',
     "src/app/layout.tsx": 'import "./globals.css";\n\nexport default function Root({ children }) {\n  return <html>{children}</html>;\n}\n',
-    "src/app/globals.css": "body { color: red }\n",
+    "src/app/globals.css": '@import "motion-css";\nbody { color: red }\n',
     "src/app/(site)/page.tsx": page("Home", 'import { day } from "@/lib/format";', body='{day(1)}<img src="/logo.svg" /><a href="/shop/clients" />'),
     "src/app/(shop)/shop/layout.tsx": 'import "./shop.css";\n\nexport default function Shop({ children }) {\n  return children;\n}\n',
     "src/app/(shop)/shop/shop.css": "nav { color: red }\n",
@@ -155,12 +158,23 @@ class Browser(Edits):
             ("needed to run the app", lock("node_modules/semver", "7.1.0"), "all"),
             ("another copy, for a tool", lock("node_modules/eslint/node_modules/semver", "6.1.0"), set()),
             ("a tool", lock("node_modules/vitest", "1.1.0"), set()),
+            ("wanted by one that is, not brought", lock("node_modules/shapes", "1.1.0"), {"clients.spec.ts"}),
+            ("named by a style", lock("node_modules/motion-css", "1.1.0"), SPECS),
+            ("that the build uses unasked", lock("node_modules/babel-plugin-fast", "1.1.0"), "all"),
             ("in package.json", ("package.json", '"charts": "1"', '"charts": "2"'), {"clients.spec.ts"}),
             ("a script for something else", ("package.json", '"dev"', '"lint": "eslint",\n    "dev"'), set()),
             ("how the app starts", ("package.json", "next dev", "next dev --turbo"), "all"),
         ):
             with self.subTest(name):
                 self.assertEqual(self.after(edit), specs)
+
+    def test_a_package_of_a_workspace(self):
+        app = {f"apps/web/{k}": v for k, v in APP.items() if k not in ("package-lock.json", ".gitignore")}
+        inside = {k if k else "apps/web": v for k, v in LOCK["packages"].items()}
+        app.update({".gitignore": ".skyhook/\n", "package.json": '{ "workspaces": ["apps/*"] }',
+                    "package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {"": {"workspaces": ["apps/*"]}, **inside}}, indent=2)})
+        old = '"node_modules/scales": {\n      "version": "1.0.0"'
+        self.assertEqual(self.after(("package-lock.json", old, old.replace("1.0.0", "1.1.0")), app=app), {"clients.spec.ts"})
 
     def test_a_workflow_that_calls_the_browser_another_way(self):
         workflow = "on:\n  merge_group:\njobs:\n  smoke:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx playwright test --project=smoke\n  live:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx playwright test --config live.config.ts\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx vitest run\n"
@@ -200,6 +214,12 @@ class Browser(Edits):
                                           "e2e/x.spec.ts": None, "more/x.spec.ts": spec('await page.goto("/x");')}, "src/part.tsx"),
             ("specs by another name", {"src/part.tsx": part, "playwright.config.ts": 'export default { testDir: "./more", testMatch: "**/*.e2e.ts" };\n', "more/home.e2e.ts": spec('await page.goto("/");'),
                                        "more/x.e2e.ts": spec('await page.goto("/x");')}, "src/part.tsx"),
+            ("a package with names of its own", {"packages/ui/package.json": '{ "name": "@shop/ui" }', "packages/ui/index.tsx": 'export { Part } from "@/part";\n',
+                                                 "packages/ui/tsconfig.json": '{ "compilerOptions": { "paths": { "@/*": ["./in/*"] } } }', "packages/ui/in/part.tsx": part, "src/part.tsx": part,
+                                                 "src/app/x/page.tsx": page("X", 'import { Part } from "@shop/ui";', body="<Part />")}, "packages/ui/in/part.tsx"),
+            ("text that is a page", {"src/app/x/page.tsx": None, "src/app/x/page.mdx": "# Shop 1\n"}, "src/app/x/page.mdx"),
+            ("text in a page", {"src/app/x/page.tsx": page("X", 'import Text from "./text.mdx";', body="<Text />"), "src/app/x/text.mdx": "# Shop 1\n"}, "src/app/x/text.mdx"),
+            ("a page in a slot", {"src/app/x/layout.tsx": page("Around"), "src/app/x/@side/page.tsx": uses, "src/app/x/page.tsx": page("X"), "src/part.tsx": part}, "src/part.tsx"),
             ("the start of the address by name", {"src/part.tsx": part, "src/app/x/page.tsx": None, "src/app/shop/x/page.tsx": uses,
                                                   "e2e/x.spec.ts": 'const AT = "/shop";\n' + spec("await page.goto(`${AT}/x`);")}, "src/part.tsx"),
         ):
@@ -217,8 +237,10 @@ class Browser(Edits):
 
     def test_a_file_that_only_its_name_leads_to(self):
         reads = 'import fs from "fs";\n\nexport default function X() {\n  return fs.readFileSync(path.join(process.cwd(), "content", "a.json"));\n}\n'
-        app = {**APP, "src/app/x/page.tsx": reads, "content/a.json": '{ "a": 1 }\n', "other/b.json": '{ "a": 1 }\n'}
+        lists = 'import fs from "fs";\n\nexport default function Y() {\n  return fs.readdirSync(path.join(process.cwd(), "data/goods"));\n}\n'
+        app = {**APP, "src/app/x/page.tsx": reads, "content/a.json": '{ "a": 1 }\n', "other/b.json": '{ "a": 1 }\n', "src/app/y/page.tsx": lists, "data/goods/c.yaml": "a: 1\n"}
         self.assertEqual(self.after(("content/a.json", "1", "2"), app=app), "all")
+        self.assertEqual(self.after(("data/goods/c.yaml", "1", "2"), app=app), "all")
         self.assertEqual(self.after(("other/b.json", "1", "2"), app=app), set())
 
     def test_a_suite_in_a_folder_of_its_own(self):
@@ -233,6 +255,17 @@ class Browser(Edits):
                 self.assertEqual(self.after((home + "src/features/list.tsx", "<ul />", "<ol />"), app=app), {"bills.spec.ts"})
                 self.assertEqual(self.after((home + "next.config.ts", "false", "true"), app=app), "all")
                 self.assertEqual(self.after((home + "package.json", "next dev", "next dev --turbo"), app=app), "all")
+
+    def test_a_suite_above_the_app(self):
+        app = {f"apps/web/{k}": v for k, v in APP.items() if not k.startswith(("e2e/", "live/", "playwright", ".gitignore"))}
+        app.update({".gitignore": ".skyhook/\n", "playwright.config.ts": 'export default { testDir: "./e2e" };\n', "tsconfig.json": '{ "compilerOptions": { "paths": { "@e2e/*": ["./e2e/*"] } } }',
+                    "e2e/go.ts": 'export const bills = (page) => page.goto("/shop/bills");\n', "e2e/home.spec.ts": spec('await page.goto("/");'),
+                    "e2e/bills.spec.ts": spec("await bills(page);", imports='import { test } from "@playwright/test";\nimport { bills } from "@e2e/go";')})
+        self.assertEqual(self.after(("apps/web/src/features/list.tsx", "<ul />", "<ol />"), app=app), {"bills.spec.ts"})
+        # With a second app nothing says which one the suite drives.
+        app.update({"apps/admin/next.config.js": "", "apps/admin/app/page.tsx": page("Admin")})
+        for path, old, new in (("apps/web/src/features/list.tsx", "<ul />", "<ol />"), ("apps/web/public/logo.svg", "<svg/>", "<svg></svg>")):
+            self.assertEqual(self.after((path, old, new), app=app), "all")
 
     def test_an_app_whose_pages_nothing_names(self):
         app = {k: v for k, v in APP.items() if not k.startswith("src/app/")}

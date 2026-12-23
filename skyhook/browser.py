@@ -38,6 +38,9 @@ _LANGUAGE = re.compile(r"^\[(?:locale|lang|language|lng)\]$")
 _CONFIG = re.compile(r"^(?:next|postcss|tailwind|playwright)\.config\.\w+$|^[jt]sconfig[\w.]*\.json$|^\.env(?:\.\w+)*$|^\.npmrc$|^\.nvmrc$|^\.browserslistrc$")
 #: Used without anything importing them.
 _EVERYWHERE = frozenset(("next", "react", "react-dom", "typescript"))
+_BUILDS = re.compile(r"^(?!.*(?:eslint|prettier|stylelint|@types/)).*(?:postcss|tailwind|babel|sass|less|swc|webpack|loader|lightningcss|autoprefixer)")
+#: What a page may show that is no code.
+_SHOWN = re.compile(r"(?:^|/)[^./][^/]*\.(?:json|ya?ml|html|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|vue|svelte|astro|mdx|txt|xml)$")
 ALL = "*"
 #: How a declaration is come by: from a spec, whose addresses are pages it opens; from a page, whose
 #: addresses are links, and only its own handlers are called; or by import alone.
@@ -240,14 +243,15 @@ class Site:
         return base, paths
 
     def _aliases(self, place: str) -> List[Tuple[str, str]]:
-        """``(the start of a name, the folder it stands for)`` for the code at ``place``."""
-        homes = [self.suite, self.root] if place.startswith(self.suite + "/") else [self.root]
-        config = next((p for home in homes for name in ("tsconfig.json", "jsconfig.json") for p in [f"{home}/{name}".lstrip("/")] if p in self.files), "")
-        if config not in self._aliased:
+        """``(the start of a name, the folder it stands for)`` for the code at ``place``: the nearest configuration's that has any."""
+        folder = posixpath.dirname(place)
+        if folder not in self._aliased:
+            config = next((p for name in ("tsconfig.json", "jsconfig.json") for p in [f"{folder}/{name}".lstrip("/")] if p in self.files), "")
             base, paths = self._options(config) if config else (None, {})
-            out = [(name.rstrip("*"), to.rstrip("*")) for name, places in paths.items() for to in places]
-            self._aliased[config] = sorted(out, key=lambda a: -len(a[0])) + ([("", base + "/" if base not in ("", ".") else "")] if base is not None else [])
-        return self._aliased[config]
+            out = sorted(((name.rstrip("*"), to.rstrip("*")) for name, places in paths.items() for to in places), key=lambda a: -len(a[0]))
+            out += [("", base + "/" if base not in ("", ".") else "")] if base is not None else []
+            self._aliased[folder] = out or (self._aliases(folder) if folder else [])
+        return self._aliased[folder]
 
     @cached_property
     def _packages_here(self) -> Dict[str, str]:
@@ -266,6 +270,11 @@ class Site:
             tried = [posixpath.join(posixpath.dirname(place), origin)]
         else:
             tried = [to + origin[len(name):] for name, to in self._aliases(place) if origin.startswith(name)]
+            if not self.is_inside(place):  # the app may read a package beside it with its own names
+                also = next((found for name, to in self._aliases(self.path("app")) if origin.startswith(name) for found in [self._file(to + origin[len(name):])] if found), [])
+                mine = next((found for each in tried for found in [self._file(each)] if found), [])
+                if also and mine:
+                    return sorted({*also, *mine})
             package = next((name for name in self._packages_here if origin == name or origin.startswith(name + "/")), "")
             if package:
                 folder, below = self._packages_here[package], origin[len(package):]
@@ -529,7 +538,7 @@ class Site:
                 if names:
                     changed.setdefault(path, set()).update(names)
         if not self.pages:
-            first = next((p for p in changed if p not in specs and (_CODE.search(p) or _STYLE.search(p)) and not _TEST.search(p)), "")
+            first = next((p for p in changed if p not in specs and (_CODE.search(p) or _STYLE.search(p) or _SHOWN.search(p)) and not _TEST.search(p)), "")
             if first:
                 return {}, f"nothing says which pages {first} is part of"
         before_all = [p for p in self.files if p in self._config_strings or (_BEFORE.search(p) and any(p.startswith(posixpath.dirname(s) + "/") or posixpath.dirname(s).startswith(posixpath.dirname(p)) for s in specs))]
@@ -571,7 +580,10 @@ class Site:
         stem = file.name.partition(".")[0].lstrip("_")
         if _CODE.search(path) or _STYLE.search(path):
             return (file.parent.name if stem == "index" else stem) in self._unfound or file.name in self._unfound
-        return file.name in self._said or (bool(({stem, file.parent.name} - {""}) & self._said) and any(each.endswith(file.suffix) for each in self._said))
+        if file.name in self._said:
+            return True
+        near = stem in self._said or file.parent.name in self._said
+        return near and (file.parent.parent.name in self._said or any(file.suffix and each.endswith(file.suffix) for each in self._said))
 
     @cached_property
     def _said(self) -> Set[str]:
@@ -604,7 +616,7 @@ class Site:
         config = "\n".join(self.text(p) for p in self._set_up if _CODE.search(p))
         out: Dict[str, Set[str]] = {}
         for package in packages:
-            if package in _EVERYWHERE or re.search(rf"[\"']{re.escape(package)}[\"'/]", config):
+            if package in _EVERYWHERE or _BUILDS.search(package) or re.search(rf"[\"']{re.escape(package)}[\"'/]", config):
                 return None
             users = {}
             for path in self.files:
@@ -613,6 +625,8 @@ class Site:
                     names = {name for name, given in self.module(path).names.items() if ours & given.words or any(t == package or t.startswith(package + "/") for t in given.strings)}
                     names |= {name for name, (origin, _) in self.module(path).passed_on.items() if origin == package or origin.startswith(package + "/")}
                     users.update({path: names} if names else {})
+                elif _STYLE.search(path) and re.search(rf"[\"'~]{re.escape(package)}[\"'/]", self.text(path)):
+                    users[path] = {ALL}
             if not users and package not in dev and not package.startswith("@types/"):
                 return None
             for path, names in users.items():
@@ -645,8 +659,9 @@ def _packages(before: str, after: str) -> Optional[Set[str]]:
         moved = {path for path in here if path and _version(here[path]) != _version(there.get(path) or {})}
         needs: Dict[str, Set[str]] = {}  # an installed package -> those that need it
         for path, entry in here.items():
-            for name in {**(entry.get("dependencies") or {}), **(entry.get("optionalDependencies") or {}), **(entry.get("devDependencies") or {} if not path else {})}:
-                needs.setdefault(_installed(here, path, name), set()).add(path or f"\0{name}")
+            ours = "node_modules/" not in path  # the repository's own package.json, or a workspace's
+            for name in {k for key in ("dependencies", "optionalDependencies", "peerDependencies", *(("devDependencies",) if ours else ())) for k in entry.get(key) or ()}:
+                needs.setdefault(_installed(here, path, name), set()).add(f"\0{name}" if ours else path)
         waiting = list(moved)
         while waiting:
             more = needs.get(waiting.pop(), set()) - moved
