@@ -25,11 +25,13 @@ own changes.
 from __future__ import annotations
 
 import bisect
+import os
 import posixpath
 import re
 import shlex
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
@@ -978,16 +980,28 @@ def render(described: str, changes: Mapping[str, Any], result: Mapping[str, Any]
     return "\n".join(lines)
 
 
+def _without_own(environ: Mapping[str, str], prefix: str) -> Dict[str, str]:
+    """The environment for the repository's own commands. `uvx` puts the one it made for Skyhook
+    first on the path, where `python3` would then be a Python without the repository's packages."""
+    out = dict(environ)
+    if re.search(r"/archive-v\d+/|/uv/tools/", prefix.replace("\\", "/") + "/"):
+        out["PATH"] = os.pathsep.join(part for part in out.get("PATH", "").split(os.pathsep) if not part.startswith(prefix))
+        if out.get("VIRTUAL_ENV") == prefix:
+            del out["VIRTUAL_ENV"]
+    return out
+
+
 def run(root: Path, result: Mapping[str, Any], through: Sequence[str] = ()) -> int:
     """Run every command, even after one fails. Returns the first failure's exit code, or
     ``CANNOT_RUN`` when some tests have no command: silence would read as a pass."""
     worst = 0
+    environment = _without_own(os.environ, sys.prefix)
     for project in result["projects"]:
         for command in [*project["build_commands"], *project["test_commands"]]:
             argv = [*through, *command]
             print(f"$ {shlex.join(argv)}", flush=True)
             try:
-                code = subprocess.run(argv, cwd=str(root / project["root"])).returncode
+                code = subprocess.run(argv, cwd=str(root / project["root"]), env=environment).returncode
             except OSError as error:
                 print(f"skyhook: {error}", flush=True)
                 code = 127

@@ -43,6 +43,7 @@ check "nothing is needed" "needed=false" "$(cat "$work/output")"
 needs() { plan "$@"; : > "$work/output"; run RUN=false BASE="$first" GITHUB_OUTPUT="$work/output" > /dev/null; cat "$work/output"; }
 check "tests are" "needed=true" "$(needs '{"build_commands":[],"test_commands":[["npx"]]}')"
 check "a build is" "needed=true" "$(needs '{"build_commands":[["npx"]],"test_commands":[]}')"
+check "the plan is in a file too" "$(sed -n '/^plan<</{n;p;}' "$work/output")" "$(cat "$(sed -n 's/^file=//p' "$work/output")")"
 check "a project with neither is not" "needed=false" "$(needs '{"build_commands":[],"test_commands":[]}')"
 check "tests that the repository runs itself are" "needed=true" "$(needs '{"known":false,"build_commands":[],"test_commands":[],"tests":[{"path":"a"}]}')"
 check "but not without any" "needed=false" "$(needs '{"known":false,"build_commands":[],"test_commands":[],"tests":[]}')"

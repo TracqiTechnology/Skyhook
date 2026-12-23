@@ -777,6 +777,15 @@ class Running(Case):
         self.assertIn("$ env X=1 python3 -m unittest test_a.py", done.stdout)
 
 
+    def test_commands_run_with_the_repository_s_python(self):
+        from skyhook.affected import _without_own
+        own = "/home/x/.cache/uv/archive-v0/abc"
+        given = {"PATH": f"{own}/bin:/opt/python/bin:/usr/bin", "VIRTUAL_ENV": own, "A": "1"}
+        self.assertEqual(_without_own(given, own), {"PATH": "/opt/python/bin:/usr/bin", "A": "1"})
+        # Installed beside the repository's packages, its environment is theirs.
+        given = {"PATH": "/repo/.venv/bin:/usr/bin", "VIRTUAL_ENV": "/repo/.venv"}
+        self.assertEqual(_without_own(given, "/repo/.venv"), given)
+
     def test_unittest_files_that_import_each_other_as_neighbours(self):
         root = self.repo({"setup.py": "", "tests/test_base.py": "import unittest\nclass Base(unittest.TestCase):\n    pass\n",
                           "tests/test_x.py": "from test_base import Base\nclass T(Base):\n    def test(self): open('ran', 'w').close()\n",

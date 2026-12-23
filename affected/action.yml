@@ -51,6 +51,9 @@ outputs:
       JSON from `skyhook affected --json`: for each project its `scope`, `build_commands`,
       `test_commands` and `tests`, and `untested`, the changed code no test was found for.
     value: ${{ steps.affected.outputs.plan }}
+  file:
+    description: "The same JSON in a file, for a later step of this job: a long plan doesn't fit in an environment variable."
+    value: ${{ steps.affected.outputs.file }}
   record:
     description: "What `affected/passed` needs, once the tests of a plan have passed. Empty when there is nothing to record under."
     value: ${{ steps.passed.outputs.record }}

@@ -17,7 +17,7 @@ from .scanner import SOURCE_EXTENSIONS
 try:
     import tomllib
 except ImportError:  # Python 3.10
-    tomllib = None  # type: ignore[assignment]
+    import tomli as tomllib  # type: ignore[no-redef]
 
 _HASH = re.compile(r"\.(?:ya?ml|toml|py|properties|rb|sh|cfg|ini|exs?|lock)$|(?:^|/)(?:requirements[\w.-]*\.txt|\.tool-versions|\.npmrc)$")
 _SLASH = re.compile(r"\.(?:kts?|go|java|groovy|gradle|scala|swift|[cm]?[jt]sx?|xcconfig|pbxproj|mm?|h)$")
@@ -115,7 +115,7 @@ def from_json(text: str) -> Any:
 
 def from_toml(text: str) -> Any:
     try:
-        return tomllib.loads(text) if tomllib else None
+        return tomllib.loads(text)
     except ValueError:
         return None
 

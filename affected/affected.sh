@@ -44,6 +44,7 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   # Skyhook has no command for an Xcode project: its tests alone say that there is something to do.
   needed=$(jq '[.projects[] | (.build_commands, .test_commands, (select(.known == false) | .tests // []))[]] != [] or .unknown != []' <<<"$plan") || needed=true
   echo "needed=$needed" >> "$GITHUB_OUTPUT"
+  file=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/affected-plan.XXXXXX") && jq -c . <<<"$plan" > "$file" && echo "file=$file" >> "$GITHUB_OUTPUT"
   delimiter=plan-$RANDOM$RANDOM
   printf 'plan<<%s\n%s\n%s\n' "$delimiter" "$(jq -c . <<<"$plan")" "$delimiter" >> "$GITHUB_OUTPUT"
 fi
