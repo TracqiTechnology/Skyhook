@@ -1106,7 +1106,16 @@ class Walkers(Edits):
         self.assertIn("RuleTest.kt", rule("it.isFile"))
         self.assertIn("RuleTest.kt", rule('it.name != "Money.kt"'))
         self.assertNotIn("RuleTest.kt", rule('matches(it, "src/**/*.kt")'))
-        # Any code may break such a rule, in whatever language.
+        # A script is no more than data to a rule about Kotlin.
+        def tool(which):
+            return self.after({"ci/plan.py": "X = 1\n", "core/src/test/kotlin/shop/RuleTest.kt": self.RULE % which}, "ci/plan.py", "1", "2")
+        self.assertNotIn("RuleTest.kt", tool('it.extension == "kt" && !it.name.startsWith("Money")'))
+        self.assertIn("RuleTest.kt", tool('it.extension in setOf("kt", "py")'))
+        self.assertIn("RuleTest.kt", tool("it.isFile"))
+        self.assertIn("RuleTest.kt", tool('Regex(".*\\\\.kt").matches(it.name)'))
+        plain = self.RULE.replace("class RuleTest {", 'class RuleTest {\n    private val number = Regex("\\\\d+\\\\.\\\\d+")\n' + "\n" * 9)
+        self.assertNotIn("RuleTest.kt", self.after({"ci/plan.py": "X = 1\n", "core/src/test/kotlin/shop/RuleTest.kt": plain % 'it.extension == "kt"'}, "ci/plan.py", "1", "2"))
+        # Any code that it can be about may break such a rule.
         self.assertIn("RuleTest.kt", self.after({"core/src/test/kotlin/shop/RuleTest.kt": self.RULE % 'it.extension == "java"'},
                                                 "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2"))
 
@@ -1342,7 +1351,7 @@ class ItsOwnFolders(unittest.TestCase):
 
     def walks(self, text):
         from skyhook.affected import _goes_through
-        return _goes_through(textwrap.dedent(text), ["shop/cart.py"])
+        return _goes_through(textwrap.dedent(text), ["shop/cart.py", "shop/Cart.kt"], "tests/test_it.py")
 
     def test_a_junit_rule(self):
         rule = "class CacheTest {\n    @get:Rule val folder = TemporaryFolder()\n    @Test fun writes() {\n        assertTrue(File(%s, \"map\").listFiles().isEmpty())\n    }\n}\n"
@@ -1445,3 +1454,65 @@ class Beans(Edits):
 
     def test_one_named_by_its_function(self):
         self.assertEqual(self.after("Clock(7)", "Clock(8)"), (None, "is given clock, which clock makes"))
+
+
+class Variants(Edits):
+    """Tests of one Android build type, and tests that the build leaves out."""
+
+    def words(self, script="", more=None, edit=("app/build.gradle.kts", "plugins {", "// All.\nplugins {\n    id(\"shop.lint\")")):
+        test = "package shop\n\nimport org.junit.Test\n\nclass %s {\n    @Test\n    fun size() {\n        Screen().size()\n    }\n}\n"
+        root = self.repo({**GRADLE, "app/build.gradle.kts": GRADLE["app/build.gradle.kts"] + script,
+                          "app/src/main/kotlin/shop/Screen.kt": "package shop\n\nclass Screen {\n    fun size() = 1\n}\n",
+                          "app/src/test/kotlin/shop/ScreenTest.kt": test % "ScreenTest",
+                          "app/src/test/kotlin/shop/ScreenShots.kt": test % "ScreenShots",
+                          "app/src/testRelease/kotlin/shop/ReleaseGuardTest.kt": test % "ReleaseGuardTest", **(more or {})})
+        self.edit(root, *edit)
+        return [w for p in self.report(root)["projects"] for c in p["test_commands"] for w in c if "UnitTest" in w or "shop." in w]
+
+    def test_the_release_task_has_only_the_release_tests(self):
+        """It runs the tests of both build types, and the others may need what only a debug build has."""
+        found = self.words()
+        self.assertIn(":app:testDebugUnitTest", found)
+        self.assertEqual(found[found.index(":app:testReleaseUnitTest") + 1:], ["shop.ReleaseGuardTest"])
+
+    def test_a_test_that_the_build_excludes(self):
+        left_out = '\nandroid { testOptions { unitTests.all { test -> if (System.getenv("SHOTS") == null) test.exclude("**/ScreenShots*") } } }\n'
+        change = ("app/src/main/kotlin/shop/Screen.kt", "= 1", "= 2")
+        self.assertEqual(self.words("", None, change), [":app:testDebugUnitTest", ":app:testReleaseUnitTest", "shop.ReleaseGuardTest"])
+        self.assertEqual(self.words(left_out, None, change), [":app:testDebugUnitTest", "shop.ScreenTest", ":app:testReleaseUnitTest", "shop.ReleaseGuardTest"])
+        own = ("app/src/test/kotlin/shop/ScreenShots.kt", ".size()", ".size() + 1")
+        self.assertEqual(self.words("", None, own), [":app:testDebugUnitTest", "shop.ScreenShots"])
+        self.assertEqual(self.words(left_out, None, own), [])  # Gradle fails when it finds no test
+        for script in ('tasks.withType<Test>().configureEach {\n    if (!project.hasProperty("shots")) {\n        exclude("**/ScreenShots*")\n    }\n}',
+                       'tasks.test { exclude("**/other/**", "shop/ScreenShots.class") }', "test {\n    exclude '**/ScreenShots*'\n}"):
+            with self.subTest(script):
+                self.assertEqual(self.words("\n" + script + "\n", None, own), [])
+
+    def test_an_exclude_that_leaves_no_test_out(self):
+        """It is about a coverage report, what is packaged or only some runs."""
+        own = ("app/src/test/kotlin/shop/ScreenShots.kt", ".size()", ".size() + 1")
+        for script in ('tasks.register<JacocoReport>("cover") {\n    classDirectories.setFrom(fileTree("build") { exclude("**/*Shots*.*", "**/R.class") })\n}',
+                       'tasks.withType<Test>().configureEach {\n    doLast { delete(fileTree("build") { exclude("**/*Shots*") }) }\n}',
+                       'android { packaging { resources.excludes += "**/*Shots*" } }',
+                       'tasks.test { if (project.hasProperty("fast")) exclude("**/ScreenShots*") }',
+                       'tasks.test {\n    when (System.getenv("SHARD")) {\n        "2" -> exclude("**/ScreenShots*")\n    }\n}',
+                       '// tasks.test { exclude("**/ScreenShots*") }'):
+            with self.subTest(script):
+                self.assertEqual(self.words("\n" + script + "\n", None, own), [":app:testDebugUnitTest", "shop.ScreenShots"])
+
+
+class NodeScripts(Edits):
+    def after(self, old, new):
+        scripts = {"test": "npm run gen && vitest run", "gen": "node gen.js", "test:e2e": "playwright test", "test:ci": "node --test ci/*.mjs", "postinstall": "patch-package"}
+        root = self.repo({**SITE, "package.json": json.dumps({"scripts": scripts, "devDependencies": {"vitest": "1"}})})
+        self.edit(root, "package.json", old, new)
+        return self.scope(root)
+
+    def test_a_script_for_other_tests_runs_none_of_these(self):
+        self.assertEqual(self.after("playwright test", "playwright test smoke"), set())
+        self.assertEqual(self.after("ci/*.mjs", "ci/*.mjs && npm run test:e2e"), set())
+
+    def test_one_that_these_run_with(self):
+        for old, new in (("vitest run", "vitest run --pool forks"), ("gen.js", "gen.js --all"), ("patch-package", "patch-package --reverse")):
+            with self.subTest(new):
+                self.assertEqual(self.after(old, new), "all")
