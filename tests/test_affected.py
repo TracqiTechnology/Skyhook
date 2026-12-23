@@ -397,6 +397,18 @@ class WebChanges(Case):
         self.edit(root, "src/price.test.ts", "price(1)", "price(3)")
         self.assertNotIn("cart", self.picked(root))
 
+    def test_data_that_only_untested_code_reads_follows_the_rule_for_code(self):
+        # A ledger that a script checks, changed along with the feature it lists.
+        root = self.repo({**WEB, "tests/journeys.json": "[1]\n", "tools/check.mjs": "export const ledger = 'tests/journeys.json'\n"})
+        self.write(root, {"tests/journeys.json": "[1, 2]\n"})
+        self.assertIn("plain", self.picked(root), "on its own, nothing says which test it needs")
+        self.edit(root, "src/menu.ts", "return 1", "return 2")
+        self.assertIn("menu", self.picked(root))
+        self.assertNotIn("plain", self.picked(root))
+        self.assertEqual(self.report(root)["untested"], ["tests/journeys.json"])
+        self.write(root, {"tests/table.json": "[]\n"})  # named nowhere, so any test may read it
+        self.assertIn("plain", self.picked(root))
+
     def test_imported_data_and_snapshots(self):
         root = self.repo({**WEB, "src/prices.json": "[1]\n", "src/price.ts": "import table from './prices.json'\n" + WEB["src/price.ts"],
                           "src/__snapshots__/menu.test.ts.snap": "a\n"})

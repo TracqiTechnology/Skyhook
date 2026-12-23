@@ -228,13 +228,15 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], pi
     chosen = {t: picks.why[t] for t in project.tests if t in picks.why}
     setup = next((p for p in changes if (project.is_setup(p) and p not in own) or (_CI.search(p) and project.called.search(project.text(p)))), None)
     # Changed code that led to no test: each one's module, the modules whose tests stand in, and those tests.
+    # A data file that some code names stands with that code; what nothing names, any test may read.
     by_module: Dict[str, List[str]] = {}
-    for path in code:
+    for path in [*code, *(p for p in data if p in read)]:
         by_module.setdefault(project.module(path), []).append(path)
     alone = {module: next(p for p in paths if p not in picks.covered) for module, paths in by_module.items()
              if not (picks.covered.issuperset(paths) if strict else picks.covered.intersection(paths))}
     for path in data:
-        alone.setdefault(project.module(path), path)
+        if path not in read:
+            alone.setdefault(project.module(path), path)
     in_doubt: Set[str] = set(project.tests) if code and not mapped else set()
     stand_in: Dict[str, Optional[List[str]]] = {}
     for module in sorted(alone):
