@@ -664,6 +664,20 @@ The last step can be in another job, one that needs every job the tests ran in. 
 output. In a merge queue, an entry is compared with the branch it lands on, so it answers for the ones
 ahead of it too. Without a commit to compare with, as on a schedule, everything runs.
 
+A cache that only the default branch's run saves needs care, because that run now usually has nothing to do.
+`gradle/actions/setup-gradle` on a hosted runner would save an empty Gradle home, and every pull request
+would restore that one and compile everything again. Let it save only when Gradle ran:
+
+```yaml
+      - uses: gradle/actions/setup-gradle@v5
+        with:   # read again after the job, when GRADLE_RAN is known
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || env.GRADLE_RAN != 'true' }}
+      - id: affected
+        uses: TracqiTechnology/Skyhook/affected@v0
+      - if: ${{ !cancelled() && contains(steps.affected.outputs.plan, '"tool":"gradle"') }}
+        run: echo GRADLE_RAN=true >> "$GITHUB_ENV"
+```
+
 It follows the calls it can see. A test that only a framework, reflection or another process connects to the
 change is missed, unless it names the file or the type.
 
