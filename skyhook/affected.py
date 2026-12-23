@@ -305,16 +305,19 @@ def _plan(project: Project, need: Need) -> Optional[Dict[str, Any]]:
 Start = Tuple[str, str, Sequence[int], str]  # the changed file, the code to start from, its lines, how to put it
 
 
-def _gives(place: str, text: str, match: re.Match, path: str) -> bool:
+def _gives(root: Path, place: str, text: str, match: re.Match, path: str) -> bool:
     """Whether a string in the code at ``place`` is the path of this very file. A name alone may be another's."""
-    before = re.search(r"([\"'`])([^\"'`\s]*)$", text[:match.start()])
+    before = re.search(r"([\"'])([^\"'\s]*)$", text[:match.start()])
     if not before or text[match.end():match.end() + 1] != before.group(1):
         return False
     given = before.group(2) + match.group("name")
-    if given.startswith("."):
-        return posixpath.normpath(posixpath.join(posixpath.dirname(place), given)) == path
-    given = given.lstrip("/")
-    return path == given or ("/" in given and path.endswith("/" + given) and place.startswith(path[:-len(given)]))
+    folders = [str(folder) for folder in PurePosixPath(place).parents]
+    # From the file itself, or from any folder above it: the nearest that has such a file.
+    for folder in folders[:1] if given.startswith(".") else folders:
+        found = posixpath.normpath(posixpath.join(folder, given.lstrip("/")))
+        if (root / found).is_file():
+            return found == path
+    return False
 
 
 def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str], placed: Set[str]) -> List[Start]:
@@ -335,7 +338,7 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str], p
         if number.isdigit() and CODE.search(place) and place not in tests and exact:
             for match in exact.finditer(text):
                 out.append((names[match.group("name")], place, [int(number)], f", which reads {match.group('name')}"))
-                if _gives(place, text, match, names[match.group("name")]):
+                if _gives(root, place, text, match, names[match.group("name")]):
                     placed.add(names[match.group("name")])
     return out
 

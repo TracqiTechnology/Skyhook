@@ -419,12 +419,30 @@ class WebChanges(Case):
         self.assertNotIn("lock.test.mjs", shown)
         self.assertNotIn("old.test.cjs", shown)
 
+    def test_a_vitest_test_that_only_mentions_nodes_runner_is_still_one(self):
+        for text in ("const source = \"import { test } from 'node:test'\"", "// ported from \"node:test\"",
+                     "import type { TestContext } from 'node:test'", "const source = `\nimport { test } from 'node:test'\n`"):
+            with self.subTest(text):
+                root = self.repo({**WEB, "src/conv.test.ts": f"import {{ it }} from 'vitest'\nimport {{ menu }} from './menu'\n{text}\nit('x', () => {{ menu() }})\n"})
+                self.edit(root, "src/menu.ts", "return 1", "return 2")
+                self.assertIn("conv", self.picked(root))
+
     def test_only_the_path_of_a_data_file_says_who_reads_it(self):
         for text, whole in (("load('data.json')", True), ("load('other/data.json')", True), ("load('../src/data.json')", False),
-                            ("load('src/data.json')", False), ("1 // see src/data.json", True), ("load('./data.json')", True)):
+                            ("load('src/data.json')", False), ("1 // see src/data.json", True), ("1 // see `src/data.json`", True),
+                            ("load('./data.json')", True)):
             with self.subTest(text):
                 root = self.repo({**WEB, "src/data.json": "[1]\n", "tools/load.mjs": f"export const table = {text}\n"})
                 self.write(root, {"src/data.json": "[2]\n"})
+                self.edit(root, "src/menu.ts", "return 1", "return 2")
+                self.assertEqual("plain" in self.picked(root), whole)
+
+    def test_a_partial_path_is_the_nearest_file_that_has_it(self):
+        for near, whole in ((False, False), (True, True)):
+            with self.subTest(near):
+                root = self.repo({**WEB, "src/data/x.json": "[1]\n", "src/other/load.mjs": "export const table = load('data/x.json')\n",
+                                  **({"src/other/data/x.json": "[1]\n"} if near else {})})
+                self.write(root, {"src/data/x.json": "[2]\n"})
                 self.edit(root, "src/menu.ts", "return 1", "return 2")
                 self.assertEqual("plain" in self.picked(root), whole)
 
