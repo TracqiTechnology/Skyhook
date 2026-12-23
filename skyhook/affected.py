@@ -72,10 +72,15 @@ def _goes_through(text: str, changed: Sequence[str]) -> bool:
     and none of theirs."""
     lines = text.split("\n")
     ours = set(re.findall(_SCRATCH, text))
+    plain = [re.sub(r"@[\w.:]+(?:\([^)\n]*\))?", "", line) for line in lines] if ours else []
+    assigned = [(m.group(1), m.group(2)) for line in plain for m in [re.search(r"((?:\b\w+\s*,\s*)*\b\w+)\s*(?::[^=\n]+)?=(?![=>])(.*)", line)] if m]
+    # Python: `with TemporaryDirectory() as folder`, and a fixture that is given one.
+    assigned += [(m.group(2), m.group(1)) for line in plain for m in [re.match(r"\s*with\b(.*)\bas\s+(\w+)\s*:", line)] if m]
+    assigned += [(m.group(1), m.group(2)) for m in re.finditer(r"^[ \t]*@(?:pytest\.)?fixture\b.*\n(?:[ \t]*@.*\n)*[ \t]*def (\w+)\((.*)\)", text, re.M)]
     grown = bool(ours)
     while grown:  # what is worked out from such a folder is in it
         names = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, ours))) + r")\b")
-        more = {m.group(1) for line in lines for m in [re.search(r"\b(\w+)\s*(?::[^=\n]+)?=(?![=>])(.*)", line)] if m and names.search(m.group(2))}
+        more = {name for given, value in assigned if names.search(value) for name in re.findall(r"\w+", given)}
         more |= {m.group(1) for line in lines for m in [re.search(r"\b(\w+)\s*:\s*(?:" + _SCRATCH + r")\b", line)] if m}
         grown = not more <= ours
         ours |= more

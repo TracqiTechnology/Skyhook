@@ -1325,3 +1325,41 @@ class ManyWords(Edits):
             found.append([start for start in affected._starts(root, changes, dict.fromkeys(changes, ("", "{}")), set(), set()) if start[1] not in changes])
         self.assertEqual([(s[1], s[2], s[3]) for s in found[0]], [("a/Reads.kt", [1], ", which reads price-list.json"), ("a/Reads.kt", [2], ", which reads price-list")])
         self.assertEqual(found[1], found[0])
+
+
+class ItsOwnFolders(unittest.TestCase):
+    """A test that lists only folders it made does not read the source tree."""
+
+    def walks(self, text):
+        from skyhook.affected import _goes_through
+        return _goes_through(textwrap.dedent(text), ["shop/cart.py"])
+
+    def test_a_junit_rule(self):
+        rule = "class CacheTest {\n    @get:Rule val folder = TemporaryFolder()\n    @Test fun writes() {\n        assertTrue(File(%s, \"map\").listFiles().isEmpty())\n    }\n}\n"
+        self.assertFalse(self.walks(rule % "folder.root"))
+        self.assertTrue(self.walks(rule % "projectDir"))
+
+    def test_a_pytest_fixture(self):
+        test = """
+            @pytest.fixture
+            def fake_repo(tmp_path):
+                return tmp_path, {}
+
+
+            def test_run(%s):
+                repo, env = %s
+                evidence = repo / "evidence"
+                assert list(evidence.iterdir())
+        """
+        self.assertFalse(self.walks(test % ("fake_repo", "fake_repo")))
+        self.assertTrue(self.walks(test % ("", "ROOT, {}")))
+
+    def test_a_with_block_and_two_names_at_once(self):
+        test = """
+            def test_run():
+                with tempfile.TemporaryDirectory() as t:
+                    out_f, out_p = %s / "f", %s / "p"
+                    assert not any(out_f.iterdir())
+        """
+        self.assertFalse(self.walks(test % ("Path(t)", "Path(t)")))
+        self.assertTrue(self.walks(test % ("HERE", "HERE")))
