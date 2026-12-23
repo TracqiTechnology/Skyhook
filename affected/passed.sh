@@ -42,9 +42,13 @@ fi
 
 # The job's own name tells matrix legs and callers of one reusable workflow apart, which github.job
 # doesn't. A runner does one job at a time.
-job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq "
-  [.jobs[] | select(.status == \"in_progress\" and .runner_name == \"${RUNNER:-}\") | .name] | if length == 1 then .[0] else \"\" end" 2>/dev/null) ||
-  none "Could not look up this run (the job needs \`actions: read\`)"
+for wait in ${WAITS:-3 10 0}; do # GitHub may list a job as running only some seconds after it began
+  job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq "
+    [.jobs[] | select(.status == \"in_progress\" and .runner_name == \"${RUNNER:-}\") | .name] | if length == 1 then .[0] else \"\" end" 2>/dev/null) ||
+    none "Could not look up this run (the job needs \`actions: read\`)"
+  [ -z "$job" ] || break
+  sleep "$wait"
+done
 [ -n "$job" ] || none "Could not tell which job of the run this is"
 workflow="${WORKFLOW_REF%%@*}"
 tools=$(tr ' ' '\n' <<<"${TOOLS:-}" | grep . | sort -u | paste -sd, -)
