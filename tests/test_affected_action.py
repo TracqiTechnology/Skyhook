@@ -29,8 +29,18 @@ class Scripts(unittest.TestCase):
     def test_the_record_it_leaves(self):
         self.script("test_record.sh")
 
+    def test_what_a_failed_job_still_passed(self):
+        self.script("test_not_passed.sh")
+
 
 class Inputs(unittest.TestCase):
+    def test_no_description_holds_an_expression(self):
+        """The runner evaluates it, and refuses the whole action."""
+        for path in (ROOT / "affected").rglob("action.yml"):
+            text = path.read_text(encoding="utf-8")
+            for said in re.findall(r"^( *)description:(.*(?:\n\1 +.*)*)", text, re.M):
+                self.assertNotIn("${{", said[1], path)
+
     def test_every_build_tool_is_named(self):
         from skyhook.runners import TOOLS
 

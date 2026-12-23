@@ -154,9 +154,13 @@ def build_parser() -> argparse.ArgumentParser:
     affected.add_argument("--base", default=None, help="compare with where this work left this ref (default: the default branch)")
     affected.add_argument("--all", action="store_true", help="everything, whatever changed: for a merge queue, or when there is nothing to compare with")
     affected.add_argument("--tested", default=None, metavar="COMMIT", help="a commit or tree this work's tests passed on: leave out what would run on the same code again")
+    affected.add_argument("--failed", default=None, metavar="FILE", help="with --tested, the tests that did not pass there, one to a line: they stay")
     affected.add_argument("--json", action="store_true", help="emit JSON")
     affected.add_argument("--run", action="store_true", help="run them; exits with the first failure's code")
     affected.add_argument("--through", default="", metavar="COMMAND", help="with --run, put this before each command: \"nice -n 10\"")
+    affected.add_argument("--not-passed", default=None, metavar="FILE",
+                          help="with --run, write the tests that did not pass, as --failed takes them; no file when a build failed or some could not run")
+    affected.add_argument("--expect", default=None, metavar="FILE", help="write what a JUnit report names for each test, as JSON (skyhook/reports.py reads it)")
     affected.add_argument("--tool", action="append", choices=TOOLS,
                           help="only this build tool's part, for a CI job that has just that one set up (repeatable)")
 
@@ -613,6 +617,7 @@ def cmd_affected(args: argparse.Namespace) -> int:
         raise ValueError(f"{repo_root} is not in a git repository")
     if args.all and args.tested:
         raise ValueError("--tested leaves out what already passed, and --all leaves out nothing: give one of them")
+    failed = frozenset(Path(args.failed).read_text(encoding="utf-8").split("\n")) - {""} if args.failed and args.tested else frozenset()
     try:
         base, described = ("", "") if args.all else affected.find_base(root, args.base)
         changes = {} if args.all else affected.change_set(root, base)
@@ -624,7 +629,7 @@ def cmd_affected(args: argparse.Namespace) -> int:
     except affected.NoBase as error:
         raise ValueError(str(error)) from None
     store = None
-    if changes and (since or not tested):
+    if changes and (since or failed or not tested):
         try:
             seed_graph(root, out_dir)
             store = GraphStore(str(_ensure_graph(root, cfg, out_dir)), read_only=True)
@@ -632,17 +637,25 @@ def cmd_affected(args: argparse.Namespace) -> int:
             print(f"skyhook: no map of the code: {error}", file=sys.stderr)
     try:
         result = affected.affected(root, store, base, changes, "--all was given" if args.all else "", tested, since,
-                                   device="android" in (args.tool or ()), browser="playwright" in (args.tool or ()))
+                                   device="android" in (args.tool or ()), browser="playwright" in (args.tool or ()), failed=failed)
     finally:
         if store is not None:
             store.close()
     if args.tool:
         result = {**result, "projects": [p for p in result["projects"] if p["tool"] in args.tool], "unknown": []}
+    if args.expect:
+        Path(args.expect).write_text(_json.dumps({test: names for p in result["projects"] for test, names in affected.reported(p).items()}), encoding="utf-8")
     if args.json:
-        print(_json.dumps({"base": base, "changed": list(changes), **({"tested": tested, "since": list(since)} if tested else {}), **result}, indent=2))
+        print(_json.dumps({"base": base, "changed": list(changes), **({"tested": tested, "since": list(since)} if tested else {}), **affected.as_json(result)}, indent=2))
     else:
         print(affected.render(f"{base[:9]}, {described}" if base else "", changes, result, since if tested else None), flush=True)
-    return affected.run(root, result, shlex.split(args.through)) if args.run else 0
+    if not args.run:
+        return 0
+    not_passed = [] if args.not_passed else None
+    code = affected.run(root, result, shlex.split(args.through), not_passed)
+    if not_passed:
+        Path(args.not_passed).write_text("\n".join(not_passed) + "\n", encoding="utf-8")
+    return code
 
 
 def _route_wire(graph, peers, route) -> dict:

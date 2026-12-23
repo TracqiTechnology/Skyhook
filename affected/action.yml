@@ -99,6 +99,8 @@ runs:
       shell: bash
       env:
         TESTED: ${{ steps.passed.outputs.tested }}
+        FAILED: ${{ steps.passed.outputs.failed }}
+        RECORD: ${{ steps.passed.outputs.record }}
         ALL: ${{ inputs.all }}
         BASE: ${{ steps.base.outputs.base }}
         RUN: ${{ inputs.run }}
@@ -107,11 +109,17 @@ runs:
         SKYHOOK: ${{ inputs.skyhook }}
       run: |
         : "${SKYHOOK:=uvx --from $(cd "$GITHUB_ACTION_PATH/.." && pwd) python -m skyhook}"
+        if [ -n "$RECORD" ]; then
+          folder=$(mktemp -d "$RUNNER_TEMP/affected.XXXXXX")
+          if [ "$RUN" = true ]; then export NOT_PASSED=$folder/not-passed; else export EXPECT=$folder/expected.json; fi
+          printf 'folder=%s\nname=%s\n' "$folder" "${RECORD%% *}" >> "$GITHUB_OUTPUT"
+        fi
         SKYHOOK=$SKYHOOK bash "$GITHUB_ACTION_PATH/affected.sh"
     # The next run of this pull request, its queue entry and the push that lands it compare with
-    # this. It only saves time, so failing to publish it fails nothing.
+    # this. After a failure it names the tests that did not pass, for the others needn't run again.
+    # It only saves time, so failing to publish it fails nothing.
     - id: record
-      if: inputs.run == 'true' && steps.passed.outputs.record != ''
+      if: ${{ !cancelled() && inputs.run == 'true' && steps.passed.outputs.record != '' && steps.affected.outputs.folder != '' }}
       continue-on-error: true
       shell: bash
       env:
@@ -121,8 +129,9 @@ runs:
         EVENT: ${{ github.event_name }}
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
+        NOT_PASSED: ${{ steps.affected.outcome != 'success' && format('{0}/not-passed', steps.affected.outputs.folder) || '' }}
       run: bash "$GITHUB_ACTION_PATH/passed/record.sh" >> "$GITHUB_OUTPUT"
-    - if: steps.record.outputs.file != ''
+    - if: ${{ !cancelled() && steps.record.outputs.file != '' }}
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
@@ -131,3 +140,12 @@ runs:
         if-no-files-found: error
         overwrite: true
         retention-days: 14
+    # For `affected/passed`, which may be in another job: what a report will call the planned tests.
+    - if: inputs.run != 'true' && steps.passed.outputs.record != '' && steps.affected.outputs.needed == 'true'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.affected.outputs.name }}-expected
+        path: ${{ steps.affected.outputs.folder }}/expected.json
+        overwrite: true
+        retention-days: 1

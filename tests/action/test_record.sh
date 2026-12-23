@@ -22,6 +22,19 @@ check "which says what passed" \
   "$(jq -c . "$work/temp/$name/tested-tree.json")"
 check "the checkout spares the API" "" "$(cat "$FAKE_GH/calls")"
 
+rm -rf "$work/temp"
+printf 'a/ATest.kt\nb/B "b"Test.kt\n' > "$work/not-passed"
+out=$(record RECORD="$name $base $sha" NOT_PASSED="$work/not-passed")
+check "after a failure the record is under the same name" "name=$name" "$out"
+check "in a file that nothing takes for a pass" "partly-tested-tree.json" "$(ls "$work/temp/$name")"
+check "with the commit and the tests that did not pass" "{\"sha\":\"$sha\",\"failed\":[\"a/ATest.kt\",\"b/B \\\"b\\\"Test.kt\"]}" \
+  "$(jq -c '{sha, failed}' "$work/temp/$name/partly-tested-tree.json")"
+rm -rf "$work/temp"; : > "$work/not-passed"
+check "a failure that names none leaves no record" "0  none" \
+  "$(out=$(record RECORD="$name $base $sha" NOT_PASSED="$work/not-passed"); echo "$? $out $([ -e "$work/temp" ] && echo some || echo none)")"
+check "nor does one that says nothing at all" "0  none" \
+  "$(out=$(record RECORD="$name $base $sha" NOT_PASSED="$work/nowhere"); echo "$? $out $([ -e "$work/temp" ] && echo some || echo none)")"
+
 other=3333333333333333333333333333333333333333
 api_tree=4444444444444444444444444444444444444444
 serve "repos/acme/app/git/commits/$other" "{\"tree\":{\"sha\":\"$api_tree\"}}"

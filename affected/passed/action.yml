@@ -7,15 +7,30 @@ inputs:
   record:
     description: "The `record` output of the `affected` step that made the plan. Nothing happens when it is empty."
     required: true
+  reports:
+    description: >-
+      Where the tests left their JUnit XML reports: files or folders, one to a line. With `if: always()`
+      on this step, the tests that passed are then recorded although others failed, and the next run
+      leaves those out. Only for tests that run once each, as the plan's own commands do: a report from
+      one target says nothing of another that never ran. Give `outcome` too.
+    required: false
+    default: ""
+  outcome:
+    description: >-
+      How the job that ran the tests ended: its `needs.<job>.result`, or `job.status` when it is this
+      one. Give it with `reports`: `success` records everything as passed, and without it only what
+      the reports show counts.
+    required: false
+    default: ""
   token:
-    description: "Token with `contents: read`, for a job without a checkout."
+    description: "Token with `contents: read`, for a job without a checkout, and with `actions: read` for `reports`."
     required: false
     default: ${{ github.token }}
 runs:
   using: composite
   steps:
     - id: record
-      if: inputs.record != ''
+      if: ${{ !cancelled() && inputs.record != '' && (job.status == 'success' || inputs.reports != '') }}
       continue-on-error: true
       shell: bash
       env:
@@ -25,8 +40,13 @@ runs:
         EVENT: ${{ github.event_name }}
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
-      run: bash "$GITHUB_ACTION_PATH/record.sh" >> "$GITHUB_OUTPUT"
-    - if: steps.record.outputs.file != ''
+        STATUS: ${{ job.status }}
+        OUTCOME: ${{ inputs.outcome }}
+        REPORTS: ${{ inputs.reports }}
+      run: |
+        NOT_PASSED=$(bash "$GITHUB_ACTION_PATH/not-passed.sh") || exit 0
+        NOT_PASSED=$NOT_PASSED bash "$GITHUB_ACTION_PATH/record.sh" >> "$GITHUB_OUTPUT"
+    - if: ${{ !cancelled() && steps.record.outputs.file != '' }}
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:

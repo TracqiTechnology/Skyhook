@@ -18,9 +18,10 @@ from . import edits
 
 #: Above this share of a project's tests, run them all: hardly slower, and a command one can read.
 _WHOLE = 0.5
-_JVM_TEST = re.compile(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest|Property|RunWith)\b"
+_JVM_TEST = re.compile(r"@(?:[\w.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest|Property|RunWith)\b"
                        r"|:\s*(?:String|Fun|Should|Describe|Behavior|Free|Word|Feature|Expect|Annotation)Spec\b")
 _JVM_TYPE = re.compile(r"^((?:@[\w.]+(?:\([^)\n]*\))?[ \t]+|(?:public|internal|open|final|sealed|abstract)[ \t]+)*)class[ \t]+([A-Za-z_]\w*)", re.M)
+_MANY_VALUES = re.compile(r"\b(?:Parameteri[sz]ed(?!Test\b)\w*|Theories|TestParameterInjector|Enclosed|DisplayName|DisplayNameGeneration)\b")
 _PACKAGE = re.compile(r"^\s*package\s+([\w.`]+)", re.M)
 
 
@@ -126,6 +127,14 @@ class Project:
     def only(self, path: str) -> List[str]:
         """What to call a test file's tests by where the repository runs them itself. Empty when nothing says."""
         return []
+
+    def reported(self, path: str) -> Dict[str, List[str]]:
+        """What a JUnit report names when a test file has run whole: its classes, each with its tests, or
+        with none when they can't be told. Empty when this tool writes no report."""
+        return {}
+
+    #: Where a run leaves its reports, in the project's folder.
+    reports = re.compile(r"(?!)")
 
     def tag(self, path: str) -> str:
         """The tag of a test file that this build's own test task leaves out, as a slow suite with a
@@ -462,6 +471,69 @@ class Gradle(Project):
     def only(self, path: str) -> List[str]:
         return self._classes(path)
 
+    reports = re.compile(r"(?:^|/)build/test-results/")
+
+    def reported(self, path: str) -> Dict[str, List[str]]:
+        """The classes with tests of their own or from above. One that only helps is in no report."""
+        here = self._tests_in(path)
+        out: Dict[str, List[str]] = {}
+        for name in self._classes(path):
+            tests = self._with_inherited(*here.get(name.rpartition(".")[2], (None, "")))
+            if tests != []:
+                out[name] = [] if tests is None or name in self._shared else tests
+        return out or {name: [] for name in self._classes(path)}
+
+    def _tests_in(self, path: str) -> Dict[str, Tuple[Optional[List[str]], str]]:
+        """For each class, the names of its tests, and the class it extends. None when the names in the
+        code are not all of those in a report, as when one test runs for many values."""
+        text = "\n".join(edits.plain(path, self.text(path)))
+        types = list(_JVM_TYPE.finditer(text))
+        out: Dict[str, Tuple[Optional[List[str]], str]] = {}
+        for match, end in zip(types, [match.start() for match in types[1:]] + [len(text)]):
+            head, body = text[match.end() : end].partition("{")[::2]
+            above = re.sub(r"^\s*(?:<[^>]*>)?\s*(?:(?:\w+\s+)*constructor\s*)?\((?:[^()]|\([^()]*\))*\)", "", head)  # not its own constructor's types
+            base = re.search(r"(?::|,)\s*(?:\w+\.)*(\w+)\s*(?:<[^()]*>)?\s*\(|\bextends\s+(?:\w+\.)*(\w+)", above)
+            marks = list(re.finditer(r"@(?:[\w.]+\.)?(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest|Property)\b", body))
+            named = [re.compile(r"\bfun\s+(?:`([^`]+)`|(\w+))\s*\(|\bvoid\s+(\w+)\s*\(").search(body, mark.end()) for mark in marks]
+            tests = [next(filter(None, found.groups())) for found in named if found]
+            told = len(set(tests)) == len(marks) and all(mark.group(1) == "Test" for mark in marks) and not (
+                _MANY_VALUES.search(text) or re.search(r"\w+Spec\b", above) or self._contracts & set(re.findall(r"\w+", above)))
+            out[match.group(2)] = tests if told else None, next(filter(None, base.groups())) if base else ""
+        return out
+
+    @cached_property
+    def _contracts(self) -> Set[str]:
+        """The interfaces of the test code that may bring tests along."""
+        return {name for path in self.files if self._TESTS.search(path) for text in [self.text(path)] if _JVM_TEST.search(text)
+                for name in re.findall(r"\binterface\s+(\w+)", text)}
+
+    @cached_property
+    def _shared(self) -> Set[str]:
+        """The class names that more than one test file has, in different modules. A report doesn't say whose it is."""
+        seen: Set[str] = set()
+        return {name for path in self.tests for name in set(self._classes(path)) if name in seen or seen.add(name)}
+
+    @cached_property
+    def _inheritable(self) -> Dict[str, List[Tuple[Optional[List[str]], str]]]:
+        """The classes of the test code, by name."""
+        out: Dict[str, List[Tuple[Optional[List[str]], str]]] = {}
+        for path in self.files:
+            if self._TESTS.search(path):
+                for name, declared in self._tests_in(path).items():
+                    out.setdefault(name, []).append(declared)
+        return out
+
+    def _with_inherited(self, tests: Optional[List[str]], base: str) -> Optional[List[str]]:
+        """A class's tests with those of the ones above. None when some can't be told."""
+        seen: Set[str] = set()
+        while tests is not None and base:
+            above = self._inheritable.get(base, [])
+            if base in seen or len(above) != 1 or above[0][0] is None:
+                return None
+            seen.add(base)
+            tests, base = tests + above[0][0], above[0][1]
+        return tests
+
     def tag(self, path: str) -> str:
         left_out = {tag for given in re.findall(r"\bexcludeTags\s*\(?([^)\n]*(?:\n[^)\n]*)*?)(?:\)|$)", self._scripts.get(self.module(path), ""), re.M)
                     for tag in re.findall(r"[\"']([^\"']+)[\"']", given)}
@@ -514,6 +586,7 @@ class Device(Gradle):
     tool = "android"
     called = re.compile(r"\bconnected\w*Test\b|\bam[ \t]+instrument\b")
     beside_source = False
+    reports = re.compile(r"(?:^|/)build/outputs/androidTest-results/")
     _ON_ANDROID = re.compile(r"(?:^|/)src/(android(?:Instrumented|Device)?Test)\w*/")
 
     def is_test(self, path: str) -> bool:
@@ -735,6 +808,15 @@ class Python(Project):
         """Said in a setup file, or needed: unittest finds nothing in plain `def test_x()` functions, and says so quietly."""
         return any(re.search(r"\bpytest\b", self.text(p)) for p in self.files if self.setup.search(self.inner(p))) or any(
             re.search(r"^(?:import pytest|from pytest|(?:async )?def test_)", self.text(t), re.M) for t in self.tests)
+
+    def reported(self, path: str) -> Dict[str, List[str]]:
+        setups = [self.text(p) for p in self.files if self.setup.search(self.inner(p))]
+        if not self.pytest or any(re.search(r"(?:^|[\s\"'])(?:-x|--exitfirst|--maxfail)\b", text) for text in setups):
+            return {}  # one that ends at the first failure leaves others half done
+        text = self.text(path)
+        names = re.findall(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(test\w*)", text, re.M)
+        many = any(re.search(r"\bparametrize\b|\bparams\s*=|\bpytest_generate_tests\b", t) for t in [text, *setups])
+        return {re.sub(r"\.py$", "", self.inner(path)).replace("/", "."): [] if many or len(set(names)) < len(names) else names}
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         chosen = self.tests if tests is None or len(tests) > len(self.tests) * _WHOLE else sorted(tests)

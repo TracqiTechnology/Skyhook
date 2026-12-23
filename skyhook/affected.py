@@ -16,7 +16,7 @@ listed. What gets built is every changed module and the modules that use it, tes
 what running the picked tests compiles anyway. This is evidence for a fast loop, not proof: the full suite still belongs before a merge.
 
 With ``--tested``, a tree on which the tests this work needed then have passed, only what is
-picked twice is left: for the change, and for the difference from that tree. A test the change
+picked twice is left, and what ``--failed`` names of the first: for the change, and for the difference from that tree. A test the change
 doesn't reach is as good as it is on the default branch, and one the difference doesn't reach
 would run on what it already passed on. That holds only if the tree was tested against a commit
 of the same default branch: one tested against another branch says nothing about that branch's
@@ -32,10 +32,12 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
-from . import edits
+from . import edits, reports
 from .astextract import extract_file
 from .browser import Site
 from .impact import _readers, diff_hunks
@@ -187,8 +189,8 @@ class Need(NamedTuple):
     files: Sequence[str]  # this project's part of the change
 
 
-def _both(project: Project, need: Need, since: Need) -> Need:
-    """What of ``need`` is left when only ``since`` differs from what passed."""
+def _both(project: Project, need: Need, since: Need, failed: AbstractSet[str]) -> Need:
+    """What of ``need`` is left when only ``since`` differs from what passed, which these ``failed`` did not."""
     def touched(test: str) -> bool:
         return since.builds and (since.modules is None or project.module(test) in since.modules)
 
@@ -196,32 +198,38 @@ def _both(project: Project, need: Need, since: Need) -> Need:
     for test, why in need.tests.items():
         if test in since.tests:
             tests[test] = since.tests[test] if need.everything else why
+        elif test in failed:
+            tests[test] = "it has not passed yet"
         elif test in need.in_doubt and touched(test):  # it may reach both, for all the map shows
             tests[test] = why
     everything = need.everything if len(tests) == len(need.tests) else ""
     whole = everything or any(t in need.in_doubt for t in tests) or since.everything or since.reason
+    reason = (need.reason or need.everything) if whole else ""
+    if failed:  # nothing says that what it builds did pass
+        return Need(tests, everything, reason, need.in_doubt, need.builds, need.modules, need.files)
     modules = since.modules if need.modules is None else need.modules if since.modules is None else need.modules & since.modules
-    return Need(tests, everything, (need.reason or need.everything) if whole and (need.reason or need.everything) else "", need.in_doubt,
+    return Need(tests, everything, reason, need.in_doubt,
                 need.builds and since.builds and (modules is None or bool(modules)), modules,
                 sorted({*need.files, *since.files}))  # of either: a build checks the two together
 
 
 def affected(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int]], every: str = "",
-             tested: str = "", since: Mapping[str, Sequence[int]] = {}, device: bool = False, browser: bool = False) -> Dict[str, Any]:
+             tested: str = "", since: Mapping[str, Sequence[int]] = {}, device: bool = False, browser: bool = False,
+             failed: AbstractSet[str] = frozenset()) -> Dict[str, Any]:
     """``projects``: for each one the change concerns, what to build, which tests, why, and the commands.
     ``untested``: changed code that none of them stands for. ``unknown``: the part of it whose
     tests, if any, no known build tool runs. ``store`` is None when there is no map, and then every
     project whose code changed runs in full. ``every`` is a reason to do everything, whatever changed.
-    ``tested`` is a tree whose tests passed, and ``since`` what changed from it. ``device`` adds the
-    Android tests that need one, and ``browser`` the Playwright specs."""
+    ``tested`` is a tree whose tests passed, but for the ``failed`` ones, and ``since`` what changed
+    from it. ``device`` adds the Android tests that need one, and ``browser`` the Playwright specs."""
     files = [p for p in _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0") if p]
     projects = find_projects(root, [p for p in files if (root / p).is_file()], device, browser)
-    if tested and not since:  # the very tree that passed
+    if tested and not since and not failed:  # the very tree that passed
         return {"projects": [], "untested": [], "unknown": []}
     needs, untested = _needs(root, projects, store, base, changes, every)
     if tested:
         again, _ = _needs(root, projects, store, tested, since, "", strict=True)
-        needs = [_both(project, need, other) for project, need, other in zip(projects, needs, again)]
+        needs = [_both(project, need, other, failed) for project, need, other in zip(projects, needs, again)]
     results = [plan for plan in (_plan(project, need) for project, need in zip(projects, needs)) if plan]
     owned = {path for project in projects if project.runs_tests for path in project.files if project.sources.search(path)}
     kinds = {PurePosixPath(p).suffix for p in files if p not in owned and is_test_path(p)}
@@ -467,6 +475,7 @@ def _plan(project: Project, need: Need) -> Optional[Dict[str, Any]]:
         "tests": [{"path": t, "why": why, **({"only": project.only(t)} if tag or not project.known else {}), **({"tag": tag} if tag else {})}
                   for t, why in sorted(need.tests.items()) for tag in [project.tag(t)]],
         "build_commands": build, "test_commands": test,
+        "project": project,  # for `reported`; no part of the JSON
         "known": project.known,  # False: the repository has to say how it is built and tested
     }
 
@@ -1213,6 +1222,15 @@ def _any(before: str, names: Iterable[str], after: str) -> Optional[re.Pattern]:
     return re.compile(f"{before}(?P<name>{'|'.join(map(re.escape, listed))}){after}", re.M) if listed else None
 
 
+def as_json(result: Mapping[str, Any]) -> Dict[str, Any]:
+    return {**result, "projects": [{k: v for k, v in p.items() if k != "project"} for p in result["projects"]]}
+
+
+def reported(planned: Mapping[str, Any]) -> Dict[str, Dict[str, List[str]]]:
+    """For each test of a project's plan, what a JUnit report has to name when all of it ran."""
+    return {test["path"]: planned["project"].reported(test["path"]) for test in planned["tests"]}
+
+
 def render(described: str, changes: Mapping[str, Any], result: Mapping[str, Any], since: Optional[Mapping[str, Any]] = None) -> str:
     lines = [f"{len(changes)} file{'' if len(changes) == 1 else 's'} changed since {described}."] if described else []
     if since is not None:
@@ -1253,20 +1271,37 @@ def _without_own(environ: Mapping[str, str], prefix: str) -> Dict[str, str]:
     return out
 
 
-def run(root: Path, result: Mapping[str, Any], through: Sequence[str] = ()) -> int:
+def run(root: Path, result: Mapping[str, Any], through: Sequence[str] = (), failed: Optional[List[str]] = None) -> int:
     """Run every command, even after one fails. Returns the first failure's exit code, or
-    ``CANNOT_RUN`` when some tests have no command: silence would read as a pass."""
+    ``CANNOT_RUN`` when some tests have no command: silence would read as a pass. ``failed`` is given
+    the tests that didn't pass, as far as the tools' reports tell them from the others, and stays
+    empty after a failure that isn't theirs."""
     worst = 0
+    broken = False
     environment = _without_own(os.environ, sys.prefix)
+    unproven: List[str] = []
     for project in result["projects"]:
-        for command in [*project["build_commands"], *project["test_commands"]]:
-            argv = [*through, *command]
-            print(f"$ {shlex.join(argv)}", flush=True)
-            try:
-                code = subprocess.run(argv, cwd=str(root / project["root"]), env=environment).returncode
-            except OSError as error:
-                print(f"skyhook: {error}", flush=True)
-                code = 127
-            worst = worst or (code if code >= 0 else 128 - code)
+        started = time.time() - 2  # some file systems keep whole seconds only
+        codes: List[int] = []
+        with tempfile.TemporaryDirectory() as folder:
+            own = {"PYTEST_ADDOPTS": f"{environment.get('PYTEST_ADDOPTS', '')} --junitxml={shlex.quote(folder + '/pytest.xml')}".strip()} if (
+                failed is not None and project["tool"] == "python" and "junit" not in environment.get("PYTEST_ADDOPTS", "")) else {}
+            for command in [*project["build_commands"], *project["test_commands"]]:
+                argv = [*through, *command]
+                print(f"$ {shlex.join(argv)}", flush=True)
+                try:
+                    code = subprocess.run(argv, cwd=str(root / project["root"]), env={**environment, **own}).returncode
+                except OSError as error:
+                    print(f"skyhook: {error}", flush=True)
+                    code = 127
+                codes.append(code)
+                worst = worst or (code if code >= 0 else 128 - code)
+            broken = broken or any(codes[: len(project["build_commands"])])
+            if failed is not None and any(codes[len(project["build_commands"]) :]):
+                found = [path for path in reports.find([str(root / project["root"])], started) if project["project"].reports.search(path.as_posix())]
+                wanted = reported(project)
+                unproven += reports.not_passed(wanted, [*found, *reports.find([folder])]) or wanted
     unrun = result["unknown"] or any(not project["known"] for project in result["projects"])
+    if failed is not None and not broken and not unrun:
+        failed += unproven
     return worst or (CANNOT_RUN if unrun else 0)
