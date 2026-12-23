@@ -1,4 +1,5 @@
 """The CI action in `affected/`: its scripts, against a fake `gh` and a fake Skyhook."""
+import os
 import re
 import shutil
 import subprocess
@@ -11,7 +12,9 @@ ROOT = Path(__file__).resolve().parent.parent
 @unittest.skipUnless(all(map(shutil.which, ("bash", "git", "jq", "zip", "unzip"))), "needs bash, git, jq, zip and unzip")
 class Scripts(unittest.TestCase):
     def script(self, name):
-        done = subprocess.run(["bash", str(ROOT / "tests" / "action" / name)], capture_output=True, text=True)
+        # Not with what the action itself runs these tests under.
+        env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG") if key in os.environ}
+        done = subprocess.run(["bash", str(ROOT / "tests" / "action" / name)], capture_output=True, text=True, env=env)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_what_it_asks_skyhook(self):

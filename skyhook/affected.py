@@ -446,11 +446,13 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], texts: Mapping[str
             out += [(path, *site) for site in sites]
         if not CODE.search(path) and not _LOOKS.search(path) and not _CI.search(path) and not _is_doc(path) and len(PurePosixPath(path).name) > 4:
             names.setdefault(PurePosixPath(path).name, path)
+            if _telling(path):
+                names.setdefault(PurePosixPath(path).stem, path)
     if not names or len(names) > 200:
         return out
     wanted = [part for name in names for part in ("-e", name)]
     shown = _git(root, "grep", "-n", "-I", "-z", "--untracked", "--no-color", "-F", *wanted, "--", check=False)
-    exact = _any(r"(?<![\w-])", names, r"(?![\w-])")
+    exact = _data_names(names)
     for line in shown.split("\n"):
         place, _, rest = line.partition("\0")
         number, _, text = rest.partition("\0")
@@ -460,6 +462,19 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], texts: Mapping[str
                 if _gives(root, place, text, match, names[match.group("name")]):
                     placed.add(names[match.group("name")])
     return out
+
+
+def _telling(path: str) -> bool:
+    """Whether a data file's name without its ending is enough to tell it: `Bundle.url(forResource:)` takes that."""
+    stem = PurePosixPath(path).stem
+    return len(stem) >= 6 and bool(re.search(r"\w[-_]\w|[a-z][A-Z]", stem)) and not _is_doc(path) and not _CI.search(path)
+
+
+def _data_names(names: Iterable[str]) -> Optional[re.Pattern]:
+    """A file's name in code, or one without its ending as a string's last part."""
+    whole, stems = [n for n in names if "." in n], [n for n in names if "." not in n]
+    either = [rf"(?<![\w-])(?:{_either(whole)})(?![\w-])" if whole else "", rf"(?<=[\"'/=: ])(?:{_either(stems)})(?=[\"'])" if stems else ""]
+    return re.compile(rf"(?P<name>{'|'.join(e for e in either if e)})") if whole or stems else None
 
 
 def _pascal(name: str) -> str:
@@ -852,6 +867,8 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
         name = PurePosixPath(path).name
         if not CODE.search(path):
             names.setdefault(name, set()).add(path)
+            if _telling(path):
+                names.setdefault(PurePosixPath(path).stem, set()).add(path)
             continue
         # The old version too: a type that was renamed or deleted still has tests that name it.
         text = "\n".join(texts[path])
@@ -878,7 +895,7 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
         (_any(r"/", modules, r"(?:\.\w+)?[\"']"), modules),
         (_any(r"^[ \t]*(?:(?:from|import)[ \t][^\n#]*\.|from[ \t][^\n#]*[ \t]import[ \t](?:[^\n#]*\W)?)", packages, r"\b"), packages),
         (_any(r"^[ \t]*(?:from|import)[ \t][^\n#]*\b", modules, r"\b"), modules),
-        (_any(r"(?<![\w-])", names, r"(?![\w-])"), names),
+        (_data_names(names), names),
     ]
     for project in projects:
         for test in project.tests:

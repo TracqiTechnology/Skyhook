@@ -992,3 +992,15 @@ class SwiftTests(Edits):
             self.assertEqual(self.scope(root), picked, path)
             self.assertEqual([t["path"] for t in self.report(root)["projects"][0]["tests"]], [f"ShopTests/{name}" for name in picked])
             self.edit(root, path, new, old)
+
+
+class Stems(Edits):
+    def test_a_resource_asked_for_without_its_ending(self):
+        load = 'import Foundation\n\nenum Stories {{\n    static func load() -> URL? {{\n        return Bundle.main.url(forResource: "{0}", withExtension: "json")\n    }}\n}}\n'
+        root = self.repo({**XCODE, "Shop/Stories.swift": load.format("slow-checkout"), "Shop/Scenes/slow-checkout.json": "{}\n", "Shop/Scenes/fast-checkout.json": "{}\n",
+                          "ShopTests/StoriesTests.swift": "import XCTest\nfinal class StoriesTests: XCTestCase {\n    func testIt() { _ = Stories.load() }\n}\n",
+                          "ShopTests/FastTests.swift": 'import XCTest\nfinal class FastTests: XCTestCase {\n    func testIt() { run("--scene=fast-checkout") }\n}\n'})
+        self.write(root, {"Shop/Scenes/slow-checkout.json": "[]\n"})
+        self.assertEqual(self.scope(root), {"StoriesTests.swift"})
+        self.write(root, {"Shop/Scenes/slow-checkout.json": "{}\n", "Shop/Scenes/fast-checkout.json": "[]\n"})
+        self.assertEqual(self.scope(root), {"FastTests.swift"})
