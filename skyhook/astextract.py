@@ -173,13 +173,18 @@ def _structural_kind(capture_name: str) -> str:
     return capture_name.split(".", 1)[1] if "." in capture_name else capture_name
 
 
-_ANNOTATION = re.compile(rb"@[\w.:]+(?:\([^)]*\))?")
-_PRIVATE = re.compile(rb"\b(?:private|fileprivate|defp|defmacrop)\b(?!\()")  # Swift reads a `private(set)` one
-
-
-def _is_private(before_name: bytes) -> bool:
-    """Whether the modifiers in front of a declared name keep it to its own file."""
-    return bool(_PRIVATE.search(_ANNOTATION.sub(b"", before_name)))
+def _is_private(language: str, node) -> bool:
+    """Whether only its own file can use what ``node`` declares. TypeScript's ``private`` is not
+    counted: a test gets round it."""
+    if language in ("Kotlin", "Java", "Swift"):
+        return any(word.text in (b"private", b"fileprivate")
+                   for child in node.children if child.type == "modifiers" for word in child.children)
+    if language != "Elixir" or not node.children or node.children[0].text not in (b"defp", b"defmacrop"):
+        return False
+    while node := node.parent:  # what a macro quotes belongs to the module that uses it
+        if node.type == "call" and node.children[0].text == b"quote":
+            return False
+    return True
 
 
 def _signature(node, source: bytes) -> str:
@@ -320,10 +325,33 @@ class _VarTypes:
         return best[1] if best else None
 
 
+def _joined(found: FileAST, first: FileAST) -> FileAST:
+    """``found`` with all that only ``first`` has, another parse of the same file."""
+    index = {}  # a def's place in ``first`` -> its place in the result
+    for i, d in enumerate(first.defs):
+        index[i] = next((j for j, o in enumerate(found.defs)
+                         if o.name == d.name and o.start_line <= d.end_line and d.start_line <= o.end_line), None)
+        if index[i] is None:
+            index[i] = len(found.defs)
+            found.defs.append(d)
+    have = {(c.callee_name, c.kind, c.line if c.kind == "call" else c.enclosing) for c in found.calls}
+    for c in first.calls:
+        if (c.callee_name, c.kind, c.line if c.kind == "call" else c.enclosing) not in have:
+            c.enclosing_index = index.get(c.enclosing_index)
+            found.calls.append(c)
+    imports = {i.target for i in found.imports}
+    found.imports += [i for i in first.imports if i.target not in imports]
+    routes = {(e.role, e.method, e.path, e.line) for e in found.endpoints}
+    found.endpoints += [e for e in first.endpoints if (e.role, e.method, e.path, e.line) not in routes]
+    found.package = found.package or first.package
+    return found
+
+
 def extract_file(path: str, language: str, source: bytes,
-                 topics: Optional["_endpoints.TopicNames"] = None) -> FileAST:
+                 topics: Optional["_endpoints.TopicNames"] = None, parsed_as: Optional[bytes] = None) -> FileAST:
     """Parse ``source`` and return a :class:`FileAST`. Never raises. ``topics``
-    says which calls and symbols publish or subscribe to message topics."""
+    says which calls and symbols publish or subscribe to message topics.
+    ``parsed_as`` is the same source spelled so that the grammar takes it."""
     result = FileAST(language=language)
     lang_dir = _LANG_DIR.get(language)
     if lang_dir is None:
@@ -335,16 +363,12 @@ def extract_file(path: str, language: str, source: bytes,
         return result
 
     try:
-        tree = parser.parse(source)
+        tree = parser.parse(parsed_as or source)
     except Exception:
         return result
     result.parsed = True
     root = tree.root_node
     result.had_error = bool(getattr(root, "has_error", False))
-    repaired = kotlin.repaired(source) if result.had_error and language == "Kotlin" else source
-    if repaired != source:
-        root = parser.parse(repaired).root_node
-        result.had_error = bool(getattr(root, "has_error", False))
 
     # Where each definition's own name sits, so a later pass never takes the
     # name in `def run(x)` or `class Foo` for a call to, or a use of, itself.
@@ -379,7 +403,7 @@ def extract_file(path: str, language: str, source: bytes,
                     signature=_signature(anchor, source),
                     start_byte=anchor.start_byte,
                     end_byte=anchor.end_byte,
-                    private=_is_private(source[anchor.start_byte:name_node.start_byte]),
+                    private=_is_private(language, anchor),
                 )
             )
             def_by_name_start[name_node.start_byte] = result.defs[-1]
@@ -509,7 +533,7 @@ def extract_file(path: str, language: str, source: bytes,
             if count >= _REFS_CAP:
                 break
 
-    if repaired != source:
+    if parsed_as is not None:
         for d in result.defs:
             d.name, d.scope = kotlin.named(d.name), d.scope and kotlin.named(d.scope)
         for c in result.calls:
@@ -518,6 +542,11 @@ def extract_file(path: str, language: str, source: bytes,
     # --- endpoints served and called, for wire edges (see skyhook.endpoints) ---
     result.endpoints = _endpoints.extract(language, root, source, result.defs, ext,
                                           topics or _endpoints.DEFAULT_TOPICS)
+
+    if parsed_as is None and result.had_error and language == "Kotlin":
+        repaired = kotlin.repaired(source)
+        if repaired != source:
+            result = _joined(extract_file(path, language, source, topics, repaired), result)
 
     # --- words, for ranking where a task lands (see skyhook.terms) ---
     try:

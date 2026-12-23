@@ -11,14 +11,15 @@ import re
 
 _WORDS = "abstract crossinline external final infix inline internal lateinit noinline open override private protected public sealed tailrec vararg get set".split()
 _NAMED = {word[0] + "_" + word[2:]: word for word in _WORDS}
-_QUIET = re.compile(rb'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'', re.S)
+_QUIET = re.compile(rb'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'|`[^`\n]*`', re.S)
 _MODIFIER = "|".join(_WORDS[:-2]).encode()
 # A modifier before what no declaration goes on with is a name: `open.close()`. So is a `set(` or
 # `get(` that isn't an accessor, which the grammar takes for one of the property above it.
+_TYPE = rb"[^()\n]*(?:\([^()\n]*\)[^()\n]*)*"
 _NAME = re.compile(
-    rb"(?<![\w.@$`])(?:(?:" + _MODIFIER + rb")(?=\s*(?:[.,)=:}\]?!(\[+*/%<>|&-]))"
-    rb"|[gs]et(?=[ \t]*\()(?![ \t]*\(\s*(?:\w+\s*(?::[^()\n]*)?)?\)\s*(?:[={]|:[^=\n{]+[={])))")
-_BODY = re.compile(rb"\b(?:class|interface|object)\b[^{}\n]*\{")
+    rb"(?<![\w.@$])(?:(?:" + _MODIFIER + rb")(?=\s*(?:[.,)=:}\]?!(\[+*/%<>|&-]))"
+    rb"|[gs]et(?=[ \t]*\()(?![ \t]*\(\s*(?:\w+\s*(?::" + _TYPE + rb")?)?\)\s*(?:[={]|:[^=\n{]+[={])))")
+_BODY = re.compile(rb"\b(?:class|interface|object)\b([^{}\n]{0,500})\{")
 
 
 def repaired(source: bytes) -> bytes:
@@ -28,16 +29,17 @@ def repaired(source: bytes) -> bytes:
     out = bytearray(source)
     for name in _NAME.finditer(code):
         out[name.start() + 1] = ord("_")
-    for body in _BODY.finditer(code):
-        if body.group().count(b"(") != body.group().count(b")"):  # a lambda in its constructor
-            continue
-        depth, at = 1, body.end()
-        while depth and at < len(code):
-            depth += {ord("{"): 1, ord("}"): -1}.get(code[at], 0)
-            at += 1
-        last = at - 2  # what is before the brace
-        if not depth and last > body.end() and source[last] in b" \t" and code[last - 1] not in b"{\n;":
-            out[last] = ord(";")
+    # Not one whose constructor takes a lambda: that brace is the lambda's.
+    bodies = {b.end() - 1 for b in _BODY.finditer(code) if b.group(1).count(b"(") == b.group(1).count(b")")}
+    opened = []
+    for brace in re.finditer(rb"[{}]", code):
+        at = brace.start()
+        if brace.group() == b"{":
+            opened.append(at)
+        elif opened and (start := opened.pop()) in bodies and source[at - 1] in b" \t":
+            member = code[max(start + 1, at - 300):at].rsplit(b"\n", 1)[-1].strip()
+            if member and not member.endswith(b";"):
+                out[at - 1] = ord(";")
     return bytes(out)
 
 
