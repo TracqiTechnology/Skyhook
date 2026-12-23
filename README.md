@@ -584,8 +584,8 @@ the picked tests compiles anyway. That covers an app module without tests, and t
 or a browser: they are compiled, not run. TypeScript gets a type check, and a bundle only when its
 configuration or dependencies changed.
 
-It does more when it can't tell: a module's tests when nothing changed in it led to one, or when a changed
-data file in it is named by no code, those of a
+It does more when it can't tell: a module's tests when nothing changed in it led to one, or when no code
+gives the path of a data file that changed in it, those of a
 module and its users when its build file changed, and the whole project for a lockfile, a shared build file
 or a CI workflow that runs its tests. Changed code that no picked test stands for is listed under "No test
 was found for".

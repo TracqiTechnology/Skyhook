@@ -24,6 +24,7 @@ own changes.
 """
 from __future__ import annotations
 
+import posixpath
 import re
 import shlex
 import sqlite3
@@ -185,6 +186,7 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
     tests = {test for project in projects for test in project.tests}
     picks = Picks()
     read: Set[str] = set()  # changed data files that some code names
+    placed: Set[str] = set()  # and those whose path it gives
     using: List[Tuple[str, str, int]] = []
     if changes:
         for path in changes:
@@ -194,7 +196,7 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
             if snapshot != path and snapshot in tests:
                 picks.add(snapshot, "its snapshot changed", [path])
         if store is not None:
-            starts = _starts(root, changes, tests)
+            starts = _starts(root, changes, tests, placed)
             read.update(cause for cause, _, _, reads in starts if reads)
             if strict:  # all of each file
                 starts = [(cause, path, range(1, 1 + max((s["endLine"] or 0 for s in store.symbols_in_file(path)), default=0)) if CODE.search(path) else lines, reads)
@@ -206,7 +208,7 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
             if place in tests:
                 picks.add(place, f"it uses {name}, which changed")
     whole: Set[str] = set()  # changed files in a module that runs whole
-    needs = [_need(root, project, changes, picks, store is not None, whole, read, every, strict) for project in projects]
+    needs = [_need(root, project, changes, picks, store is not None, whole, read, placed, every, strict) for project in projects]
     return needs, [p for p in changes if (_is_code(p, projects) or p in read) and p not in tests | picks.covered | whole]
 
 
@@ -218,7 +220,7 @@ _OTHER_CODE = re.compile(r"\.(?:go|rs|rb|php|cs|c|cc|cpp|dart|clj|lua|zig|sh)$|(
 
 
 def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], picks: Picks, mapped: bool,
-          whole: Set[str], read: Set[str], every: str, strict: bool) -> Need:
+          whole: Set[str], read: Set[str], placed: Set[str], every: str, strict: bool) -> Need:
     prefix = project.root + "/" if project.root else ""
     mine = [p for p in changes if p.startswith(prefix)]
     code = [p for p in mine if project.sources.search(p) and p not in project.tests and not project.is_setup(p) and not project.is_bundling(p)]
@@ -228,14 +230,14 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], pi
     chosen = {t: picks.why[t] for t in project.tests if t in picks.why}
     setup = next((p for p in changes if (project.is_setup(p) and p not in own) or (_CI.search(p) and project.called.search(project.text(p)))), None)
     # Changed code that led to no test: each one's module, the modules whose tests stand in, and those tests.
-    # A data file that some code names stands with that code; what nothing names, any test may read.
+    # A data file whose path some code gives stands with that code. Any test may read another one.
     by_module: Dict[str, List[str]] = {}
-    for path in [*code, *(p for p in data if p in read)]:
+    for path in [*code, *(p for p in data if p in placed)]:
         by_module.setdefault(project.module(path), []).append(path)
     alone = {module: next(p for p in paths if p not in picks.covered) for module, paths in by_module.items()
              if not (picks.covered.issuperset(paths) if strict else picks.covered.intersection(paths))}
     for path in data:
-        if path not in read:
+        if path not in placed:
             alone.setdefault(project.module(path), path)
     in_doubt: Set[str] = set(project.tests) if code and not mapped else set()
     stand_in: Dict[str, Optional[List[str]]] = {}
@@ -303,8 +305,20 @@ def _plan(project: Project, need: Need) -> Optional[Dict[str, Any]]:
 Start = Tuple[str, str, Sequence[int], str]  # the changed file, the code to start from, its lines, how to put it
 
 
-def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str]) -> List[Start]:
-    """The changed code, and the code that reads a changed data file."""
+def _gives(place: str, text: str, match: re.Match, path: str) -> bool:
+    """Whether a string in the code at ``place`` is the path of this very file. A name alone may be another's."""
+    before = re.search(r"([\"'`])([^\"'`\s]*)$", text[:match.start()])
+    if not before or text[match.end():match.end() + 1] != before.group(1):
+        return False
+    given = before.group(2) + match.group("name")
+    if given.startswith("."):
+        return posixpath.normpath(posixpath.join(posixpath.dirname(place), given)) == path
+    given = given.lstrip("/")
+    return path == given or ("/" in given and path.endswith("/" + given) and place.startswith(path[:-len(given)]))
+
+
+def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str], placed: Set[str]) -> List[Start]:
+    """The changed code, and the code that reads a changed data file. Adds the files whose path it gives to ``placed``."""
     out: List[Start] = [(path, path, lines, "") for path, lines in changes.items()]
     names: Dict[str, str] = {}
     for path in changes:
@@ -321,6 +335,8 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str]) -
         if number.isdigit() and CODE.search(place) and place not in tests and exact:
             for match in exact.finditer(text):
                 out.append((names[match.group("name")], place, [int(number)], f", which reads {match.group('name')}"))
+                if _gives(place, text, match, names[match.group("name")]):
+                    placed.add(names[match.group("name")])
     return out
 
 

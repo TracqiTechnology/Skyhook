@@ -294,8 +294,9 @@ class Node(Project):
             return False
         if not self._TESTS.search(path):  # Jest also runs anything in __tests__, where helpers live too
             return self.runner != "vitest" and bool(self._BESIDE.search(path)) and bool(re.search(r"^[ \t]*(?:it|test|describe)\b", self.text(path), re.M))
-        # A Playwright or Cypress spec has the same name but needs a browser and a server.
-        return not re.search(r"@playwright/test|\bcy\.visit\(", self.text(path))
+        # A Playwright or Cypress spec has the same name but needs a browser and a server. Node runs
+        # the tests of its own runner.
+        return not re.search(r"@playwright/test|\bcy\.visit\(|\b(?:from|require\()\s*[\"']node:test[\"']", self.text(path))
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         start = {"vitest": ["npx", "vitest", "run"], "react-scripts": ["npx", "react-scripts", "test", "--watchAll=false"]}.get(
