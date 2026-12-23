@@ -165,6 +165,15 @@ def _node(lines: List[Tuple[int, str, str]], at: int, least: int) -> Tuple[Any, 
             items.append(value)
             at = _next(lines, at)
         return items, at
+    if not _KEY.match(_uncommented(bare)):  # a value of its own line, or several: `needs:`, and `[a, b]` below it
+        whole: List[str] = []
+        while at < len(lines) and (lines[at][0] >= indent or not lines[at][1]):
+            if lines[at][1] and not lines[at][1].startswith("#"):
+                if lines[at][0] == indent and _KEY.match(_uncommented(lines[at][1])) and bare[0] not in "[{":
+                    raise _Unread
+                whole.append(_uncommented(lines[at][1]))
+            at += 1
+        return " ".join(whole), at
     found: Dict[str, Any] = {}
     while at < len(lines) and lines[at][0] == indent:
         match = _KEY.match(_uncommented(lines[at][1]))

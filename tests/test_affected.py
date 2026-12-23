@@ -795,6 +795,16 @@ class Running(Case):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue((root / "ran").exists())
 
+    def test_unittest_files_in_a_folder_that_starts_with_a_dot(self):
+        """No module's name can say where they are."""
+        ran = "import unittest\nclass T(unittest.TestCase):\n    def test(self): open('ran-{0}', 'w').close()\n"
+        root = self.repo({"setup.py": "", ".github/scripts/helper.py": "", ".github/scripts/test_a.py": "import helper\n" + ran.format("a"), "tests/test_b.py": ran.format("b")})
+        for path in (".github/scripts/test_a.py", "tests/test_b.py"):
+            self.edit(root, path, "'w').close()", "'w').close()\n    edited = 1")
+        done = self.run_it(root)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(sorted(p.name for p in root.glob("ran-*")), ["ran-a", "ran-b"])
+
     def test_tests_it_cannot_run_are_not_a_pass(self):
         root = self.repo({"App.xcodeproj/project.pbxproj": "", "App/A.swift": "class A {}\n",
                           "AppTests/ATests.swift": "import XCTest\nclass ATests: XCTestCase { let a = A() }\n"})

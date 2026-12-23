@@ -573,6 +573,7 @@ skyhook affected --run --tested 1a2b3c4       # leave out what already passed on
 skyhook affected --run --through "nice -n 10"     # put a command in front of each one
 skyhook affected --run --tool gradle         # one build tool's part, for a CI job that has only that
 skyhook affected --tool android              # the Android tests that need a device, for a job that has one
+skyhook affected --tool playwright           # the Playwright specs, for a job that has a browser
 ```
 
 The change is your working tree, committed or not, against the merge base. A test file is picked when it
@@ -604,6 +605,13 @@ For an Xcode project it lists the tests and leaves the commands to you, and `--r
 leaves something out. In the JSON, each test's `only` is what `xcodebuild -only-testing:` takes:
 `["ShopTests/CartTests"]`. Android tests that need a device are listed, or run on the connected one, only
 with `--tool android`.
+
+Playwright specs are listed, or run, only with `--tool playwright`. No call leads from a spec to a page, so
+they are picked by the addresses in them. In a Next.js app such an address is a page with the layouts around
+it, and all that these import, name by name: a spec runs when what changed is in there, or in the spec and
+its helpers. What is behind every page (`proxy.ts`, `next.config`, the Playwright configuration and the
+servers that it starts) runs them all. So does any changed code when the repository has specs and no Next.js
+pages. A page that a spec only comes to by a click, and never names, isn't seen.
 
 A JUnit class with a tag that the Gradle build's own test task excludes, such as a slow suite with a task of
 its own, is listed with that `tag` and is no part of the commands. The job that has that suite can take its
