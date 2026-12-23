@@ -228,7 +228,7 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
                         pattern = project.importing(supplied)
                         using += [(found.group().split()[-1], place, project.text(place)[:found.end()].count("\n") + 1)
                                   for place in project.files if project.is_source(place) and place not in tests for found in [pattern.search(project.text(place))] if found]
-            _reaching(store, root, starts + [("", place, [number], f", which uses {name}") for name, place, number in using if place not in tests], tests, picks)
+            _reaching(store, root, starts + [("", place, [number], f", which uses {name}") for name, place, number in using if place not in tests], tests, picks, texts)
         _naming_or_scanning(root, texts, changes, projects, picks, all(_is_doc(p) or _LOOKS.search(p) for p in seen))
         for name, place, _ in using:
             if place in tests:
@@ -552,7 +552,7 @@ def _users(root: Path, store: Any, texts: Mapping[str, Tuple[str, str]], changes
     return out
 
 
-def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], picks: Picks, screens: bool = True) -> None:
+def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], picks: Picks, texts: Optional[Mapping[str, Tuple[str, str]]] = None) -> None:
     """Test files that call into a changed symbol, directly or through up to three other files."""
     from .route import _CONTAINERS
 
@@ -612,13 +612,13 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
         frontier = further
     for test, call, handler in _requests(store, root, tests, label, types):
         picks.add(test, f"requests {call}, which {'is' if handler in first else 'reaches'} {label[handler]}", causes[handler])
-    if screens:
-        found = _on_screen(store, root, tests, away, causes)
-        for test, line, shown, id in found:
+    if texts:
+        found = _on_screen(store, root, tests, away, causes, texts)
+        for test, _, shown, cause in found:
             if test in tests:
-                picks.add(test, f"looks on the screen for {shown}, which {'is in' if id in first else 'shows'} {label[id]}", causes[id])
+                picks.add(test, f"looks on the screen for {shown}, which {PurePosixPath(cause).name or 'a changed file'} leads to", [cause])
         # A helper of the UI tests looks for it on their behalf.
-        _reaching(store, root, [(cause, test, [line], f", which looks on the screen for {shown}") for test, line, shown, id in found for cause in causes[id]], tests, picks, False)
+        _reaching(store, root, [(cause, test, [line], f", which looks on the screen for {shown}") for test, line, shown, cause in found], tests, picks)
 
 
 def _views(store: Any, rows: Mapping[int, Mapping[str, Any]]) -> List[Tuple[int, int]]:
@@ -648,9 +648,18 @@ def _quoted(line: str) -> Iterable[Tuple[str, bool]]:
             yield start, True
 
 
-def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int], causes: Mapping[int, Set[str]]) -> List[Tuple[str, int, str, int]]:
-    """``(file, line, the string, the symbol that shows it)`` for what the UI tests look for in the
-    nearest screens these symbols lead to. Nothing in such a test calls the app."""
+def _wording(path: str, text: str) -> Set[str]:
+    """What a file of the app may put on the screen, or be started with."""
+    if path.endswith(".xml"):
+        return {t.strip() for t in re.findall(r">([^<>]{4,})<", text)}
+    return {t for line in text.splitlines() if not edits.is_comment(path, line) for t, partial in _quoted(line) if not partial} if path.endswith((".swift", ".kt", ".java", ".strings", ".xcstrings")) else set()
+
+
+def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int], causes: Mapping[int, Set[str]],
+               texts: Mapping[str, Tuple[str, str]]) -> List[Tuple[str, int, str, str]]:
+    """``(file, line, the string, the changed file)`` for what the UI tests look for in the nearest
+    screens these symbols lead to, for words the change took away or brought, and for what a test
+    starts the app with to get there. Nothing in such a test calls the app."""
     listed = _git(root, "grep", "-l", "--untracked", "-E", r"XCUI(Application|Element)|createAndroidComposeRule<|ActivityScenario|UiDevice", "--", "*.swift", "*.kt", "*.java", check=False)
     driving = {path for path in listed.split("\n") if path and (path in tests or re.search(r"(?i)test", path))}
     if not driving:
@@ -661,7 +670,16 @@ def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int],
             if not edits.is_comment(path, line):
                 for text, _ in _quoted(line):
                     looked.setdefault(text, []).append((path, number))
+    out: Set[Tuple[str, int, str, str]] = set()
+    for path, (before, after) in texts.items():
+        if path not in tests and path not in driving and before and after:
+            out.update((*place, text, path) for text in _wording(path, before) ^ _wording(path, after) for place in looked.get(text, ()))
+    # An argument that most of them start the app with tells nothing.
+    given = {text for text, places in looked.items() if text.startswith("-") and len({p for p, _ in places}) <= max(4, len(driving) // 4)}
     starts = sorted(looked)
+    makers = _makers(store, away, causes)
+    away = {**{maker: _FILES_AWAY for maker in makers}, **away}
+    causes = {**makers, **causes}
     shown: Dict[int, Set[Tuple[str, str]]] = {}  # symbol -> (what it shows, what a test looks for)
     lines: Dict[str, List[str]] = {}
     for id, row in store.symbol_rows(away).items():
@@ -680,7 +698,7 @@ def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int],
                             break
                         shown.setdefault(id, set()).add((text, full))
     if not shown:
-        return []
+        return sorted(out)
     everywhere: Dict[str, Set[str]] = {}
     words = sorted({text for pairs in shown.values() for text, _ in pairs})
     for i in range(0, len(words), 200):
@@ -691,10 +709,24 @@ def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int],
     nearest: Dict[str, int] = {}
     for id in shown:
         shown[id] = {pair for pair in shown[id] if len(everywhere.get(pair[0], ())) <= _SCREENS}
-        for cause in causes[id] if shown[id] else ():
+        for cause in causes[id] if any(not full.startswith("-") for _, full in shown[id]) else ():
             nearest[cause] = min(nearest.get(cause, away[id]), away[id])
-    return sorted({(path, number, full, id) for id, pairs in shown.items() if any(nearest.get(cause) == away[id] for cause in causes[id])
-                   for _, full in pairs for path, number in looked[full]})
+    for id, pairs in shown.items():
+        for _, full in pairs:
+            out.update((*place, full, cause) for cause in causes[id] if (full in given if full.startswith("-") else nearest.get(cause) == away[id]) for place in looked[full])
+    return sorted(out)
+
+
+def _makers(store: Any, away: Mapping[int, int], causes: Mapping[int, Set[str]]) -> Dict[int, Set[str]]:
+    """Whatever makes the types that changed code is in, each with the changed files."""
+    out: Dict[int, Set[str]] = {}
+    for id, row in store.symbol_rows([id for id, hops in away.items() if hops == 0]).items():
+        name = (row["scope"] or "").rpartition(".")[2]
+        types = [r[0] for r in store.conn.execute("SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = ? AND s.name = ?", (row["path"], name))] if name else []
+        for edge in store.callers_of_ids(types) if types else ():
+            if edge["callerId"] and edge.get("kind") == "call" and edge["callerId"] not in away:
+                out.setdefault(edge["callerId"], set()).update(causes[id])
+    return out
 
 
 #: A request that a Phoenix test makes of its own app.
@@ -865,10 +897,13 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
     packages: Dict[str, Set[str]] = {}  # Python modules in a package, never imported by their bare name
     names: Dict[str, Set[str]] = {}
     tests = {test for project in projects for test in project.tests}
+    extended = _declared(root, {name for path in changes if path.endswith(".swift") for name in _EXTENDS.findall("\n".join(texts[path]))})
     for path in changes:
         name = PurePosixPath(path).name
         if not CODE.search(path):
             names.setdefault(name, set()).add(path)
+            for script in _scripts_running(root, path):
+                names.setdefault(PurePosixPath(script).name, set()).add(path)
             if _telling(path):
                 names.setdefault(PurePosixPath(path).stem, set()).add(path)
             continue
@@ -878,7 +913,7 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
             found = _MODULES.findall(text)
         elif re.search(r"\.(?:kt|java|groovy|scala|swift)$", path):
             stem = name.partition(".")[0]
-            found = [*_TYPES.findall(text), stem]
+            found = [*_TYPES.findall(text), stem, *(extended & set(_EXTENDS.findall(text)) if path.endswith(".swift") else ())]
             package = re.search(r"^\s*package\s+([\w.]+)", text, re.M) if not path.endswith(".swift") else None
             outer = _outer(path, text)
             within.update({(each, path): (package.group(1) if package else "", outer.get(each, "")) for each in found})
@@ -913,6 +948,31 @@ def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], change
                         picks.add(test, "it names " + match.group("name"), causes)
             if _SCANS.search(text) and (not only_docs or re.search(r"\.mdx?\b|\bdocs\b", text)):
                 picks.add(test, "it reads the source tree")
+
+
+_EXTENDS = re.compile(r"^[ \t]*(?:@?[a-z]+(?:\([^)\n]*\))?[ \t]+)*extension[ \t]+([A-Z]\w+)", re.M)
+
+
+def _declared(root: Path, names: Set[str]) -> Set[str]:
+    """Those of these types that the repository declares, and not a library."""
+    if not names:
+        return set()
+    shown = _git(root, "grep", "-h", "-o", "--untracked", "-E", rf"(class|struct|enum|actor) ({'|'.join(sorted(names))})[^A-Za-z0-9_]", "--", "*.swift", check=False)
+    return {re.sub(r"\W+$", "", line).rpartition(" ")[2] for line in shown.split("\n") if line}
+
+
+def _scripts_running(root: Path, path: str) -> List[str]:
+    """The shell scripts that run this one, themselves or through another."""
+    found: List[str] = []
+    waiting = [path] if path.endswith((".sh", ".bash")) else []
+    while waiting and len(found) < 50:
+        name = PurePosixPath(waiting.pop()).name
+        shown = _git(root, "grep", "-l", "-I", "--untracked", "-F", "-e", name, "--", "*.sh", "*.bash", check=False)
+        users = [u for u in shown.split("\n") if u and u != path and u not in found and PurePosixPath(u).name != name
+                 and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", "\n".join(edits.plain(u, Project("", (), root).text(u))))]
+        found += users
+        waiting += users
+    return found
 
 
 def _outer(path: str, text: str) -> Dict[str, str]:

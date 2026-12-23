@@ -1004,3 +1004,42 @@ class Stems(Edits):
         self.assertEqual(self.scope(root), {"StoriesTests.swift"})
         self.write(root, {"Shop/Scenes/slow-checkout.json": "{}\n", "Shop/Scenes/fast-checkout.json": "[]\n"})
         self.assertEqual(self.scope(root), {"FastTests.swift"})
+
+
+class Missed(Edits):
+    """Links that past merges showed to be missing."""
+
+    def test_a_type_is_changed_by_its_extension(self):
+        store = "import Foundation\n\n{0} {{\n    func {1}() -> Int {{ 1 }}\n}}\n"
+        test = "import XCTest\nfinal class {0}: XCTestCase {{\n    func testIt() {{ _ = {1} }}\n}}\n"
+        root = self.repo({**XCODE, "Shop/Store.swift": store.format("final class StoreImpl", "load"), "Shop/Store+Add.swift": store.format("extension StoreImpl", "add"),
+                          "Shop/StoreProtocol.swift": "protocol Store {\n    func add() -> Int\n}\n", "ShopTests/MockStore.swift": store.format("final class MockStore: Store", "add"),
+                          "Shop/String+Trim.swift": store.format("extension String", "trimmed"),
+                          "ShopTests/StoreTests.swift": test.format("StoreTests", "StoreImpl().add()"), "ShopTests/WordTests.swift": test.format("WordTests", 'String("a")')})
+        self.edit(root, "Shop/Store+Add.swift", "{ 1 }", "{ 2 }")
+        self.assertEqual(self.scope(root), {"StoreTests.swift"})
+        self.edit(root, "Shop/String+Trim.swift", "{ 1 }", "{ 2 }")
+        self.assertNotEqual(self.scope(root), {"StoreTests.swift", "WordTests.swift"}, "a library's type")
+
+    def test_text_on_the_screen_that_a_test_still_looks_for(self):
+        views = {f"Shop/V{n}.swift": Screens.VIEW.format(f"V{n}", 'Text("Beta agreement")') for n in range(5)}
+        root = self.repo({**Screens.APP, **views, "ShopUITests/TermsUITests.swift": Screens.TEST.format("TermsUITests", 'XCTAssert(app.staticTexts["Beta agreement"].exists)')})
+        for path in views:
+            self.edit(root, path, "Beta agreement", "Early agreement")
+        self.assertEqual(self.scope(root), {"TermsUITests.swift"})
+
+    def test_what_a_ui_test_starts_the_app_with(self):
+        stub = "struct StubPrices {\n    func price() -> String {\n        return \"4.99\"\n    }\n}\n"
+        start = "enum Harness {\n    static func prices() -> StubPrices? {\n        let on = ProcessInfo.processInfo.arguments.contains(\"--ui-prices\")\n        return on ? StubPrices() : nil\n    }\n}\n"
+        root = self.repo({**Screens.APP, "Shop/StubPrices.swift": stub, "Shop/Harness.swift": start,
+                          "Shop/PriceView.swift": Screens.VIEW.format("PriceView", 'Text(StubPrices().price()).accessibilityIdentifier("home.title")'),
+                          "ShopUITests/PriceUITests.swift": Screens.TEST.format("PriceUITests", 'app.launchArguments = ["--ui-prices"]')})
+        self.edit(root, "Shop/StubPrices.swift", "4.99", "5.99")
+        self.assertEqual(self.scope(root), {"PriceUITests.swift", "HomeUITests.swift"})
+
+    def test_a_script_that_a_script_s_test_runs(self):
+        root = self.repo({**PYTHON, "ci/plan.sh": "echo 1\n", "ci/tests/check_plan.sh": 'bash "$here/../plan.sh"\n', "ci/tests/other_test.sh": "echo\n",
+                          "tests/test_scripts.py": 'import subprocess\n\ndef test_it():\n    subprocess.run(["bash", "ci/tests/check_plan.sh"])\n'})
+        self.edit(root, "ci/plan.sh", "1", "2")
+        report = self.report(root)
+        self.assertEqual((self.scope(root), report["unknown"]), ({"test_scripts.py"}, []))
