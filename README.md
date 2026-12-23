@@ -578,7 +578,8 @@ skyhook affected --tool android              # the Android tests that need a dev
 The change is your working tree, committed or not, against the merge base. A test file is picked when it
 calls into a changed function (through up to three other files), names a changed file or a type declared in
 one, walks the source tree the way an architecture check does, or was edited itself. A changed data file
-counts as the code that reads it, and a changed type as whatever makes one.
+counts as the code that reads it, and a changed type as whatever makes one. A UI test, which calls nothing
+in the app, is picked by the text and identifiers it looks for on the nearest screens that show the change.
 
 What changed in a file decides, not the file's name. A comment or a reformatted line needs no test. Neither
 does a new release number, an edit to a CI job that runs no tests, or a newer `actions/checkout`: the build
@@ -590,8 +591,8 @@ the picked tests compiles anyway. That covers an app module without tests, and t
 or a browser: they are compiled, not run. TypeScript gets a type check, and a bundle only when its
 configuration or dependencies changed.
 
-It does more when it can't tell: a module's tests when nothing changed in it led to one, or when no code
-gives the path of a data file that changed in it, those of a module and its users when its build changed,
+It does more when it can't tell: the nearest tests for changed code that no test reaches, a module's tests
+when no code gives the path of a data file that changed in it, those of a module and its users when its build changed,
 and the whole project for a lockfile, a shared build script, or another way for CI to run the tests. Changed
 code that no picked test stands for is listed under "No test was found for".
 
@@ -638,9 +639,9 @@ A job that runs the tests itself, on a simulator or in shards, asks for the plan
         with:
           run: "false"
       - if: steps.affected.outputs.needed == 'true'
-        run: ./run-tests "$PLAN"
+        run: ./run-tests "$PLAN_FILE"
         env:
-          PLAN: ${{ steps.affected.outputs.plan }}   # the JSON of `skyhook affected --json`
+          PLAN_FILE: ${{ steps.affected.outputs.file }}   # the JSON of `skyhook affected --json`
       - uses: TracqiTechnology/Skyhook/affected/passed@v0
         with:
           record: ${{ steps.affected.outputs.record }}
