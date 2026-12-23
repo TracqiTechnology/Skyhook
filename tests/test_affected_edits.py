@@ -1288,10 +1288,13 @@ class OtherLanguages(Edits):
         self.assertEqual(set(self.picked(root)), {"test_report"})
 
     def test_a_type_of_another_language(self):
-        root = self.repo({**GRADLE, "phone/Money.swift": "struct Money {\n    func rounded() -> Int { 1 }\n}\n",
-                          "phone/tests/MoneyTests.swift": "import XCTest\nfinal class MoneyTests: XCTestCase {\n    func testRounded() { XCTAssertEqual(Money().rounded(), 1) }\n}\n"})
-        self.edit(root, "phone/Money.swift", "{ 1 }", "{ 2 }")
-        self.assertNotIn("gradle", {p["tool"] for p in self.report(root)["projects"]})
+        test = "package shop\n\nimport org.junit.Test\n\nclass {0}Test {{\n    @Test\n    fun shows() {{\n        {1}\n    }}\n}}\n"
+        root = self.repo({**GRADLE, "server/lib/basket.ex": "defmodule Shop.Basket do\n  def rounded, do: 1\nend\n", "core/src/test/kotlin/shop/LabelTest.kt": test.format("Label", 'check("Basket")')})
+        self.edit(root, "server/lib/basket.ex", "do: 1", "do: 2")
+        self.edit(root, "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2")
+        found = self.picked(root)
+        self.assertIn("BillTest", found)
+        self.assertNotIn("LabelTest", found)
 
 
 class ManyWords(Edits):
