@@ -605,7 +605,7 @@ def _defined(path: str, text: str) -> Tuple[Set[Tuple[str, str]], Set[str]]:
     is in ``""``. And the names that only it can use."""
     found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"))
     constants = [("private" in how, name) for how, name in _CONSTANT.findall(text)]
-    return ({(d.scope or "", d.name) for d in found.defs if not d.private} | {("", name) for private, name in constants if not private},
+    return ({("" if d.added else d.scope or "", d.name) for d in found.defs if not d.private} | {("", name) for private, name in constants if not private},
             {d.name for d in found.defs if d.private} | {name for private, name in constants if private})
 
 
@@ -1208,7 +1208,7 @@ def _scripts_running(root: Path, path: str) -> List[str]:
 def _outer(path: str, text: str) -> Dict[str, str]:
     """The types a file declares only inside another one, with that one's name."""
     found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"))
-    top = {d.name for d in found.defs if not d.scope}
+    top = {d.name for d in found.defs if not d.scope or d.added}
     return {d.name: d.scope for d in found.defs if d.scope and d.name not in top and d.scope != d.name}
 
 

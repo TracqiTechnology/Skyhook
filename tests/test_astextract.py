@@ -117,6 +117,17 @@ class KotlinTheGrammarRejectsTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 3)
 
 
+class LongChainTests(unittest.TestCase):
+    @unittest.skipUnless(_has("Python"), "python grammar not installed")
+    def test_a_long_chain_of_calls_takes_no_longer_than_its_length(self):
+        def seconds(count):
+            source = ("x = b" + ".a(1)" * count + "\n").encode()
+            began = time.perf_counter()
+            self.assertEqual(len([c for c in extract_file("a.py", "Python", source).calls if c.kind == "call"]), count)
+            return time.perf_counter() - began
+        self.assertLess(seconds(1000), 2)
+
+
 class ValueTests(unittest.TestCase):
     """A function passed on without a call is an edge; a variable passed on is none."""
 
@@ -300,10 +311,10 @@ class AstExtractKotlinEnrichmentTests(unittest.TestCase):
         fa = extract_file("C.kt", "Kotlin", src)
         self.assertIn("initializeProtocol", {c.callee_name for c in fa.calls})
 
-    def test_lambda_chain_receiver_normalizes_to_none(self):
+    def test_a_lambda_chain_is_a_receiver_without_a_name(self):
         fa = extract_file("Car.kt", "Kotlin", self.SRC)
         sum_call = next(c for c in fa.calls if c.callee_name == "sum")
-        self.assertIsNone(sum_call.qualifier)  # `listOf(1).map {...}` is unusable
+        self.assertEqual(sum_call.qualifier, "")  # `listOf(1).map {...}`: not None, which is a call on nothing
 
     def test_unnamed_companion_member_scopes_to_class(self):
         fa = extract_file("Car.kt", "Kotlin", self.SRC)
