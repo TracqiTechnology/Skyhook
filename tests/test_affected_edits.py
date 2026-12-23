@@ -1,8 +1,12 @@
 """`skyhook affected` on a setup file: what changed in it decides, not its name."""
+import io
 import json
 import textwrap
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
 
 from skyhook import edits
+from skyhook.cli import main
 from tests.test_affected import GRADLE, WEB, Case, git
 
 #: Without the test that reads the source tree, which any change runs.
@@ -1202,9 +1206,160 @@ class Tagged(Edits):
         self.assertEqual(project["test_commands"], [])
         self.assertIn(":core:testClasses", project["build_commands"][0])
 
+    def test_a_file_of_several_classes(self):
+        more = "\n@Tag(\"{0}\")\nclass MoreTest {{\n    @Test\n    fun more() {{\n        Money().rounded()\n    }}\n}}\n"
+        project, _ = self.plan(replay=self.REPLAY + more.format("replay"))
+        self.assertEqual([t.get("tag") for t in project["tests"] if t["path"].endswith("/ReplayTest.kt")], ["replay"])
+        project, _ = self.plan(replay=self.REPLAY + more.format("quick"))  # the test task has one of them
+        self.assertIn("shop.MoreTest", project["test_commands"][0])
+
     def test_a_tag_that_the_build_runs_is_no_reason(self):
         project, _ = self.plan(self.BUILD.replace('"replay", "paid"', '"paid"'))
         self.assertIn("shop.ReplayTest", project["test_commands"][0])
         # Only some of the class: the build picks among its tests.
         project, _ = self.plan(replay=self.REPLAY.replace('@Tag("replay")\nclass', "class").replace("    @Test", '    @Test @Tag("replay")'))
         self.assertIn("shop.ReplayTest", project["test_commands"][0])
+
+
+class InheritedTags(Edits):
+    def test_a_tag_comes_with_the_base_class(self):
+        base = "package shop\n\nimport org.junit.jupiter.api.Tag\n\n@Tag(\"replay\")\nabstract class ReplayBase {\n    val money = Money()\n}\n"
+        middle = "package shop\n\nabstract class SlowReplayBase : ReplayBase()\n"
+        test = "package shop\n\nimport org.junit.jupiter.api.Test\n\nclass {0}Test : {1}() {{\n    @Test\n    fun replays() {{\n        Money().rounded()\n    }}\n}}\n"
+        root = self.repo({**GRADLE, "core/build.gradle.kts": Tagged.BUILD, "core/src/test/kotlin/shop/ReplayBase.kt": base, "core/src/test/kotlin/shop/SlowReplayBase.kt": middle,
+                          "core/src/test/kotlin/shop/NearTest.kt": test.format("Near", "ReplayBase"), "core/src/test/kotlin/shop/FarTest.kt": test.format("Far", "SlowReplayBase")})
+        self.edit(root, "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2")
+        [project] = self.report(root)["projects"]
+        self.assertEqual({t["path"].rpartition("/")[2]: t.get("tag") for t in project["tests"]}, {"BillTest.kt": None, "NearTest.kt": "replay", "FarTest.kt": "replay"})
+
+
+class Views(Edits):
+    def test_whatever_makes_a_modifier_reaches_what_its_body_calls(self):
+        root = self.repo({**XCODE, "Shop/Badge.swift": "import SwiftUI\n\nstruct Badge: ViewModifier {\n    let cart: Cart\n    func body(content: Content) -> some View {\n        content.badge(cart.total())\n    }\n}\n",
+                          "Shop/Host.swift": "import SwiftUI\n\nfinal class Host {\n    func present() -> any View {\n        Text(\"x\").modifier(Badge(cart: Cart()))\n    }\n}\n",
+                          "ShopTests/HostTests.swift": "import XCTest\nfinal class HostTests: XCTestCase {\n    func testHost() { _ = Host().present() }\n}\n"})
+        self.edit(root, "Shop/Cart.swift", "{ 1 }", "{ 2 }")
+        self.assertEqual(self.picked(root).get("HostTests"), "reaches total")
+
+
+class Sites(Edits):
+    def test_one_file_that_reads_changed_data_in_many_places(self):
+        """What reads it is each of those lines, not the whole file for each of them."""
+        reads = "".join(f"    fun row{n}(): String {{\n        return load(\"prices.json\")\n    }}\n" for n in range(40))
+        root = self.repo({**GRADLE, "core/src/main/resources/prices.json": "{}\n",
+                          "core/src/main/kotlin/shop/Rows.kt": "package shop\n\nclass Rows {\n" + reads + "    fun other(): Int {\n        return 3\n    }\n}\n",
+                          "core/src/test/kotlin/shop/RowTest.kt": "package shop\n\nimport org.junit.Test\n\nclass RowTest {\n    @Test\n    fun row() {\n        rows().row7()\n    }\n}\n",
+                          "core/src/test/kotlin/shop/OtherTest.kt": "package shop\n\nimport org.junit.Test\n\nclass OtherTest {\n    @Test\n    fun other() {\n        rows().other()\n    }\n}\n"})
+        tested = git(root, "rev-parse", "HEAD").strip()
+        (root / "core/src/main/resources/prices.json").write_text('{"a": 1}\n')
+        [project] = self.report(root, "--tested", tested)["projects"]
+        found = {t["path"].rpartition("/")[2] for t in project["tests"]}
+        self.assertIn("RowTest.kt", found)
+        self.assertNotIn("OtherTest.kt", found)
+
+
+class SymbolsAt(unittest.TestCase):
+    def test_a_range_finds_what_each_of_its_lines_does(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from skyhook.graphstore import GraphStore
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "a.py").write_text("import os\n\n\nclass A:\n    x = 1\n\n    def one(self):\n        def inner():\n            return 1\n        return inner\n\n    def two(self):\n        return 2\n\n\ndef three():\n    return 3\n")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                main(["graph", "build", "--repo", str(root)])
+            store = GraphStore(str(root / ".skyhook" / "graph.db"), read_only=True)
+            for outermost in (False, True):
+                one_by_one = {s["name"] for n in range(1, 18) for s in store.symbols_at("a.py", [n], callable_first=outermost)}
+                self.assertEqual({s["name"] for s in store.symbols_at("a.py", range(1, 18), callable_first=outermost)}, one_by_one)
+                self.assertEqual({s["name"] for s in store.symbols_at("a.py", [17, 9, 13], callable_first=outermost)}, {"three", "two", "one" if outermost else "inner"})
+            self.assertEqual(store.symbols_at("a.py", []), [])
+
+
+class OtherLanguages(Edits):
+    def test_a_name_that_a_script_lost_is_not_the_apps(self):
+        root = self.repo({**XCODE, "Shop/Host.swift": "final class Host {\n    func present(api: Api) -> Int {\n        api.runs + 1\n    }\n}\n",
+                          "ShopTests/HostTests.swift": "import XCTest\nfinal class HostTests: XCTestCase {\n    func testHost() { _ = Host().present(api: Api()) }\n}\n",
+                          "tools/check.py": "def runs(a):\n    return a\n\n\ndef other():\n    return 1\n",
+                          "tools/report.py": "import check\n\n\ndef report(value):\n    return value.runs\n",
+                          "tools/test_report.py": "from report import report\n\n\ndef test_report():\n    assert report\n"})
+        self.edit(root, "tools/check.py", "def runs(a):\n    return a\n\n\n", "")
+        self.assertEqual(set(self.picked(root)), {"test_report"})
+
+    def test_a_type_of_another_language(self):
+        test = "package shop\n\nimport org.junit.Test\n\nclass {0}Test {{\n    @Test\n    fun shows() {{\n        {1}\n    }}\n}}\n"
+        root = self.repo({**GRADLE, "server/lib/basket.ex": "defmodule Shop.Basket do\n  def rounded, do: 1\nend\n", "core/src/test/kotlin/shop/LabelTest.kt": test.format("Label", 'check("Basket")')})
+        self.edit(root, "server/lib/basket.ex", "do: 1", "do: 2")
+        self.edit(root, "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2")
+        found = self.picked(root)
+        self.assertIn("BillTest", found)
+        self.assertNotIn("LabelTest", found)
+
+
+class ManyWords(Edits):
+    """`git grep` is slow with many names, so those are looked for in another way. It has to find the same."""
+
+    CODE = {
+        "a/Cart.kt": "class CartItemEntity(val id: Int)\n// FROM cart_item\n", "a/Query.kt": "val q = \"select id FROM Cart_Item where id = 1\"\n", "a/Orm.kt": '@Table(name = "cart_item")\nclass X\n',
+        "a/Not.kt": "class CartItemEntities\nval cart_item = 1\nval r = \"from cart_items\"\n", "a/Reads.kt": 'val a = load("data/price-list.json")\nval b = load("price-list")\nval c = load("my-price-list.json")\n',
+        "a/notes.txt": "FROM cart_item price-list.json\n",
+    }
+
+    def test_the_tables_of_a_migration(self):
+        from skyhook import affected
+        root = self.repo(self.CODE)
+        found = []
+        for more in (0, 40):
+            touched = {"cart_item", *(f"table_{n}" for n in range(more))}
+            found.append(sorted(affected._sites(root, affected._table_words(touched), affected._using_tables(touched))))
+        self.assertEqual(found[0], [("a/Cart.kt", [1], ", which uses CartItemEntity"), ("a/Orm.kt", [1], ", which uses cart_item"), ("a/Query.kt", [1], ", which uses Cart_Item")])
+        self.assertEqual(found[1], found[0])
+
+    def test_the_names_of_data_files(self):
+        from skyhook import affected
+        found = []
+        for more in (0, 40):
+            root = self.repo(self.CODE)
+            changes = {path: [1] for path in ("a/data/price-list.json", *(f"a/data/number-{n}.json" for n in range(more)))}
+            found.append([start for start in affected._starts(root, changes, dict.fromkeys(changes, ("", "{}")), set(), set()) if start[1] not in changes])
+        self.assertEqual([(s[1], s[2], s[3]) for s in found[0]], [("a/Reads.kt", [1], ", which reads price-list.json"), ("a/Reads.kt", [2], ", which reads price-list")])
+        self.assertEqual(found[1], found[0])
+
+
+class ItsOwnFolders(unittest.TestCase):
+    """A test that lists only folders it made does not read the source tree."""
+
+    def walks(self, text):
+        from skyhook.affected import _goes_through
+        return _goes_through(textwrap.dedent(text), ["shop/cart.py"])
+
+    def test_a_junit_rule(self):
+        rule = "class CacheTest {\n    @get:Rule val folder = TemporaryFolder()\n    @Test fun writes() {\n        assertTrue(File(%s, \"map\").listFiles().isEmpty())\n    }\n}\n"
+        self.assertFalse(self.walks(rule % "folder.root"))
+        self.assertTrue(self.walks(rule % "projectDir"))
+
+    def test_a_pytest_fixture(self):
+        test = """
+            @pytest.fixture
+            def fake_repo(tmp_path):
+                return tmp_path, {}
+
+
+            def test_run(%s):
+                repo, env = %s
+                evidence = repo / "evidence"
+                assert list(evidence.iterdir())
+        """
+        self.assertFalse(self.walks(test % ("fake_repo", "fake_repo")))
+        self.assertTrue(self.walks(test % ("", "ROOT, {}")))
+
+    def test_a_with_block_and_two_names_at_once(self):
+        test = """
+            def test_run():
+                with tempfile.TemporaryDirectory() as t:
+                    out_f, out_p = %s / "f", %s / "p"
+                    assert not any(out_f.iterdir())
+        """
+        self.assertFalse(self.walks(test % ("Path(t)", "Path(t)")))
+        self.assertTrue(self.walks(test % ("HERE", "HERE")))
