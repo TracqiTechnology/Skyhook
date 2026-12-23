@@ -9,7 +9,8 @@ setup() {
   FAKE_GH=$(mktemp -d)
   BIN=$(mktemp -d)
   ln -s "$ROOT/tests/action/fake-gh" "$BIN/gh"
-  export FAKE_GH PATH="$BIN:$PATH" GH_TOKEN=fake REPO=acme/app
+  JQ=$(command -v jq) # `gh` has its own, whatever a test puts first on the PATH
+  export JQ FAKE_GH PATH="$BIN:$PATH" GH_TOKEN=fake REPO=acme/app
   : > "$FAKE_GH/calls"
 }
 

@@ -61,17 +61,17 @@ echo "record=$name"
 [ "${RUN_ATTEMPT:-1}" = 1 ] || none "This is a second attempt"
 
 # Only a run of this repository's own code counts, not a fork's.
-id=$(gh api "repos/$REPO/actions/artifacts?name=$name&per_page=100" --jq '
+run=$(gh api "repos/$REPO/actions/artifacts?name=$name&per_page=100" --jq '
   [.artifacts[] | select((.expired | not) and .workflow_run.id != '"$RUN_ID"' and .workflow_run.head_repository_id == .workflow_run.repository_id)]
-  | max_by(.created_at) | .id // ""' 2>/dev/null) || none "Could not list the earlier runs"
-[[ "$id" =~ ^[0-9]+$ ]] || none "No earlier run of pull request $pr passed here"
+  | max_by(.created_at) | .workflow_run.id // ""' 2>/dev/null | tr -d '\r') || none "Could not list the earlier runs"
+[[ "$run" =~ ^[0-9]+$ ]] || none "No earlier run of pull request $pr passed here"
 
 folder=$(mktemp -d)
 trap 'rm -rf "$folder"' EXIT
-{ gh api "repos/$REPO/actions/artifacts/$id/zip" > "$folder/record.zip" &&
-  unzip -p "$folder/record.zip" tested-tree.json > "$folder/record.json"; } 2>/dev/null ||
+# `gh` unpacks it itself: Git Bash, on Windows, has no unzip.
+gh run download "$run" -R "$REPO" -n "$name" -D "$folder" 2>/dev/null ||
   none "Could not read the record of the earlier run"
-read -r sha tree base <<<"$(jq -r '[.sha, .tree, .base] | map(. // "-") | join(" ")' "$folder/record.json" 2>/dev/null)"
+read -r sha tree base <<<"$(jq -r '[.sha, .tree, .base] | map(. // "-") | join(" ")' "$folder/tested-tree.json" 2>/dev/null | tr -d '\r')"
 [[ "$sha $tree $base" =~ ^[0-9a-f]{40}\ [0-9a-f]{40}\ [0-9a-f]{40}$ ]] || none "The record of the earlier run is incomplete"
 
 # A shallow checkout has neither the base nor the commit where the change left it.
