@@ -1,0 +1,37 @@
+name: Affected tests passed
+description: >-
+  Says that the tests of a plan have passed, so that later runs of the pull request leave them out.
+  For a job that asks `affected` for the plan alone (`run: false`) and runs the tests itself. Use it
+  after them, in that job or in one that needs all the jobs they ran in.
+inputs:
+  record:
+    description: "The `record` output of the `affected` step that made the plan. Nothing happens when it is empty."
+    required: true
+  token:
+    description: "Token with `contents: read`, for a job without a checkout."
+    required: false
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - id: record
+      if: inputs.record != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        RECORD: ${{ inputs.record }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        EVENT: ${{ github.event_name }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: bash "$GITHUB_ACTION_PATH/record.sh" >> "$GITHUB_OUTPUT"
+    - if: steps.record.outputs.file != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.record.outputs.name }}
+        path: ${{ steps.record.outputs.file }}
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 14

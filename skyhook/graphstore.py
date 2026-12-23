@@ -826,7 +826,7 @@ class GraphStore:
         for chunk in _chunks(list(dict.fromkeys(ids))):
             ph = ",".join("?" * len(chunk))
             for r in self.conn.execute(
-                "SELECT s.id AS id, s.name AS name, s.structural_kind AS structural_kind, s.start_line AS start_line, "
+                "SELECT s.id AS id, s.name AS name, s.structural_kind AS structural_kind, s.scope AS scope, s.start_line AS start_line, "
                 f"s.end_line AS end_line, f.path AS path, f.is_test AS is_test FROM symbols s JOIN files f ON s.file_id=f.id "
                 f"WHERE s.id IN ({ph})",
                 chunk,
@@ -837,6 +837,7 @@ class GraphStore:
                     "path": r["path"],
                     "isTest": bool(r["is_test"]),
                     "structuralKind": r["structural_kind"],
+                    "scope": r["scope"],
                     "startLine": r["start_line"],
                     "endLine": r["end_line"],
                 }
@@ -855,7 +856,8 @@ class GraphStore:
             ph = ",".join("?" * len(chunk))
             for r in self.conn.execute(
                 "SELECT c.resolved_symbol_id AS target, c.src_symbol_id AS caller_id, s.name AS name, "
-                "f.path AS path, f.is_test AS is_test, c.line AS line, c.resolution AS resolution, c.kind AS kind "
+                "f.path AS path, f.is_test AS is_test, c.line AS line, c.resolution AS resolution, c.kind AS kind, "
+                "c.callee_name AS callee, c.qualifier AS qualifier "
                 "FROM calls c JOIN files f ON c.src_file_id=f.id LEFT JOIN symbols s ON c.src_symbol_id=s.id "
                 f"WHERE c.resolved_symbol_id IN ({ph})",
                 chunk,
@@ -871,6 +873,8 @@ class GraphStore:
                         "resolution": r["resolution"],
                         "approximate": r["resolution"] not in PRECISE_STAGES,
                         "kind": r["kind"] or "call",
+                        "callee": r["callee"],
+                        "qualifier": r["qualifier"],
                     }
                 )
         return out

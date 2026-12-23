@@ -210,7 +210,7 @@ class GradleChanges(Case):
 
     def test_a_module_build_file_concerns_that_module_and_its_users(self):
         root = self.repo(self.LAYERS)
-        self.edit(root, "app/build.gradle.kts", "dependencies", "\ndependencies")
+        self.edit(root, "app/build.gradle.kts", "dependencies {", "dependencies {\n    implementation(\"a:b:1\")\n")
         [project] = self.affected(root)
         self.assertEqual((project["scope"], project["test_commands"]), ("module", [["./gradlew", ":app:testDebugUnitTest", "--continue"]]))
         self.assertEqual(project["reason"], "app/build.gradle.kts changed")
@@ -239,7 +239,7 @@ class GradleChanges(Case):
 
     def test_a_device_test_is_compiled(self):
         root = self.repo(self.LAYERS)
-        self.edit(root, "app/src/androidTest/kotlin/ui/TapTest.kt", "Screen()", "Screen();")
+        self.edit(root, "app/src/androidTest/kotlin/ui/TapTest.kt", "Screen()", "Screen(); Screen()")
         self.assertIn(":app:compileDebugAndroidTestSources", self.affected(root)[0]["build_commands"][0])
 
     @unittest.skipUnless(_HAS_MCP, "mcp extra not installed")
@@ -777,11 +777,20 @@ class Running(Case):
         self.assertIn("$ env X=1 python3 -m unittest test_a.py", done.stdout)
 
 
+    def test_commands_run_with_the_repository_s_python(self):
+        from skyhook.affected import _without_own
+        own = "/home/x/.cache/uv/archive-v0/abc"
+        given = {"PATH": f"{own}/bin:/opt/python/bin:/usr/bin", "VIRTUAL_ENV": own, "A": "1"}
+        self.assertEqual(_without_own(given, own), {"PATH": "/opt/python/bin:/usr/bin", "A": "1"})
+        # Installed beside the repository's packages, its environment is theirs.
+        given = {"PATH": "/repo/.venv/bin:/usr/bin", "VIRTUAL_ENV": "/repo/.venv"}
+        self.assertEqual(_without_own(given, "/repo/.venv"), given)
+
     def test_unittest_files_that_import_each_other_as_neighbours(self):
         root = self.repo({"setup.py": "", "tests/test_base.py": "import unittest\nclass Base(unittest.TestCase):\n    pass\n",
                           "tests/test_x.py": "from test_base import Base\nclass T(Base):\n    def test(self): open('ran', 'w').close()\n",
                           "tests/test_y.py": "", "tests/test_z.py": ""})
-        self.edit(root, "tests/test_x.py", "class T(Base):", "class T(Base):  # edited")
+        self.edit(root, "tests/test_x.py", "'w').close()", "'w').close()\n    edited = 1")
         done = self.run_it(root)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue((root / "ran").exists())
@@ -796,11 +805,11 @@ class Running(Case):
         self.assertIn("scheme", done.stdout)
 
     def test_a_language_it_does_not_know_is_not_a_pass(self):
-        root = self.repo({"go.mod": "", "a.go": "package a\n", "a_test.go": "package a\n"})
-        self.write(root, {"a.go": "package a\n\nfunc A() {}\n"})
+        root = self.repo({"Gemfile": "", "a.rb": "\n", "test/a_test.rb": "\n"})
+        self.write(root, {"a.rb": "def a; end\n"})
         done = self.run_it(root)
         self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
-        self.assertIn("a.go", done.stdout)
+        self.assertIn("a.rb", done.stdout)
         self.assertNotIn("No tests needed", done.stdout)
 
     def test_python_without_any_packaging_file(self):
@@ -940,7 +949,7 @@ class Projects(Case):
     def test_mix_jest_pytest_and_swift(self):
         tests = {"test/a_test.exs", "a/x.test.js", "py/test_a.py", "ios/Tests/ATests.swift"}
         more = {f"test/{n}_test.exs": "" for n in "bc"} | {f"a/{n}.test.js": "" for n in "yz"} | {f"py/test_{n}.py": "" for n in "bc"} \
-            | {f"ios/Tests/{n}Tests.swift": "import XCTest\nclass X: XCTestCase {}\n" for n in "BC"}
+            | {f"ios/Tests/{n}Tests.swift": f"import XCTest\nclass X{n}: XCTestCase {{\n    func testIt() {{}}\n}}\n" for n in "BC"}
         files = {"mix.exs": "", "test/a_test.exs": "", "a/package.json": '{"devDependencies": {"jest": "1"}}', "a/x.test.js": "",
                  "py/pyproject.toml": "[tool.pytest.ini_options]\n", "py/test_a.py": "", "ios/Package.swift": "",
                  "ios/Tests/ATests.swift": "import XCTest\nclass ATests: XCTestCase {}\n", **more}

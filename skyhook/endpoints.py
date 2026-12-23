@@ -30,7 +30,7 @@ from __future__ import annotations
 import fnmatch
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 PARAM = "{}"
 
@@ -1065,7 +1065,7 @@ def _spring(root, source: bytes, language: str, enclosing, constants: _Constants
     return out
 
 
-def _phoenix(root, source: bytes) -> List[Endpoint]:
+def _phoenix(root, source: bytes, verbs: Mapping[str, str] = _PHOENIX_VERBS) -> List[Endpoint]:
     if b"Phoenix.Router" not in source and b"pipe_through" not in source:
         return []
     out: List[Endpoint] = []
@@ -1098,18 +1098,18 @@ def _phoenix(root, source: bytes) -> List[Endpoint]:
                 if body is not None:
                     visit(body, _join(prefix, path), inner_alias)
                 continue
-            if name in _PHOENIX_VERBS and arguments is not None:
+            if name in verbs and arguments is not None:
                 named = _named(arguments)
                 path = first_string(arguments)
                 controller = next((c for c in named if c.type == "alias"), None)
                 action = next((c for c in named if c.type == "atom"), None)
                 if path is None or controller is None:
                     continue
-                normal = normalize_path(_join(prefix, path))
+                normal = normalize_path(_join(prefix, path)) or ("/" if verbs is not _PHOENIX_VERBS and not _join(prefix, path).strip("/") else None)
                 if normal:
                     module = (alias + "." if alias else "") + _text(controller, source)
                     handler = f"{module}.{_text(action, source).lstrip(':')}" if action is not None else module
-                    out.append(Endpoint("served", _PHOENIX_VERBS[name], normal, child.start_point[0] + 1, None, handler=handler))
+                    out.append(Endpoint("served", verbs[name], normal, child.start_point[0] + 1, None, handler=handler))
                 continue
             if name == "resources" and arguments is not None:
                 named = _named(arguments)
@@ -1142,6 +1142,11 @@ def _phoenix(root, source: bytes) -> List[Endpoint]:
 
     visit(root, "", "")
     return out
+
+
+def pages(root, source: bytes) -> List[Endpoint]:
+    """The LiveViews a Phoenix router serves, which no other repository calls: ``handler`` is the module, and its action."""
+    return _phoenix(root, source, {"live": "LIVE"})
 
 
 def extract(language: str, root, source: bytes, defs: Sequence, ext: str = "",
