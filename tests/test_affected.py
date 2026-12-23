@@ -713,6 +713,17 @@ class AlreadyTested(Case):
         self.write(root.parent, {"failed": "src/price.test.ts\n"})
         self.assertEqual(sorted(self.picked(root, "--tested", tested, "--failed", str(root.parent / "failed"))), ["menu", "tree"])
 
+    @unittest.skipUnless(grammars.get_language("Kotlin", ""), "needs the Kotlin grammar")
+    def test_what_a_failed_run_was_to_build_is_built_again(self):
+        root = self.repo(GradleChanges.LAYERS)
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        self.edit(root, "cli/src/main/kotlin/c/Main.kt", "1", "2")
+        tested = self.passed(root)
+        self.write(root.parent, {"failed": "core/src/test/kotlin/shop/ClockTest.kt\n"})
+        self.edit(root, "core/src/test/kotlin/shop/ClockTest.kt", "Clock.now()", "Clock.now(); Clock.now()")
+        [project] = self.affected(root, "--tested", tested, "--failed", str(root.parent / "failed"))
+        self.assertIn(":cli:testClasses", project["build_commands"][0], "it may have been what failed")
+
     def test_after_a_change_that_needs_everything_only_the_failed_one_is_left(self):
         root = self.repo(WEB)
         self.write(root, {"package-lock.json": "{}"})
@@ -836,10 +847,10 @@ class Running(Case):
     GRADLEW = """#!/bin/sh
 case "$*" in *:core:test*) ;; *) echo built > built; exit "${BUILD:-0}" ;; esac
 mkdir -p core/build/test-results/test
-one() { echo "<testsuite><testcase classname='shop.$1' name='x'>$2</testcase></testsuite>" > core/build/test-results/test/TEST-$1.xml; }
-one BillTest
-one OtherTest
-[ -n "$CRASH" ] || one ClockTest "<failure/>"
+one() { echo "<testsuite><testcase classname='shop.$1' name='$2'>$3</testcase></testsuite>" > core/build/test-results/test/TEST-$1.xml; }
+one BillTest "adds tax()"
+one OtherTest x
+[ -n "$CRASH" ] || one ClockTest ticks "<failure/>"
 exit 1
 """
 
@@ -1062,31 +1073,44 @@ class Projects(Case):
         self.assertEqual(self.commands(files, {"src/test/kotlin/XTest.kt"}), {"": [["./gradlew", ":test", "--tests", "XTest", "--continue"]]})
 
     def test_what_a_report_has_to_name(self):
-        text = """package shop
+        def kotlin(text):
+            return "package shop\n\nimport org.junit.Test\n\n" + text
 
-import org.junit.Test
-
-class FakeStore : Store {
+        files = {"build.gradle.kts": "", "src/test/kotlin/BillTest.kt": kotlin("""class FakeStore : Store {
     fun x() {}
 }
 
 @RunWith(AndroidJUnit4::class)
 class BillTest {
     // @Test fun gone() {}
-    @Test fun a() {}
-    @Test fun b() {}
+    @Test fun `adds tax`() {}
+    @Test(expected = Bad::class)
+    internal fun b() {}
 }
 
-class Totals : MoneyTestBase() {}
+class Totals : MoneyTestBase() {
+    @Test fun sums() {}
+}
+
+class Alone : GoneTestBase() {
+    @Test fun a() {}
+}
 
 class Rounding { @ParameterizedTest fun c(n: Int) {} }
-"""
-        files = {"build.gradle.kts": "", "src/test/kotlin/BillTest.kt": text, "tests/test_a.py": "import pytest\n", "setup.py": ""}
+"""), "src/test/kotlin/MoneyTestBase.kt": kotlin("abstract class MoneyTestBase {\n    @Test fun pays() {}\n}\n"),
+                 "src/test/kotlin/ManyTest.kt": kotlin("@RunWith(Parameterized::class)\nclass ManyTest(val n: Int) {\n    @Test fun a() {}\n}\n"),
+                 "src/test/java/OldTest.java": "package shop;\npublic class OldTest {\n    @Test public void works() {}\n}\n",
+                 "tests/test_a.py": "import pytest\n\ndef test_a(): pass\nclass TestB:\n    async def test_b(self): pass\n", "setup.py": ""}
         root = self.repo(files)
         gradle, python = sorted(find_projects(root, list(files)), key=lambda p: p.tool)
-        found = gradle.reported("src/test/kotlin/BillTest.kt")
-        self.assertEqual({n: found.get(n) for n in ("shop.BillTest", "shop.Totals", "shop.Rounding")}, {"shop.BillTest": 2, "shop.Totals": 0, "shop.Rounding": 1})
-        self.assertEqual(python.reported("tests/test_a.py"), {"tests.test_a": 1})
+        self.assertEqual(gradle.reported("src/test/kotlin/BillTest.kt"),
+                         {"shop.BillTest": ["adds tax", "b"], "shop.Totals": ["sums", "pays"], "shop.Alone": [], "shop.Rounding": []})
+        self.assertEqual(gradle.reported("src/test/kotlin/ManyTest.kt"), {"shop.ManyTest": []})
+        self.assertEqual(gradle.reported("src/test/java/OldTest.java"), {"shop.OldTest": ["works"]})
+        self.assertEqual(python.reported("tests/test_a.py"), {"tests.test_a": ["test_a", "test_b"]})
+        files["setup.cfg"] = "[tool:pytest]\naddopts = -q -x\n"
+        root = self.repo(files)
+        self.assertEqual([p.reported("tests/test_a.py") for p in find_projects(root, list(files)) if p.tool == "python"], [{}], "it stops half way")
 
     def test_swift_suites_go_by_their_declared_names(self):
         files = {"Package.swift": "", "Tests/L/Spec.swift": "import Testing\n@Suite struct CartTotals {\n    @Test func a() {}\n}\n",

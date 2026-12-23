@@ -204,8 +204,11 @@ def _both(project: Project, need: Need, since: Need, failed: AbstractSet[str]) -
             tests[test] = why
     everything = need.everything if len(tests) == len(need.tests) else ""
     whole = everything or any(t in need.in_doubt for t in tests) or since.everything or since.reason
+    reason = (need.reason or need.everything) if whole else ""
+    if failed:  # nothing says that what it builds did pass
+        return Need(tests, everything, reason, need.in_doubt, need.builds, need.modules, need.files)
     modules = since.modules if need.modules is None else need.modules if since.modules is None else need.modules & since.modules
-    return Need(tests, everything, (need.reason or need.everything) if whole and (need.reason or need.everything) else "", need.in_doubt,
+    return Need(tests, everything, reason, need.in_doubt,
                 need.builds and since.builds and (modules is None or bool(modules)), modules,
                 sorted({*need.files, *since.files}))  # of either: a build checks the two together
 
@@ -472,8 +475,7 @@ def _plan(project: Project, need: Need) -> Optional[Dict[str, Any]]:
         "tests": [{"path": t, "why": why, **({"only": project.only(t)} if tag or not project.known else {}), **({"tag": tag} if tag else {})}
                   for t, why in sorted(need.tests.items()) for tag in [project.tag(t)]],
         "build_commands": build, "test_commands": test,
-        # For whoever reads the run's reports; no part of the JSON.
-        "reported": {t: project.reported(t) for t in need.tests}, "reports": project.reports,
+        "project": project,  # for `reported`; no part of the JSON
         "known": project.known,  # False: the repository has to say how it is built and tested
     }
 
@@ -1221,8 +1223,12 @@ def _any(before: str, names: Iterable[str], after: str) -> Optional[re.Pattern]:
 
 
 def as_json(result: Mapping[str, Any]) -> Dict[str, Any]:
-    """The result without what only ``run`` and ``--expect`` need."""
-    return {**result, "projects": [{k: v for k, v in p.items() if k not in ("reported", "reports")} for p in result["projects"]]}
+    return {**result, "projects": [{k: v for k, v in p.items() if k != "project"} for p in result["projects"]]}
+
+
+def reported(planned: Mapping[str, Any]) -> Dict[str, Dict[str, List[str]]]:
+    """For each test of a project's plan, what a JUnit report has to name when all of it ran."""
+    return {test["path"]: planned["project"].reported(test["path"]) for test in planned["tests"]}
 
 
 def render(described: str, changes: Mapping[str, Any], result: Mapping[str, Any], since: Optional[Mapping[str, Any]] = None) -> str:
@@ -1292,8 +1298,9 @@ def run(root: Path, result: Mapping[str, Any], through: Sequence[str] = (), fail
                 worst = worst or (code if code >= 0 else 128 - code)
             broken = broken or any(codes[: len(project["build_commands"])])
             if failed is not None and any(codes[len(project["build_commands"]) :]):
-                found = [path for path in reports.find([str(root / project["root"])], started) if project["reports"].search(path.as_posix())]
-                unproven += reports.not_passed(project["reported"], [*found, *reports.find([folder])]) or project["reported"]
+                found = [path for path in reports.find([str(root / project["root"])], started) if project["project"].reports.search(path.as_posix())]
+                wanted = reported(project)
+                unproven += reports.not_passed(wanted, [*found, *reports.find([folder])]) or wanted
     unrun = result["unknown"] or any(not project["known"] for project in result["projects"])
     if failed is not None and not broken and not unrun:
         failed += unproven

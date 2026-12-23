@@ -15,6 +15,6 @@ while IFS= read -r place; do [ -z "$place" ] || places+=("$place"); done <<<"${R
 [ "${#places[@]}" -gt 0 ] || exit 1
 python=$(command -v python3 || command -v python) || { echo "No Python to read the reports with." >&2; exit 1; }
 "$python" -I "$(dirname "$0")/../../skyhook/reports.py" "$folder/expected.json" "${places[@]}" > "$folder/not-passed"
-# The job failed, so something of it did not pass. If the reports know nothing of that, they don't say enough.
-grep -q . "$folder/not-passed" || { echo "The job failed, and the reports don't say what; nothing is recorded." >&2; exit 1; }
+# If the reports show every test to have passed, then what failed is something that they know nothing of.
+grep -q . "$folder/not-passed" || { echo "The reports name no test that failed, so nothing is recorded." >&2; exit 1; }
 echo "$folder/not-passed"

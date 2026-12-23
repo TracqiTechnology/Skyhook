@@ -7,7 +7,7 @@ setup
 work=$(mktemp -d)
 name=affected-pr-7-ci.yml-unit-123
 mkdir -p "$FAKE_GH/99/$name-expected" "$work/shard 1" "$work/shard-2"
-echo '{"a/ATest.kt": {"a.ATest": 1}, "b/BTest.kt": {"b.BTest": 1}, "c/CTest.kt": {"c.CTest": 1}}' > "$FAKE_GH/99/$name-expected/expected.json"
+echo '{"a/ATest.kt": {"a.ATest": ["x"]}, "b/BTest.kt": {"b.BTest": ["x"]}, "c/CTest.kt": {"c.CTest": ["x"]}}' > "$FAKE_GH/99/$name-expected/expected.json"
 report() { echo "<testsuite><testcase classname='$2' name='x'>${3:-}</testcase></testsuite>" > "$work/$1/TEST-$2.xml"; }
 run() {
   local file

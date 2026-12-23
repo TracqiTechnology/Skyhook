@@ -625,7 +625,8 @@ was stacked on another one still needs the tests of what the other one brings.
 
 If some of them failed there, name those in a file, one to a line, and give it with `--failed`: they stay.
 `--run --not-passed FILE` writes such a file. It tells the tests apart by the JUnit XML that Gradle and
-pytest leave. With any other tool, a command that fails counts against all of its project's tests.
+pytest leave. With any other tool, a command that fails counts against all of its project's tests, and so
+does a class whose tests go by other names there, as parameterized ones do.
 
 #### In GitHub Actions
 
@@ -672,15 +673,23 @@ output. It records a job in which everything passed. To keep what passed when on
 the JUnit XML reports are, and let it run after a failure too:
 
 ```yaml
+  record:
+    needs: [plan, shard]
+    if: always()
+    steps:
+      - uses: actions/download-artifact@v8   # what the shards uploaded
+        with:
+          path: test-results
       - uses: TracqiTechnology/Skyhook/affected/passed@v0
-        if: always()
         with:
           record: ${{ needs.plan.outputs.record }}
-          reports: test-results   # where this job downloaded the shards' reports
+          outcome: ${{ needs.shard.result }}
+          reports: test-results
 ```
 
-A test counts as passed only when a report shows all of its class and no failure, so a crash or a lost
-report does more, not less.
+A test counts as passed only when a report names every test of its class and no failure, so a crash or a
+lost report does more, not less. Give `reports` only for tests that run once each: a report from one target
+or device says nothing of another that never ran.
 
 In a merge queue, an entry is compared with the branch it lands on, so it answers for the ones
 ahead of it too. Without a commit to compare with, as on a schedule, everything runs.

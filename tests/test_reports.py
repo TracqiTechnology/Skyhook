@@ -9,8 +9,8 @@ from pathlib import Path
 
 from skyhook import reports
 
-BILL = {"shop.BillTest": 2}
-CLOCK = {"shop.ClockTest": 1}
+BILL = {"shop.BillTest": ["adds", "rounds"]}
+CLOCK = {"shop.ClockTest": ["ticks"]}
 
 
 class NotPassed(unittest.TestCase):
@@ -49,15 +49,28 @@ class NotPassed(unittest.TestCase):
         self.leave("b.xml", ("shop.ClockTest", "ticks", ""))
         self.assertEqual(self.left(clock=CLOCK), ["clock"])
 
+    def test_what_a_runner_adds_to_a_name(self):
+        self.leave("a.xml", ("shop.BillTest", "adds()", ""), ("shop.BillTest", "rounds()[jvm]", ""), ("shop.ClockTest", "ticks[jvm]", ""))
+        self.assertEqual(self.left(bill=BILL, clock=CLOCK), [])
+        self.assertEqual(self.left(other={"shop.ClockTest": ["tick"]}), ["other"])
+
+    def test_two_files_with_a_class_of_one_name_cannot_be_told_apart(self):
+        self.leave("a.xml", ("shop.ClockTest", "ticks", ""))
+        self.assertEqual(self.left(here=CLOCK, there=CLOCK), ["here", "there"])
+
+    def test_nor_can_a_class_whose_tests_are_not_known_be_whole(self):
+        self.leave("a.xml", ("shop.ClockTest", "[1] noon", ""))
+        self.assertEqual(self.left(clock={"shop.ClockTest": []}), ["clock"])
+
     def test_an_inner_class_is_its_outer_ones(self):
-        self.leave("a.xml", ("shop.BillTest$Rounding", "up", ""), ("shop.BillTest$Rounding", "down", ""))
+        self.leave("a.xml", ("shop.BillTest$Rounding", "adds", ""), ("shop.BillTest$Rounding", "rounds", ""))
         self.assertEqual(self.left(bill=BILL), [])
         self.leave("b.xml", ("shop.BillTest$Rounding", "never", "<failure/>"))
         self.assertEqual(self.left(bill=BILL), ["bill"])
 
     def test_every_class_of_a_file_has_to_have_run(self):
         self.leave("a.xml", ("shop.ClockTest", "ticks", ""))
-        self.assertEqual(self.left(both={**CLOCK, "shop.WatchTest": 1}), ["both"])
+        self.assertEqual(self.left(both={**CLOCK, "shop.WatchTest": ["winds"]}), ["both"])
 
     def test_a_failure_that_is_nobodys_leaves_doubt_about_all(self):
         self.leave("a.xml", ("shop.ClockTest", "ticks", ""), ("shop.Setup", "database", "<failure/>"))
@@ -70,7 +83,7 @@ class NotPassed(unittest.TestCase):
 
     def test_pytest_names_a_file_that_it_could_not_import(self):
         self.leave("a.xml", ("tests.test_a.Money", "test_x", ""), ("", "tests.test_b", "<error/>"))
-        self.assertEqual(self.left(a={"tests.test_a": 1}, b={"tests.test_b": 1}), ["b"])
+        self.assertEqual(self.left(a={"tests.test_a": ["test_x"]}, b={"tests.test_b": ["test_y"]}), ["b"])
 
     def test_what_was_there_before_the_run_says_nothing(self):
         self.leave("a.xml", ("shop.ClockTest", "ticks", ""))

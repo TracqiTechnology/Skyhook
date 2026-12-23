@@ -38,14 +38,22 @@ def _names(called: str) -> Iterator[str]:
         yield called[: match.start()]
 
 
-def not_passed(tests: Mapping[str, Mapping[str, int]], reports: Iterable[Path]) -> List[str]:
-    """Those of ``tests`` that the reports don't show to have passed: one failed, or nothing says that
-    they all ran. Each comes with what a report names for it, and how many tests that has at least: a
-    crash can leave a report of the first few. All of them if what failed is none of theirs, or a
-    report can't be read."""
-    owner = {name for names in tests.values() for name in names}
+def _is(called: str, name: str) -> bool:
+    """Whether a report means this test: it may add a signature, or the target it ran on: ``adds()[jvm]``."""
+    return called == name or called.startswith((name + "(", name + "["))
+
+
+def not_passed(tests: Mapping[str, Mapping[str, Sequence[str]]], reports: Iterable[Path]) -> List[str]:
+    """Those of ``tests`` that the reports don't show to have passed. Each comes with the classes that a
+    report names for it, and the tests in each: every one has to be there, for a crash can leave a report
+    of the first few. A class without any can't be told to be whole. All of ``tests`` if what failed is
+    none of theirs, or a report can't be read."""
+    owners: Dict[str, int] = {}
+    for names in tests.values():
+        for name in names:
+            owners[name] = owners.get(name, 0) + 1
     good: Dict[str, Set[str]] = {}
-    bad: Set[str] = set()
+    bad = {name for name, count in owners.items() if count > 1}  # which of the two a report means, it doesn't say
     for path in reports:
         try:
             cases = list(ElementTree.parse(path).getroot().iter("testcase"))
@@ -53,20 +61,24 @@ def not_passed(tests: Mapping[str, Mapping[str, int]], reports: Iterable[Path]) 
             return sorted(tests)
         for case in cases:
             called = case.get("classname") or case.get("name") or ""
-            name = next((n for n in _names(called) if n in owner), "")
+            name = next((n for n in _names(called) if n in owners), "")
             if case.find("failure") is None and case.find("error") is None:
-                good.setdefault(name, set()).add(f"{called} {case.get('name')}")
+                good.setdefault(name, set()).add(case.get("name") or "")
             elif name:
                 bad.add(name)
             else:
                 return sorted(tests)
-    return sorted(test for test, names in tests.items()
-                  if not names or any(n in bad or len(good.get(n, ())) < max(least, 1) for n, least in names.items()))
+
+    def proven(name: str, inside: Sequence[str]) -> bool:
+        ran = good.get(name, set())
+        return name not in bad and bool(inside) and all(test in ran or any(_is(called, test) for called in ran) for test in inside)
+
+    return sorted(test for test, names in tests.items() if not names or not all(proven(*each) for each in names.items()))
 
 
 def main(argv: Sequence[str]) -> int:
     """``reports.py PLANNED PLACE...``: prints the tests in the file PLANNED (``--expect``) that have not passed."""
-    planned: Dict[str, Dict[str, int]] = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
+    planned: Dict[str, Dict[str, List[str]]] = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
     print("\n".join(not_passed(planned, find(argv[1:]))))
     return 0
 

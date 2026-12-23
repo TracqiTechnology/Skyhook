@@ -10,8 +10,16 @@ inputs:
   reports:
     description: >-
       Where the tests left their JUnit XML reports: files or folders, one to a line. With `if: always()`
-      on this step, a job that failed then records the tests that passed all the same, and the next run
-      leaves those out. Without it only a job in which everything passed is recorded.
+      on this step, the tests that passed are then recorded although others failed, and the next run
+      leaves those out. Only for tests that run once each, as the plan's own commands do: a report from
+      one target says nothing of another that never ran. Give `outcome` too.
+    required: false
+    default: ""
+  outcome:
+    description: >-
+      With `reports`: how the job that ran the tests ended, `${{ needs.<job>.result }}`, or
+      `${{ job.status }}` when it is this one. `success` records everything as passed. Without it only
+      what the reports show counts.
     required: false
     default: ""
   token:
@@ -33,10 +41,14 @@ runs:
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
         STATUS: ${{ job.status }}
+        OUTCOME: ${{ inputs.outcome }}
         REPORTS: ${{ inputs.reports }}
       run: |
-        [ "$STATUS" = success ] || NOT_PASSED=$(bash "$GITHUB_ACTION_PATH/not-passed.sh") || exit 0
-        NOT_PASSED=${NOT_PASSED:-} bash "$GITHUB_ACTION_PATH/record.sh" >> "$GITHUB_OUTPUT"
+        if [ -n "$REPORTS" ] && [ "$STATUS $OUTCOME" != "success success" ]; then
+          NOT_PASSED=$(bash "$GITHUB_ACTION_PATH/not-passed.sh") || exit 0
+          export NOT_PASSED
+        fi
+        bash "$GITHUB_ACTION_PATH/record.sh" >> "$GITHUB_OUTPUT"
     - if: ${{ !cancelled() && steps.record.outputs.file != '' }}
       continue-on-error: true
       uses: actions/upload-artifact@v7

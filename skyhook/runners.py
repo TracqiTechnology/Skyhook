@@ -21,7 +21,7 @@ _WHOLE = 0.5
 _JVM_TEST = re.compile(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest|Property|RunWith)\b"
                        r"|:\s*(?:String|Fun|Should|Describe|Behavior|Free|Word|Feature|Expect|Annotation)Spec\b")
 _JVM_TYPE = re.compile(r"^((?:@[\w.]+(?:\([^)\n]*\))?[ \t]+|(?:public|internal|open|final|sealed|abstract)[ \t]+)*)class[ \t]+([A-Za-z_]\w*)", re.M)
-_LIKE_A_TEST = r"(?:Test|Tests|TestBase|TestCase|Spec|IT)"
+_MANY_VALUES = re.compile(r"\b(?:Parameterized|Theories|TestParameterInjector|Enclosed|DisplayName|DisplayNameGeneration)\b")
 _PACKAGE = re.compile(r"^\s*package\s+([\w.`]+)", re.M)
 
 
@@ -128,9 +128,9 @@ class Project:
         """What to call a test file's tests by where the repository runs them itself. Empty when nothing says."""
         return []
 
-    def reported(self, path: str) -> Dict[str, int]:
-        """What a JUnit report names when a test file has run whole, each with how many tests it has at
-        least. Empty when this tool writes none."""
+    def reported(self, path: str) -> Dict[str, List[str]]:
+        """What a JUnit report names when a test file has run whole: its classes, each with its tests, or
+        with none when they can't be told. Empty when this tool writes no report."""
         return {}
 
     #: Where a run leaves its reports, in the project's folder.
@@ -473,19 +473,55 @@ class Gradle(Project):
 
     reports = re.compile(r"(?:^|/)build/(?:test-results|outputs/androidTest-results)/")
 
-    def reported(self, path: str) -> Dict[str, int]:
-        """The classes that have tests of their own, or look as if they inherit some. One that only helps is in no report."""
+    def reported(self, path: str) -> Dict[str, List[str]]:
+        """The classes that have tests, or look as if they inherit some. One that only helps is in no report."""
+        here = self._tests_in(path)
+        classes = self._classes(path)
+        out = {name: self._with_inherited(here[name.rpartition(".")[2]]) for name in classes if name.rpartition(".")[2] in here}
+        return out or {name: [] for name in classes}
+
+    def _tests_in(self, path: str) -> Dict[str, Tuple[Optional[List[str]], str]]:
+        """For each class with tests, or that looks like one: the tests' names, and the class it extends.
+        None when the names in the code are not those in a report, as when one test runs for many values."""
         text = "\n".join(edits.plain(path, self.text(path)))
         types = list(_JVM_TYPE.finditer(text))
-        ends = [match.start() for match in types[1:]] + [len(text)]
-        counts: Dict[str, int] = {}
-        for match, end in zip(types, ends):
+        out: Dict[str, Tuple[Optional[List[str]], str]] = {}
+        for match, end in zip(types, [match.start() for match in types[1:]] + [len(text)]):
             head, body = text[match.end() : end].partition("{")[::2]
-            own = len(re.findall(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest|Property)\b", body))
-            if own or _JVM_TEST.search(match.group(1) + head) or re.search(rf"{_LIKE_A_TEST}$", match.group(2)) or re.search(rf"(?::|\bextends\b).*\w{_LIKE_A_TEST}\b", head, re.S):
-                counts[match.group(2)] = own
-        classes = self._classes(path)
-        return {name: counts[name.rpartition(".")[2]] for name in classes if name.rpartition(".")[2] in counts} or dict.fromkeys(classes, 1)
+            base = re.search(r"(?::|,|\bextends)\s*(?:\w+\.)*(\w*(?:Test|Tests|TestBase|TestCase|Spec|IT))\b", head)
+            marks = list(re.finditer(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest|Property)\b", body))
+            if not (marks or base or _JVM_TEST.search(match.group(1) + head) or re.search(r"(?:Test|Tests|Spec|IT)$", match.group(2))):
+                continue
+            named = [re.compile(r"\bfun\s+(?:`([^`]+)`|(\w+))\s*\(|\bvoid\s+(\w+)\s*\(").search(body, mark.end()) for mark in marks]
+            told = all(named) and all(mark.group() == "@Test" for mark in marks) and not _MANY_VALUES.search(text)
+            out[match.group(2)] = [next(filter(None, found.groups())) for found in named if found] if told else None, base.group(1) if base else ""
+        return out
+
+    @cached_property
+    def _inheritable(self) -> Dict[str, List[Tuple[Optional[List[str]], str]]]:
+        out: Dict[str, List[Tuple[Optional[List[str]], str]]] = {}
+        for path in self.files:
+            if self._TESTS.search(path):
+                for name, declared in self._tests_in(path).items():
+                    out.setdefault(name, []).append(declared)
+        return out
+
+    def _with_inherited(self, declared: Tuple[Optional[List[str]], str]) -> List[str]:
+        """Those tests and the ones of the classes above. None at all when one of these can't be told."""
+        found: List[str] = []
+        seen: Set[str] = set()
+        while True:
+            own, base = declared
+            if own is None:
+                return []
+            found += own
+            if not base:
+                return found
+            above = self._inheritable.get(base, [])
+            if base in seen or len(above) != 1:
+                return []
+            seen.add(base)
+            declared = above[0]
 
     def tag(self, path: str) -> str:
         left_out = {tag for given in re.findall(r"\bexcludeTags\s*\(?([^)\n]*(?:\n[^)\n]*)*?)(?:\)|$)", self._scripts.get(self.module(path), ""), re.M)
@@ -761,8 +797,10 @@ class Python(Project):
         return any(re.search(r"\bpytest\b", self.text(p)) for p in self.files if self.setup.search(self.inner(p))) or any(
             re.search(r"^(?:import pytest|from pytest|(?:async )?def test_)", self.text(t), re.M) for t in self.tests)
 
-    def reported(self, path: str) -> Dict[str, int]:
-        return {re.sub(r"\.py$", "", self.inner(path)).replace("/", "."): 1} if self.pytest else {}
+    def reported(self, path: str) -> Dict[str, List[str]]:
+        if not self.pytest or any(re.search(r"(?:^|[\s\"'])(?:-x|--exitfirst|--maxfail)\b", self.text(p)) for p in self.files if self.setup.search(self.inner(p))):
+            return {}  # one that ends at the first failure leaves others half done
+        return {re.sub(r"\.py$", "", self.inner(path)).replace("/", "."): re.findall(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(test\w*)", self.text(path), re.M)}
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         chosen = self.tests if tests is None or len(tests) > len(self.tests) * _WHOLE else sorted(tests)

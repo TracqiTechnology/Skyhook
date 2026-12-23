@@ -644,7 +644,7 @@ def cmd_affected(args: argparse.Namespace) -> int:
     if args.tool:
         result = {**result, "projects": [p for p in result["projects"] if p["tool"] in args.tool], "unknown": []}
     if args.expect:
-        Path(args.expect).write_text(_json.dumps({test: names for p in result["projects"] for test, names in p["reported"].items()}), encoding="utf-8")
+        Path(args.expect).write_text(_json.dumps({test: names for p in result["projects"] for test, names in affected.reported(p).items()}), encoding="utf-8")
     if args.json:
         print(_json.dumps({"base": base, "changed": list(changes), **({"tested": tested, "since": list(since)} if tested else {}), **affected.as_json(result)}, indent=2))
     else:
