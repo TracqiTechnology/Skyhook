@@ -204,7 +204,6 @@ def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: S
              containers: frozenset) -> Tuple[List[Dict[str, Any]], List[str]]:
     """The functions in ``path`` that read a value defined on a changed line
     outside every function, and the names of those values."""
-    text = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
     rows = store.conn.execute(
         "SELECT s.id AS id, s.name AS name, s.structural_kind AS structuralKind, s.start_line AS startLine, "
         "s.end_line AS endLine FROM symbols s JOIN files f ON s.file_id=f.id WHERE f.path=?",
@@ -222,8 +221,12 @@ def _readers(store: Any, root: Path, path: str, lines: Sequence[int], symbols: S
     for s in symbols:
         if s.get("structuralKind") == "constant" and len(s.get("name") or "") >= 3:
             names[s["name"]] = False
-    for number in lines:
-        if not 1 <= number <= len(text) or in_leaf(number):
+    outside = [number for number in lines if not in_leaf(number)]
+    if not names and not outside:
+        return [], []
+    text = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+    for number in outside:
+        if not 1 <= number <= len(text):
             continue
         for back in range(number, max(0, number - _LOOKBACK), -1):  # the definition this line continues
             line = text[back - 1]

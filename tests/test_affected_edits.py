@@ -1,8 +1,12 @@
 """`skyhook affected` on a setup file: what changed in it decides, not its name."""
+import io
 import json
 import textwrap
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
 
 from skyhook import edits
+from skyhook.cli import main
 from tests.test_affected import GRADLE, WEB, Case, git
 
 #: Without the test that reads the source tree, which any change runs.
@@ -1202,9 +1206,72 @@ class Tagged(Edits):
         self.assertEqual(project["test_commands"], [])
         self.assertIn(":core:testClasses", project["build_commands"][0])
 
+    def test_a_file_of_several_classes(self):
+        more = "\n@Tag(\"{0}\")\nclass MoreTest {{\n    @Test\n    fun more() {{\n        Money().rounded()\n    }}\n}}\n"
+        project, _ = self.plan(replay=self.REPLAY + more.format("replay"))
+        self.assertEqual([t.get("tag") for t in project["tests"] if t["path"].endswith("/ReplayTest.kt")], ["replay"])
+        project, _ = self.plan(replay=self.REPLAY + more.format("quick"))  # the test task has one of them
+        self.assertIn("shop.MoreTest", project["test_commands"][0])
+
     def test_a_tag_that_the_build_runs_is_no_reason(self):
         project, _ = self.plan(self.BUILD.replace('"replay", "paid"', '"paid"'))
         self.assertIn("shop.ReplayTest", project["test_commands"][0])
         # Only some of the class: the build picks among its tests.
         project, _ = self.plan(replay=self.REPLAY.replace('@Tag("replay")\nclass', "class").replace("    @Test", '    @Test @Tag("replay")'))
         self.assertIn("shop.ReplayTest", project["test_commands"][0])
+
+
+class InheritedTags(Edits):
+    def test_a_tag_comes_with_the_base_class(self):
+        base = "package shop\n\nimport org.junit.jupiter.api.Tag\n\n@Tag(\"replay\")\nabstract class ReplayBase {\n    val money = Money()\n}\n"
+        middle = "package shop\n\nabstract class SlowReplayBase : ReplayBase()\n"
+        test = "package shop\n\nimport org.junit.jupiter.api.Test\n\nclass {0}Test : {1}() {{\n    @Test\n    fun replays() {{\n        Money().rounded()\n    }}\n}}\n"
+        root = self.repo({**GRADLE, "core/build.gradle.kts": Tagged.BUILD, "core/src/test/kotlin/shop/ReplayBase.kt": base, "core/src/test/kotlin/shop/SlowReplayBase.kt": middle,
+                          "core/src/test/kotlin/shop/NearTest.kt": test.format("Near", "ReplayBase"), "core/src/test/kotlin/shop/FarTest.kt": test.format("Far", "SlowReplayBase")})
+        self.edit(root, "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2")
+        [project] = self.report(root)["projects"]
+        self.assertEqual({t["path"].rpartition("/")[2]: t.get("tag") for t in project["tests"]}, {"BillTest.kt": None, "NearTest.kt": "replay", "FarTest.kt": "replay"})
+
+
+class Views(Edits):
+    def test_whatever_makes_a_modifier_reaches_what_its_body_calls(self):
+        root = self.repo({**XCODE, "Shop/Badge.swift": "import SwiftUI\n\nstruct Badge: ViewModifier {\n    let cart: Cart\n    func body(content: Content) -> some View {\n        content.badge(cart.total())\n    }\n}\n",
+                          "Shop/Host.swift": "import SwiftUI\n\nfinal class Host {\n    func present() -> any View {\n        Text(\"x\").modifier(Badge(cart: Cart()))\n    }\n}\n",
+                          "ShopTests/HostTests.swift": "import XCTest\nfinal class HostTests: XCTestCase {\n    func testHost() { _ = Host().present() }\n}\n"})
+        self.edit(root, "Shop/Cart.swift", "{ 1 }", "{ 2 }")
+        self.assertEqual(self.picked(root).get("HostTests"), "reaches total")
+
+
+class Sites(Edits):
+    def test_one_file_that_reads_changed_data_in_many_places(self):
+        """What reads it is each of those lines, not the whole file for each of them."""
+        reads = "".join(f"    fun row{n}(): String {{\n        return load(\"prices.json\")\n    }}\n" for n in range(40))
+        root = self.repo({**GRADLE, "core/src/main/resources/prices.json": "{}\n",
+                          "core/src/main/kotlin/shop/Rows.kt": "package shop\n\nclass Rows {\n" + reads + "    fun other(): Int {\n        return 3\n    }\n}\n",
+                          "core/src/test/kotlin/shop/RowTest.kt": "package shop\n\nimport org.junit.Test\n\nclass RowTest {\n    @Test\n    fun row() {\n        rows().row7()\n    }\n}\n",
+                          "core/src/test/kotlin/shop/OtherTest.kt": "package shop\n\nimport org.junit.Test\n\nclass OtherTest {\n    @Test\n    fun other() {\n        rows().other()\n    }\n}\n"})
+        tested = git(root, "rev-parse", "HEAD").strip()
+        (root / "core/src/main/resources/prices.json").write_text('{"a": 1}\n')
+        [project] = self.report(root, "--tested", tested)["projects"]
+        found = {t["path"].rpartition("/")[2] for t in project["tests"]}
+        self.assertIn("RowTest.kt", found)
+        self.assertNotIn("OtherTest.kt", found)
+
+
+class SymbolsAt(unittest.TestCase):
+    def test_a_range_finds_what_each_of_its_lines_does(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from skyhook.graphstore import GraphStore
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "a.py").write_text("import os\n\n\nclass A:\n    x = 1\n\n    def one(self):\n        def inner():\n            return 1\n        return inner\n\n    def two(self):\n        return 2\n\n\ndef three():\n    return 3\n")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                main(["graph", "build", "--repo", str(root)])
+            store = GraphStore(str(root / ".skyhook" / "graph.db"), read_only=True)
+            for outermost in (False, True):
+                one_by_one = {s["name"] for n in range(1, 18) for s in store.symbols_at("a.py", [n], callable_first=outermost)}
+                self.assertEqual({s["name"] for s in store.symbols_at("a.py", range(1, 18), callable_first=outermost)}, one_by_one)
+                self.assertEqual({s["name"] for s in store.symbols_at("a.py", [17, 9, 13], callable_first=outermost)}, {"three", "two", "one" if outermost else "inner"})
+            self.assertEqual(store.symbols_at("a.py", []), [])

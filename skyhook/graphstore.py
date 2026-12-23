@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from bisect import bisect_right
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -789,18 +790,25 @@ class GraphStore:
         The innermost one by default. With ``callable_first``, the outermost
         symbol that is not a type or module (the function other code calls, not
         a closure or local inside it), falling back to the innermost type."""
+        lines = list(lines)
         rows = self.conn.execute(
             "SELECT s.id AS id, s.name AS name, s.structural_kind AS structural_kind, "
             "s.start_line AS start_line, s.end_line AS end_line "
-            "FROM symbols s JOIN files f ON s.file_id=f.id WHERE f.path=?",
-            (path,),
-        ).fetchall()
+            "FROM symbols s JOIN files f ON s.file_id=f.id WHERE f.path=? AND s.start_line<=? AND s.end_line>=?",
+            (path, max(lines), min(lines)),
+        ).fetchall() if lines else []
         found: Dict[int, Dict] = {}
-        for line in lines:
-            around = [
-                r for r in rows
-                if r["start_line"] is not None and r["end_line"] is not None and r["start_line"] <= line <= r["end_line"]
-            ]
+        # Between two places where a symbol starts or ends, every line has the same ones around it.
+        rows.sort(key=lambda r: r["start_line"])
+        edges = sorted({r["start_line"] for r in rows} | {r["end_line"] + 1 for r in rows})
+        open_: List[sqlite3.Row] = []
+        at = 0
+        for line in sorted({bisect_right(edges, line): line for line in lines}.values()):
+            while at < len(rows) and rows[at]["start_line"] <= line:
+                open_.append(rows[at])
+                at += 1
+            open_ = [r for r in open_ if r["end_line"] >= line]
+            around = list(open_)
             if not around:
                 continue
             around.sort(key=lambda r: r["end_line"] - r["start_line"])

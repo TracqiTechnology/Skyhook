@@ -414,8 +414,34 @@ class Gradle(Project):
     def tag(self, path: str) -> str:
         left_out = {tag for given in re.findall(r"\bexcludeTags\s*\(?([^)\n]*(?:\n[^)\n]*)*?)(?:\)|$)", self._scripts.get(self.module(path), ""), re.M)
                     for tag in re.findall(r"[\"']([^\"']+)[\"']", given)}
-        classes = re.split(r"^(?:[a-z]+[ \t]+)*class\b", self.text(path), flags=re.M) if left_out else [""]
-        return next((tag for tag in re.findall(r"^@(?:[\w.]+\.)?Tag\(\s*\"([^\"]+)\"\s*\)", classes[0], re.M) if tag in left_out), "") if len(classes) == 2 else ""
+        found = [next((tag for tag in self._tags(name.rpartition(".")[2]) if tag in left_out), "") for name in self._classes(path)] if left_out else []
+        return found[0] if found and all(found) else ""
+
+    @cached_property
+    def _tagged(self) -> Dict[str, Tuple[List[str], str]]:
+        """The tags on each class of the test code, and the class it extends."""
+        out: Dict[str, Tuple[List[str], str]] = {}
+        for path in self.files:
+            if self._TESTS.search(path):
+                text, at = self.text(path), 0
+                for match in _JVM_TYPE.finditer(text):
+                    own = re.findall(r"^@(?:[\w.]+\.)?Tag\(\s*\"([^\"]+)\"\s*\)", text[at : match.end()], re.M)
+                    head = re.match(r"[^{]*", text[match.end():]).group()
+                    base = re.search(r"(?::|,|\bextends)\s*(?:\w+\.)*([A-Z]\w*)", re.sub(r"\([^()]*\)", "()", re.sub(r"^\s*\((?:[^()]|\([^()]*\))*\)", "", head)))
+                    out[match.group(2)] = own, base.group(1) if base else ""
+                    at = match.end()
+        return out
+
+    def _tags(self, name: str) -> List[str]:
+        """A class's tags, with the ones JUnit has it inherit."""
+        out: List[str] = []
+        seen: Set[str] = set()
+        while name in self._tagged and name not in seen:
+            seen.add(name)
+            own, name_of_base = self._tagged[name]
+            out += own
+            name = name_of_base
+        return out
 
     def _classes(self, path: str) -> List[str]:
         """The test classes a file declares that can be run. None for a base class or a helper."""

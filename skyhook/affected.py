@@ -256,7 +256,7 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
                     # One that touches a table needn't be what a migration of it breaks.
                     picks.add(place, f"it{reads.partition('which')[2]}", [] if cause.endswith(".sql") else [cause])
             if strict:  # all of each file
-                starts = [(cause, path, range(1, 1 + max((s["endLine"] or 0 for s in store.symbols_in_file(path)), default=0)) if CODE.search(path) else lines, reads)
+                starts = [(cause, path, range(1, 1 + max((s["endLine"] or 0 for s in store.symbols_in_file(path)), default=0)) if cause == path and CODE.search(path) else lines, reads)
                           for cause, path, lines, reads in starts]
             using = _users(root, store, texts, changes, strict)
             for project in projects:  # and the code that imports what a changed manifest supplies
@@ -553,6 +553,7 @@ def _defined(path: str, text: str) -> Set[Tuple[str, str]]:
     return {(d.scope or "", d.name) for d in found.defs} | {("", name) for name in _CONSTANT.findall(text)}
 
 
+_WORD = re.compile(r"\w+")
 _IMPORTS = re.compile(r"\b(?:import|from|require|use|alias|export)\b")
 
 
@@ -575,19 +576,25 @@ def _users(root: Path, store: Any, texts: Mapping[str, Tuple[str, str]], changes
             stem = PurePosixPath(path).name.partition(".")[0]
             modules.add(PurePosixPath(path).parent.name if stem in ("index", "__init__") else stem)
     names = {n for n in gone if len(n) > 2 and re.fullmatch(r"\w+[?!]?", n) and (strict or not store.find_symbol(n, 1))}
-    wanted = sorted(names | (modules - {""}))
+    wanted = names | (modules - {""})
+    if not wanted:
+        return []
+    words = {n for n in wanted if n.isidentifier()}
     out: List[Tuple[str, str, int]] = []
-    for i in range(0, len(wanted), 200):
-        part = wanted[i:i + 200]
-        word = _any(r"(?<!\w)", part, r"(?!\w)")
-        shown = _git(root, "grep", "-n", "-I", "-z", "--untracked", "--no-color", "-F", *(a for n in part for a in ("-e", n)), "--", check=False)
-        for line in shown.split("\n"):
-            place, _, rest = line.partition("\0")
-            number, _, text = rest.partition("\0")
-            if word and number.isdigit() and CODE.search(place) and not edits.is_comment(place, text):
-                found = next((m.group("name") for m in word.finditer(text) if m.group("name") in names or _IMPORTS.search(text)), None)
-                if found:
-                    out.append((found, place, int(number)))
+    # Not `git grep`: with hundreds of names it takes minutes. The words of a file say at once which of them it has.
+    for place in _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0"):
+        if not CODE.search(place):
+            continue
+        try:
+            text = (root / place).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        here = words.intersection(_WORD.findall(text)) | {n for n in wanted - words if n in text}
+        word = _any(r"(?<!\w)", here, r"(?!\w)")
+        for number, line in enumerate(text.split("\n"), 1) if word else ():
+            found = next((m.group("name") for m in word.finditer(line) if m.group("name") in names or _IMPORTS.search(line)), None)
+            if found and not edits.is_comment(place, line):
+                out.append((found, place, number))
     return out
 
 
@@ -598,18 +605,28 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
     label: Dict[int, str] = {}
     causes: Dict[int, Set[str]] = {}
     types: Set[int] = set()
-    for cause, path, lines, reads in starts:
-        if not store.file_exists(path):
-            continue
+    known_at: Dict[Tuple[str, Tuple[int, ...], bool], Tuple[List[Dict], List[Dict]]] = {}
+
+    def around(path: str, lines: Sequence[int], anywhere: bool) -> Tuple[List[Dict], List[Dict]]:
+        """The symbols at these lines and what reads them, and those of them that are no container."""
         symbols = store.symbols_at(path, lines, callable_first=True)
         try:
             symbols = symbols + _readers(store, root, path, lines, symbols, _CONTAINERS)[0]
         except (OSError, re.error, sqlite3.Error):
             pass
         leaves = [s for s in symbols if (s["structuralKind"] or "") not in _CONTAINERS]
-        if reads and not leaves:  # an import at the top of the file: anything below may use it
+        if anywhere and not leaves:  # an import at the top of the file: anything below may use it
             symbols = store.symbols_at(path, range(1, 1 + max((s["endLine"] or 0 for s in store.symbols_in_file(path)), default=0)), callable_first=True)
             leaves = [s for s in symbols if (s["structuralKind"] or "") not in _CONTAINERS]
+        return symbols, leaves
+
+    for cause, path, lines, reads in starts:
+        if not store.file_exists(path):
+            continue
+        key = (path, tuple(lines), bool(reads))
+        if key not in known_at:
+            known_at[key] = around(*key)
+        symbols, leaves = known_at[key]
         for symbol in leaves or symbols:
             label.setdefault(symbol["id"], symbol["name"] + reads)
             causes.setdefault(symbol["id"], set()).add(cause)
@@ -666,7 +683,8 @@ def _views(store: Any, rows: Mapping[int, Mapping[str, Any]]) -> List[Tuple[int,
     for id, row in rows.items():
         if row["name"] == "body" and row["path"].endswith(".swift") and row["scope"]:
             name = row["scope"].rpartition(".")[2]
-            out += [(s["id"], id) for s in store.symbols_in_file(row["path"]) if s["name"] == name and s["structuralKind"] in ("struct", "class")]
+            starts = [s["startLine"] for s in store.symbols_in_file(row["path"]) if s["name"] == name and s["structuralKind"] in ("struct", "class")]
+            out += [(s["id"], id) for line in starts for s in store.symbols_at(row["path"], [line]) if s["name"] == name]
     return out
 
 
