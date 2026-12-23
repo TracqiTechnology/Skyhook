@@ -246,6 +246,16 @@ class SetupFiles(Edits):
         self.edit(root, "tests/conftest.py", "import pytest\n", "import pytest\nX = 1\n")
         self.assertEqual(self.scope(root), "all")
 
+    def test_everything_of_a_project_leaves_out_the_one_inside_it(self):
+        """pytest goes into any folder, and the tests of the inner one import what only its own setup finds."""
+        robot = {"tools/robot/pyproject.toml": "[project]\nname = \"robot\"\n", "tools/robot/robot.py": "X = 1\n",
+                 "tools/robot/tests/test_robot.py": "import pytest\nfrom robot import X\n\n\ndef test_x():\n    assert X\n"}
+        root = self.repo({**PYTHON, **robot})
+        self.edit(root, "tests/conftest.py", "import pytest\n", "import pytest\nX = 1\n")
+        self.edit(root, "tools/robot/pyproject.toml", "\"robot\"\n", "\"robot\"\ndependencies = [\"rich\"]\n")
+        run = {p["root"]: p["test_commands"] for p in self.report(root)["projects"]}
+        self.assertEqual(run, {"": [["python3", "-m", "pytest", "--ignore=tools/robot"]], "tools/robot": [["python3", "-m", "pytest"]]})
+
     def test_a_test_plan_runs_the_tests_it_adds_or_drops(self):
         root = self.repo(XCODE)
         self.edit(root, "Smoke.xctestplan", '"defaultTestExecutionTimeAllowance": 120', '"defaultTestExecutionTimeAllowance": 240')
@@ -1363,3 +1373,75 @@ class ItsOwnFolders(unittest.TestCase):
         """
         self.assertFalse(self.walks(test % ("Path(t)", "Path(t)")))
         self.assertTrue(self.walks(test % ("HERE", "HERE")))
+
+
+class Started(Edits):
+    """Python code that a test starts as a program, which no import leads to."""
+
+    CODE = {
+        "pyproject.toml": "[project]\nname = \"shop\"\n",
+        "shop/__init__.py": "",
+        "shop/engine.py": "def start(plan):\n    return len(plan)\n",
+        "shop/cli.py": "from shop.engine import start\n\nLIMIT = 3\n\n\ndef main():\n    print(start([1])[:LIMIT])\n\n\nif __name__ == \"__main__\":\n    main()\n",
+        "shop/other.py": "def main():\n    print(1)\n\n\nif __name__ == \"__main__\":\n    main()\n",
+        "tests/test_engine.py": "from shop.engine import start\n\n\ndef test_start():\n    assert start([1]) == 1\n",
+        "tests/test_other.py": "import subprocess\nimport sys\n\n\ndef test_other():\n    subprocess.run([sys.executable, \"-m\", \"shop.other\"], check=True)\n",
+    }
+
+    def after(self, starts, edit=("shop/engine.py", "len(plan)", "len(plan) + 1"), **files):
+        test = f"import subprocess\nimport sys\nfrom pathlib import Path\n\n\ndef test_it(tmp_path):\n    subprocess.run([{starts}], check=True)\n"
+        root = self.repo({**self.CODE, "tests/test_it.py": test, **files})
+        self.edit(root, *edit)
+        found = self.picked(root)
+        self.assertNotIn("test_other.py", found)
+        return found.get("test_it.py")
+
+    def picked(self, root):
+        return {t["path"].rpartition("/")[2]: t["why"] for p in self.report(root)["projects"] for t in p["tests"]}
+
+    def test_a_module(self):
+        self.assertEqual(self.after('sys.executable, "-m", "shop.cli"'), "reaches start")
+
+    def test_one_argument_to_a_line(self):
+        self.assertEqual(self.after('\n        sys.executable,\n        "-m",\n        "shop.cli",\n    '), "reaches start")
+
+    def test_in_one_string(self):
+        self.assertEqual(self.after('"sh", "-c", "python3 -m shop.cli --json"'), "reaches start")
+
+    def test_a_package(self):
+        self.assertEqual(self.after('sys.executable, "-m", "shop"', **{"shop/__main__.py": "from shop.cli import main\n\nmain()\n"}), "reaches start")
+
+    def test_a_file(self):
+        self.assertEqual(self.after('sys.executable, str(Path(__file__).parents[1] / "shop" / "cli.py")'), "reaches start")
+
+    def test_what_the_module_does_outside_its_functions(self):
+        self.assertEqual(self.after('sys.executable, "-m", "shop.cli"', ("shop/cli.py", ":\n    main()\n", ":\n    print(LIMIT)\n    main()\n")), "it runs shop.cli")
+
+    def test_a_message_is_no_module(self):
+        self.assertIsNone(self.after('"git", "commit", "-m", "shop.client"'))
+
+
+class Beans(Edits):
+    """What a container hands a test by its name."""
+
+    CONFIG = ("package shop\n\nconst val POOL = \"cartPool\"\n\nclass CartConfig {\n    @Bean(POOL)\n    fun pool(sizes: Sizes): Pool = Pool(sizes.core)\n\n"
+              "    @Bean\n    fun clock(): Clock = Clock(7)\n}\n\ndata class Sizes(\n    val core: Int = 8,\n)\n")
+
+    def after(self, old, new):
+        test = "package shop\n\nimport org.junit.Test\n\nclass %s(\n    @param:Qualifier(%s) private val it: Any,\n) {\n    @Test\n    fun size() {\n        check(it != null)\n    }\n}\n"
+        root = self.repo({**GRADLE, "core/src/main/kotlin/shop/CartConfig.kt": self.CONFIG,
+                          "core/src/test/kotlin/shop/PoolIT.kt": test % ("PoolIT", "POOL"),
+                          "core/src/test/kotlin/shop/ClockIT.kt": test % ("ClockIT", '"clock"'),
+                          "core/src/test/kotlin/shop/SizesTest.kt": "package shop\n\nimport org.junit.Test\n\nclass SizesTest {\n    @Test\n    fun core() {\n        check(Sizes().core > 0)\n        check(CartConfig().clock() != null)\n    }\n}\n"})
+        self.edit(root, "core/src/main/kotlin/shop/CartConfig.kt", old, new)
+        found = {t["path"].rpartition("/")[2]: t["why"] for p in self.report(root)["projects"] for t in p["tests"]}
+        return found.get("PoolIT.kt"), found.get("ClockIT.kt")
+
+    def test_the_one_that_makes_it_changed(self):
+        self.assertEqual(self.after("Pool(sizes.core)", "Pool(sizes.core + 1)"), ("is given POOL, which pool makes", None))
+
+    def test_what_it_is_made_from_changed(self):
+        self.assertEqual(self.after("Int = 8", "Int = 24"), ("is given POOL, which pool makes", None))
+
+    def test_one_named_by_its_function(self):
+        self.assertEqual(self.after("Clock(7)", "Clock(8)"), (None, "is given clock, which clock makes"))

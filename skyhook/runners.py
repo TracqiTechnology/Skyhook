@@ -62,6 +62,8 @@ class Project:
     known = True
     #: False when the tests run where the source tree isn't.
     beside_source = True
+    #: The folders below ``root`` that are projects of their own with the same tool.
+    nested: Sequence[str] = ()
     #: What it takes from elsewhere, by the name its code imports.
     packages = frozenset()  # type: AbstractSet[str]
 
@@ -660,7 +662,7 @@ class Python(Project):
         if not chosen:
             return []
         if self.pytest:
-            return [["python3", "-m", "pytest"] + ([] if chosen is self.tests else [self.inner(t) for t in chosen])]
+            return [["python3", "-m", "pytest"] + ([f"--ignore={inner}" for inner in self.nested] if chosen is self.tests else [self.inner(t) for t in chosen])]
         # `discover` puts its start folder on the path, so files in one that is not a package
         # may import each other by bare name. Naming files doesn't, so it is added here.
         folders = {str(PurePosixPath(self.inner(t)).parent) for t in chosen}
@@ -916,6 +918,7 @@ def find_projects(top: Path, files: Iterable[str], device: bool = False) -> List
             inside = [f for f in files if not root or f.startswith(root + "/")]
             nested = [r for r, kinds in roots.items() if r != root and (not root or r.startswith(root + "/")) and any(k is kind and (n or k is not Node) for k, n in kinds)]
             project = kind(root, [f for f in inside if not any(f.startswith(n + "/") for n in nested)], top)
+            project.nested = sorted(map(project.inner, nested))
             if kind is Node:
                 project.runner = runner
             projects.append(project)
