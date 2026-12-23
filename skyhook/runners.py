@@ -262,6 +262,7 @@ class Node(Project):
     inputs = re.compile(r"^(?!node_modules/|dist/|build/)(?:.*/)?(?:src|app|lib|test|tests|__tests__|__fixtures__|__mocks__|fixtures|pages|components)/")
     called = re.compile(r"\b(?:vitest|jest)\b|\b(?:npm|pnpm|yarn|bun)\b[^\n]*\b(?:test|verify)")
     _TESTS = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$")
+    _NODES = re.compile(r"^(?:import\s+(?!type\b)[^;\"']*\bfrom\s*|(?:const|let|var)\s[^=\n]*=\s*require\()[\"']node:test[\"']", re.M)
     _BESIDE = re.compile(r"(?:^|/)__tests__/.*\.[cm]?[jt]sx?$")
     bundled = re.compile(r"^(?:next|nuxt|astro|svelte|webpack|rollup|postcss|tailwind)\.config\.\w+$")
     runner = "vitest"  # "" for a package without tests
@@ -294,8 +295,11 @@ class Node(Project):
             return False
         if not self._TESTS.search(path):  # Jest also runs anything in __tests__, where helpers live too
             return self.runner != "vitest" and bool(self._BESIDE.search(path)) and bool(re.search(r"^[ \t]*(?:it|test|describe)\b", self.text(path), re.M))
-        # A Playwright or Cypress spec has the same name but needs a browser and a server.
-        return not re.search(r"@playwright/test|\bcy\.visit\(", self.text(path))
+        # A Playwright or Cypress spec has the same name but needs a browser and a server. Node runs
+        # the tests of its own runner.
+        text = self.text(path)
+        own = self._NODES.search(text) and not re.search(r"[\"'](?:vitest|@jest/globals)[\"']", text)
+        return not own and not re.search(r"@playwright/test|\bcy\.visit\(", text)
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         start = {"vitest": ["npx", "vitest", "run"], "react-scripts": ["npx", "react-scripts", "test", "--watchAll=false"]}.get(

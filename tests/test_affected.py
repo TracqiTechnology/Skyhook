@@ -397,6 +397,65 @@ class WebChanges(Case):
         self.edit(root, "src/price.test.ts", "price(1)", "price(3)")
         self.assertNotIn("cart", self.picked(root))
 
+    def test_data_that_only_untested_code_reads_follows_the_rule_for_code(self):
+        # A ledger that a script checks, changed along with the feature it lists.
+        root = self.repo({**WEB, "tests/journeys.json": "[1]\n", "tools/check.mjs": "export const ledger = 'tests/journeys.json'\n"})
+        self.write(root, {"tests/journeys.json": "[1, 2]\n"})
+        self.assertIn("plain", self.picked(root), "on its own, nothing says which test it needs")
+        self.edit(root, "src/menu.ts", "return 1", "return 2")
+        self.assertIn("menu", self.picked(root))
+        self.assertNotIn("plain", self.picked(root))
+        self.assertEqual(self.report(root)["untested"], ["tests/journeys.json"])
+        self.write(root, {"tests/table.json": "[]\n"})  # named nowhere, so any test may read it
+        self.assertIn("plain", self.picked(root))
+
+    def test_a_test_of_nodes_own_runner_is_not_for_vitest(self):
+        # Vitest fails when all it is given are files it doesn't run.
+        root = self.repo({**WEB, "scripts/lock.mjs": "export function lock() {\n  return 1\n}\n",
+                          "scripts/lock.test.mjs": "import { test } from 'node:test'\nimport { lock } from './lock.mjs'\ntest('x', () => { lock() })\n",
+                          "scripts/old.test.cjs": "const test = require(\"node:test\")\ntest('x', () => {})\n"})
+        self.edit(root, "scripts/lock.mjs", "return 1", "return 2")
+        shown = str(self.report(root)["projects"])
+        self.assertNotIn("lock.test.mjs", shown)
+        self.assertNotIn("old.test.cjs", shown)
+
+    def test_a_vitest_test_that_only_mentions_nodes_runner_is_still_one(self):
+        for text in ("const source = \"import { test } from 'node:test'\"", "// ported from \"node:test\"",
+                     "import type { TestContext } from 'node:test'", "const source = `\nimport { test } from 'node:test'\n`"):
+            with self.subTest(text):
+                root = self.repo({**WEB, "src/conv.test.ts": f"import {{ it }} from 'vitest'\nimport {{ menu }} from './menu'\n{text}\nit('x', () => {{ menu() }})\n"})
+                self.edit(root, "src/menu.ts", "return 1", "return 2")
+                self.assertIn("conv", self.picked(root))
+
+    def test_only_the_path_of_a_data_file_says_who_reads_it(self):
+        for text, whole in (("load('data.json')", True), ("load('other/data.json')", True), ("load('../src/data.json')", False),
+                            ("load('src/data.json')", False), ("1 // see src/data.json", True), ("1 // see `src/data.json`", True),
+                            ("load('./data.json')", True)):
+            with self.subTest(text):
+                root = self.repo({**WEB, "src/data.json": "[1]\n", "tools/load.mjs": f"export const table = {text}\n"})
+                self.write(root, {"src/data.json": "[2]\n"})
+                self.edit(root, "src/menu.ts", "return 1", "return 2")
+                self.assertEqual("plain" in self.picked(root), whole)
+
+    def test_a_partial_path_is_the_nearest_file_that_has_it(self):
+        for near, whole in ((False, False), (True, True)):
+            with self.subTest(near):
+                root = self.repo({**WEB, "src/data/x.json": "[1]\n", "src/other/load.mjs": "export const table = load('data/x.json')\n",
+                                  **({"src/other/data/x.json": "[1]\n"} if near else {})})
+                self.write(root, {"src/data/x.json": "[2]\n"})
+                self.edit(root, "src/menu.ts", "return 1", "return 2")
+                self.assertEqual("plain" in self.picked(root), whole)
+
+    def test_the_same_path_inside_another_module_is_another_file(self):
+        root = self.repo({"mix.exs": "", **{f"apps/{app}/{name}": text for app in "ab" for name, text in {
+            "mix.exs": "", "priv/rates.json": "1\n", "test/plain_test.exs": f"defmodule {app.upper()}.PlainTest do\nend\n",
+            "lib/x.ex": f"defmodule {app.upper()}.X do\n  def x, do: 1\nend\n",
+            "test/x_test.exs": f"defmodule {app.upper()}.XTest do\n  test \"x\" do\n    {app.upper()}.X.x()\n  end\nend\n"}.items()},
+            "apps/b/lib/load.ex": 'defmodule B.Load do\n  def load, do: File.read!("priv/rates.json")\nend\n'})
+        self.write(root, {"apps/a/priv/rates.json": "2\n"})
+        self.edit(root, "apps/a/lib/x.ex", "do: 1", "do: 2")
+        self.assertIn("apps/a/test/plain_test.exs", str(self.report(root)["projects"]))
+
     def test_imported_data_and_snapshots(self):
         root = self.repo({**WEB, "src/prices.json": "[1]\n", "src/price.ts": "import table from './prices.json'\n" + WEB["src/price.ts"],
                           "src/__snapshots__/menu.test.ts.snap": "a\n"})
