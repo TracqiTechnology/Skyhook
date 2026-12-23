@@ -56,6 +56,39 @@ class AstExtractSwiftTests(unittest.TestCase):
         self.assertIn("bar", {c.callee_name for c in fa.calls})
 
 
+@unittest.skipUnless(_has("Kotlin"), "kotlin grammar not installed")
+class KotlinTheGrammarRejectsTests(unittest.TestCase):
+    """Valid Kotlin that ends in a parse error, and took the whole class with it."""
+
+    def defs(self, body):
+        source = "package shop\n\nclass Till(val open: Int) {\n" + body + "\n    private fun count(tag: String) = 1\n}\n\nfun top() = 2\n"
+        found = extract_file("Till.kt", "Kotlin", source.encode())
+        self.assertIn(("count", "Till", "method", source[:source.index("fun count")].count("\n") + 1),
+                      [(d.name, d.scope, d.structural_kind, d.start_line) for d in found.defs], body)
+        self.assertIn(("top", None), [(d.name, d.scope) for d in found.defs], body)
+        return found
+
+    def test_a_modifier_used_as_a_name(self):
+        found = self.defs("    fun one(x: Int) {\n        val open = Page()\n        open.close(1)\n        open(2)\n        internal = x\n        run { public -> x }\n    }")
+        self.assertEqual([(c.callee_name, c.qualifier) for c in found.calls if c.kind == "call" and c.callee_name in ("close", "open")], [("close", "open"), ("open", None)])
+        self.assertEqual([d.signature for d in found.defs if d.name == "one"], ["fun one(x: Int) {"])
+
+    def test_set_and_get_called_below_a_property(self):
+        found = self.defs("    fun one() {\n        val seen = Seen()\n        set(page(1), 2)\n        val next = seen\n        get(next)\n    }")
+        self.assertEqual([c.callee_name for c in found.calls if c.callee_name in ("set", "get")], ["set", "get"])
+
+    def test_a_class_body_that_ends_on_its_members_line(self):
+        found = self.defs("    val a = object : Clock { override fun now() = 5 }\n    class Tray { fun pull() { count(\"}\") } }\n    interface Lid { fun lift(): Int }")
+        self.assertEqual({(d.name, d.scope) for d in found.defs if d.name in ("pull", "lift")}, {("pull", "Tray"), ("lift", "Lid")})
+
+    def test_the_accessors_of_a_property_are_left_as_they_are(self):
+        self.defs("    var a: Int = 1\n        get() = field + 1\n        set(value) { field = value }\n    var b = 2\n        private set\n    fun two() { open.close() }")
+
+    def test_strings_and_comments_are_no_code(self):
+        found = self.defs("    // open.close()\n    fun one() { fetch(\"open.close()\"); open.close(\"class A { b }\") }")
+        self.assertEqual([c.callee_name for c in found.calls if c.callee_name in ("close", "fetch")], ["fetch", "close"])
+
+
 class AstExtractBreadthTests(unittest.TestCase):
     """Each language: a def, a call, and an import extract (grammar-guarded)."""
 

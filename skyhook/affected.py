@@ -597,13 +597,13 @@ def _lines(root: Path, wanted: Sequence[str]) -> Iterable[Tuple[str, int, str]]:
             yield from ((place, number, line) for number, line in enumerate(text.split("\n"), 1))
 
 
-_CONSTANT = re.compile(r"^(?:(?:export|const|let|var|val|private|internal|public|static|final)[ \t]+)*([A-Za-z_]\w*)[ \t]*(?::[^=\n]+)?=(?!=)", re.M)
+_CONSTANT = re.compile(r"^(?:(?:export|const|let|var|val|internal|public|static|final)[ \t]+)*([A-Za-z_]\w*)[ \t]*(?::[^=\n]+)?=(?!=)", re.M)
 
 
 def _defined(path: str, text: str) -> Set[Tuple[str, str]]:
-    """``(what it is in, name)`` for all a file defines. What is at the top is in ``""``."""
+    """``(what it is in, name)`` for all a file defines that another can use. What is at the top is in ``""``."""
     found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"))
-    return {(d.scope or "", d.name) for d in found.defs} | {("", name) for name in _CONSTANT.findall(text)}
+    return {(d.scope or "", d.name) for d in found.defs if not d.private} | {("", name) for name in _CONSTANT.findall(text)}
 
 
 _IMPORTS = re.compile(r"\b(?:import|from|require|use|alias|export)\b")

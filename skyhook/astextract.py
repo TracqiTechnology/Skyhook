@@ -25,7 +25,7 @@ from importlib import resources
 from typing import Dict, List, Optional, Tuple
 
 from . import endpoints as _endpoints
-from . import grammars, terms
+from . import grammars, kotlin, terms
 
 # Skyhook language string -> query subdirectory name.
 _LANG_DIR: Dict[str, str] = {
@@ -95,6 +95,8 @@ class SymbolDef:
     # The type an extension function extends ("Vehicle" in `fun Vehicle.toJson()`);
     # one declared inside a class (``scope`` set) is callable only within it.
     receiver: Optional[str] = None
+    # Only its own file can use it.
+    private: bool = False
 
 
 @dataclass
@@ -169,6 +171,15 @@ def _query_source(lang_dir: str, name: str, ext: str) -> Optional[str]:
 def _structural_kind(capture_name: str) -> str:
     # "definition.function" -> "function"; "definition.class" -> "class".
     return capture_name.split(".", 1)[1] if "." in capture_name else capture_name
+
+
+_ANNOTATION = re.compile(rb"@[\w.:]+(?:\([^)]*\))?")
+_PRIVATE = re.compile(rb"\b(?:private|fileprivate|defp|defmacrop)\b(?!\()")  # Swift reads a `private(set)` one
+
+
+def _is_private(before_name: bytes) -> bool:
+    """Whether the modifiers in front of a declared name keep it to its own file."""
+    return bool(_PRIVATE.search(_ANNOTATION.sub(b"", before_name)))
 
 
 def _signature(node, source: bytes) -> str:
@@ -330,6 +341,10 @@ def extract_file(path: str, language: str, source: bytes,
     result.parsed = True
     root = tree.root_node
     result.had_error = bool(getattr(root, "has_error", False))
+    repaired = kotlin.repaired(source) if result.had_error and language == "Kotlin" else source
+    if repaired != source:
+        root = parser.parse(repaired).root_node
+        result.had_error = bool(getattr(root, "has_error", False))
 
     # Where each definition's own name sits, so a later pass never takes the
     # name in `def run(x)` or `class Foo` for a call to, or a use of, itself.
@@ -364,6 +379,7 @@ def extract_file(path: str, language: str, source: bytes,
                     signature=_signature(anchor, source),
                     start_byte=anchor.start_byte,
                     end_byte=anchor.end_byte,
+                    private=_is_private(source[anchor.start_byte:name_node.start_byte]),
                 )
             )
             def_by_name_start[name_node.start_byte] = result.defs[-1]
@@ -492,6 +508,12 @@ def extract_file(path: str, language: str, source: bytes,
                 count += 1
             if count >= _REFS_CAP:
                 break
+
+    if repaired != source:
+        for d in result.defs:
+            d.name, d.scope = kotlin.named(d.name), d.scope and kotlin.named(d.scope)
+        for c in result.calls:
+            c.callee_name, c.enclosing, c.qualifier = kotlin.named(c.callee_name), c.enclosing and kotlin.named(c.enclosing), c.qualifier and kotlin.named(c.qualifier)
 
     # --- endpoints served and called, for wire edges (see skyhook.endpoints) ---
     result.endpoints = _endpoints.extract(language, root, source, result.defs, ext,

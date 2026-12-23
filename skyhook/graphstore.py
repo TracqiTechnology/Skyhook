@@ -23,7 +23,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS symbols (
     start_line INTEGER,
     end_line INTEGER,
     signature TEXT,
-    receiver TEXT
+    receiver TEXT,
+    private INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY,
@@ -306,10 +307,10 @@ class GraphStore:
             kind = self._record_symbol_kind(record, d.name)
             scur = self.conn.execute(
                 "INSERT OR IGNORE INTO symbols"
-                "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature, receiver)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature, receiver, private)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (uid, file_id, d.name, kind, d.structural_kind, d.scope,
-                 d.start_line, d.end_line, d.signature, getattr(d, "receiver", None)),
+                 d.start_line, d.end_line, d.signature, getattr(d, "receiver", None), int(getattr(d, "private", False))),
             )
             sid = scur.lastrowid or self.conn.execute(
                 "SELECT id FROM symbols WHERE symbol_uid=?", (uid,)

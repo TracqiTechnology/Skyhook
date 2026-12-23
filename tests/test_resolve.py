@@ -173,6 +173,28 @@ class KotlinResolveTests(unittest.TestCase):
             self.assertEqual(rows[0]["target_path"], "app/Car.kt")
             store.close()
 
+    def test_another_files_private_function_is_never_the_target(self):
+        for language, files in {
+            "Kotlin": {"a/PageTest.kt": "package a\n\nclass PageTest {\n    @Suppress(\"x\")\n    private fun count(tag: String) = 1\n    fun one() = count(\"a\")\n    fun total() = 2\n}\n",
+                       "a/RowsTest.kt": "package a\n\nfun rows(xs: List<Int>) = xs.count(1) + total()\n"},
+            "Swift": {"a/PageTest.swift": "class PageTest {\n    fileprivate func count(_ tag: String) -> Int { 1 }\n    func one() -> Int { count(\"a\") }\n    func total() -> Int { 2 }\n}\n",
+                      "a/RowsTest.swift": "func rows(_ xs: [Int]) {\n    xs.count(1)\n    total()\n}\n"},
+        }.items():
+            if not _has(language):
+                continue
+            with self.subTest(language), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _git_init(root)
+                (root / "a").mkdir()
+                for name, text in files.items():
+                    (root / name).write_text(text)
+                store = _build(root)
+                resolve_calls(store)
+                test, rows = files
+                self.assertEqual([r["target"] for r in _resolution_of(store, "count", test)], ["count"], "its own file calls it")
+                self.assertEqual([r["target"] for r in _resolution_of(store, "count", rows)], [None])
+                self.assertEqual([r["target"] for r in _resolution_of(store, "total", rows)], ["total"])
+
     def test_same_package_resolves_without_import(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = _build(self._repo(tmp))
