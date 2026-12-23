@@ -1,6 +1,8 @@
+import time
 import unittest
+from unittest import mock
 
-from skyhook import grammars
+from skyhook import grammars, kotlin
 from skyhook.astextract import extract_file
 
 
@@ -54,6 +56,114 @@ class AstExtractSwiftTests(unittest.TestCase):
         self.assertIn(("render", "method", "FooView"), names)
         self.assertIn("UIKit", [i.target for i in fa.imports])
         self.assertIn("bar", {c.callee_name for c in fa.calls})
+
+
+@unittest.skipUnless(_has("Kotlin"), "kotlin grammar not installed")
+class KotlinTheGrammarRejectsTests(unittest.TestCase):
+    """Valid Kotlin that ends in a parse error, and took the whole class with it."""
+
+    def defs(self, body):
+        source = "package shop\n\nclass Till(val open: Int) {\n" + body + "\n    private fun count(tag: String) = 1\n}\n\nfun top() = 2\n"
+        found = extract_file("Till.kt", "Kotlin", source.encode())
+        self.assertIn(("count", "Till", "method", source[:source.index("fun count")].count("\n") + 1),
+                      [(d.name, d.scope, d.structural_kind, d.start_line) for d in found.defs], body)
+        self.assertIn(("top", None), [(d.name, d.scope) for d in found.defs], body)
+        return found
+
+    def test_a_modifier_used_as_a_name(self):
+        found = self.defs("    fun one(x: Int) {\n        val open = Page()\n        open.close(1)\n        open(2)\n        internal = x\n        run { public -> x }\n    }")
+        self.assertEqual([(c.callee_name, c.qualifier) for c in found.calls if c.kind == "call" and c.callee_name in ("close", "open")], [("close", "open"), ("open", None)])
+        self.assertEqual([d.signature for d in found.defs if d.name == "one"], ["fun one(x: Int) {"])
+
+    def test_set_and_get_called_below_a_property(self):
+        found = self.defs("    fun one() {\n        val seen = Seen()\n        set(page(1), 2)\n        val next = seen\n        get(next)\n    }")
+        self.assertEqual([c.callee_name for c in found.calls if c.callee_name in ("set", "get")], ["set", "get"])
+
+    def test_a_class_body_that_ends_on_its_members_line(self):
+        found = self.defs("    val a = object : Clock { override fun now() = 5 }\n    class Tray { fun pull() { count(\"}\") } }\n    interface Lid { fun lift(): Int }")
+        self.assertEqual({(d.name, d.scope) for d in found.defs if d.name in ("pull", "lift")}, {("pull", "Tray"), ("lift", "Lid")})
+
+    def test_the_accessors_of_a_property_are_left_as_they_are(self):
+        self.defs("    var a: Int = 1\n        get() = field + 1\n        set(value) { field = value }\n    var b = 2\n        private set\n    fun two() { open.close() }")
+
+    def test_strings_and_comments_are_no_code(self):
+        found = self.defs("    // open.close()\n    fun one() { fetch(\"open.close()\"); open.close(\"class A { b }\") }")
+        self.assertEqual([c.callee_name for c in found.calls if c.callee_name in ("close", "fetch")], ["fetch", "close"])
+
+    def test_nothing_the_grammar_did_find_is_lost(self):
+        broken = "\nfun odd(x: Any) = x as? (\n"
+        for body in ("object Empty {\n    }\n\n    fun rows() { check(tally() == 1) }",
+                     "object Empty {\n        // nothing yet\n    }\n    fun rows() = tally()",
+                     "var a: Map<String, (Int) -> Unit> = mapOf()\n        set(v: Map<String, (Int) -> Unit>) { field = v }\n    fun rows() = tally()",
+                     "enum class E {\n        A, B;\n    }\n    fun rows() = tally()",
+                     "fun rows() = tally()\n    val s = object : X { val f = { x: Int -> x } }"):
+            with self.subTest(body):
+                source = ("class Rows {\n    " + body + "\n}\n" + broken).encode()
+                with mock.patch("skyhook.kotlin.repaired", lambda source: source):
+                    first = extract_file("Rows.kt", "Kotlin", source)
+                found = extract_file("Rows.kt", "Kotlin", source)
+                self.assertLessEqual({d.name for d in first.defs}, {d.name for d in found.defs})
+                self.assertLessEqual({(c.callee_name, c.line) for c in first.calls}, {(c.callee_name, c.line) for c in found.calls})
+                self.assertEqual([found.defs[c.enclosing_index].name for c in found.calls if c.callee_name == "tally"], ["rows"])
+
+    def test_a_name_in_backticks_is_kept(self):
+        found = self.defs("    fun `the values stay open, then close`() { open.close() }")
+        self.assertIn("`the values stay open, then close`", [d.name for d in found.defs])
+
+    def test_a_large_file_takes_no_longer_than_its_size(self):
+        began = time.monotonic()
+        for source in (b"class " * 20000, b"class A {\n" * 4400, b"class A { " * 2000 + b"}" * 2000):
+            kotlin.repaired(source)
+        self.assertLess(time.monotonic() - began, 3)
+
+
+class PrivateTests(unittest.TestCase):
+    def private(self, language, ext, source):
+        if not _has(language):
+            self.skipTest(f"no {language} grammar")
+        return {d.name for d in extract_file("a" + ext, language, source.encode()).defs if d.private}
+
+    def test_what_only_its_file_can_use(self):
+        self.assertEqual(self.private("Kotlin", ".kt", """
+            class Till {
+                @Suppress("x") private suspend fun <T> tally() = 1
+                @Deprecated("use shown() (private API)")
+                fun one() = 1
+                @Test
+                // was private before
+                fun two() = 2
+            }
+            private class Tray { fun three() = 3 }
+        """), {"tally", "Tray"})
+        self.assertEqual(self.private("Java", ".java", """
+            class Till {
+                @Deprecated(since = "x") private static int tally() { return 1; }
+                @Deprecated(since = "(1) private") public static int one() { return 1; }
+                public /* not private */ static int two() { return 1; }
+            }
+        """), {"tally"})
+        self.assertEqual(self.private("Swift", ".swift", """
+            class Till {
+                fileprivate func tally() -> Int { 1 }
+                private struct Tray {}
+                @available(*, deprecated, message: "use shown() (private API)") func one() -> Int { 1 }
+                private(set) var two = 2
+            }
+        """), {"tally", "Tray"})
+
+    def test_what_another_file_can_still_use(self):
+        self.assertEqual(self.private("Go", ".go", "package k\n\nfunc (private *Key) Sign() int { return 1 }\n"), set())
+        self.assertEqual(self.private("TypeScript", ".ts", "export class Page { private go() { return 1; } }\n"), set())
+        self.assertEqual(self.private("Elixir", ".ex", """
+            defmodule Rows do
+              defmacro __using__(_) do
+                quote do
+                  defp quoted(x), do: x
+                end
+              end
+              defp tally(x) when x > 1, do: x
+            end
+        """), {"tally"})
 
 
 class AstExtractBreadthTests(unittest.TestCase):

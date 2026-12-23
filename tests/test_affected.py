@@ -704,6 +704,18 @@ class AlreadyTested(Case):
         self.edit(root, "src/menu.ts", "return 1", "return 2")
         self.assertEqual(sorted(self.picked(root, *given)), ["menu", "price", "tree"])
 
+    @unittest.skipUnless(grammars.get_language("Kotlin", ""), "needs the Kotlin grammar")
+    def test_a_test_with_private_helpers_picks_only_itself(self):
+        page = "package shop\n\nprivate fun count(tag: String) = 1\n\nclass {0}Test {{\n    @Test fun rows() {{\n        check(listOf(1).count {{ it > 0 }} == {1})\n    }}\n}}\n"
+        tests = {f"core/src/test/kotlin/shop/{name}Test.kt": page.format(name, 1) for name in ("Page", "Menu", "Till")}
+        root = self.repo({**GradleChanges.LAYERS, **tests})
+        for path in tests:
+            self.edit(root, path, "== 1", "== 2")
+        tested = self.passed(root)
+        self.assertEqual(sorted(self.picked(root)), ["MenuTest", "PageTest", "TillTest"])
+        self.edit(root, "core/src/test/kotlin/shop/PageTest.kt", "== 2", "== 3")
+        self.assertEqual(self.picked(root, "--tested", tested), {"PageTest": "changed"})
+
     def test_one_that_failed_is_left_out_when_the_change_no_longer_needs_it(self):
         root = self.repo(WEB)
         self.price(root)

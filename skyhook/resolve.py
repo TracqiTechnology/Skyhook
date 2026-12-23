@@ -37,7 +37,7 @@ full pass over ~100k calls stays well under a second.
 from __future__ import annotations
 
 import posixpath
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 # structural kinds a call can bind to (functions/methods + constructor-style class calls).
 _CALLABLE = ("function", "method", "class", "struct", "constant", "module")
@@ -76,6 +76,7 @@ class _Indexes:
         # (type, name) -> extension functions of that type (`fun Vehicle.toJson()`).
         self.by_receiver_name: Dict[Tuple[str, str], List[Tuple[int, int]]] = {}
         self.sym_name: Dict[int, str] = {}
+        self.private: Set[int] = set()
         self.file_pkg: Dict[int, Optional[str]] = {}
         self.file_path: Dict[int, str] = {}
         self.file_lang: Dict[int, Optional[str]] = {}
@@ -98,7 +99,7 @@ class _Indexes:
                 self.pkg_files.setdefault(row["package"], set()).add(row["id"])
 
         rows = conn.execute(
-            "SELECT id, name, file_id, structural_kind, scope, receiver FROM symbols"
+            "SELECT id, name, file_id, structural_kind, scope, receiver, private FROM symbols"
         ).fetchall()
         for row in rows:
             if row["structural_kind"] == "object" and row["scope"]:
@@ -106,6 +107,8 @@ class _Indexes:
         for row in rows:
             self.sym_scope[row["id"]] = row["scope"]
             self.sym_name[row["id"]] = row["name"]
+            if row["private"]:
+                self.private.add(row["id"])
             entry = (row["id"], row["file_id"])
             if row["structural_kind"] in _TYPES:
                 self.by_type_name.setdefault(row["name"], []).append(entry)
@@ -197,8 +200,14 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
             by_stage["scip"] = by_stage.get("scip", 0) + 1
             continue
         name = call["callee_name"]
+        file_id = call["src_file_id"]
+
+        def usable(found: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
+            """Those that are not private to another file."""
+            return [c for c in found if c[0] not in idx.private or c[1] == file_id]
+
         # A type reference binds to a type; a call to anything callable.
-        candidates = (idx.by_type_name if call["kind"] == "ref" else idx.by_name).get(name)
+        candidates = usable((idx.by_type_name if call["kind"] == "ref" else idx.by_name).get(name, ()))
         if not candidates:
             external += 1
             continue
@@ -208,7 +217,6 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
             external += 1
             continue
 
-        file_id = call["src_file_id"]
         qualifier = call["qualifier"]
         pools: List[Tuple[str, List[Tuple[int, int]]]] = []
 
@@ -224,7 +232,7 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
             # so only from the class's own file.
             extensions = [c for c in idx.by_receiver_name.get((typed, name), ())
                           if idx.sym_scope.get(c[0]) is None or c[1] == file_id]
-            of_type = [c for c in dict.fromkeys(idx.by_scope_name.get((typed, name), []) + extensions)
+            of_type = [c for c in usable(dict.fromkeys(idx.by_scope_name.get((typed, name), []) + extensions))
                        if _reachable(idx, file_id, c[1], production)]
             if of_type:
                 candidates = of_type
@@ -256,7 +264,7 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
             else:
                 q_last = qualifier.rsplit(".", 1)[-1]
                 # The whole qualifier first: a full module name identifies one scope.
-                qualified = idx.by_scope_name.get((qualifier, name)) or idx.by_scope_name.get((q_last, name), [])
+                qualified = usable(idx.by_scope_name.get((qualifier, name), ())) or usable(idx.by_scope_name.get((q_last, name), ()))
             if len(qualified) > 1:
                 # Several scopes named Foo: prefer the one this file aliases or
                 # imports by name, then any the caller can see.
