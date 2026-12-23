@@ -413,7 +413,8 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
     """Register the read-only graph tools on a FastMCP server. Returns the server.
 
     ``tools`` is ``"core"`` (:data:`CORE_TOOLS`) or ``"all"`` (adds find_symbol,
-    search, symbols_in_file, callees_of, blast_radius, file_exists, graph_stats).
+    search, symbols_in_file, callees_of, blast_radius, implementations, file_exists,
+    graph_stats).
 
     ``map_data`` is the loaded ``.skyhook/map.json``; when present it enables the
     ``route`` tool (task -> orientation pack). When absent, ``route`` is still
@@ -512,7 +513,11 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
         """Symbols that call or use `name`, precise edges first. Prefer this over
         grepping for the name. A row with `"kind": "ref"` names the type (as a
         parameter, property or supertype) without calling it, which is how an
-        injected interface is used. Each row carries a `resolution` grade
+        injected interface is used; "value" passes `name` on or reads it without
+        a call; "field" or "reads" reads the field `name`; "event" publishes what
+        the listener `name` takes; "message" sends what the GenServer clause
+        `name` handles. A row with `via` calls the method
+        `name` overrides or implements. Each row carries a `resolution` grade
         (scip, same_file, qualified, imported and same_package are precise; global and
         candidate are heuristic guesses); `byResolution` counts all of them.
         `strict` drops candidate edges. `total` is every caller; when `truncated`,
@@ -530,8 +535,10 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
         rows = []
         for e in page:
             row = {"name": e.get("name"), "path": e.get("path"), "line": e.get("line"), "resolution": e.get("resolution")}
-            if e.get("kind") == "ref":
-                row["kind"] = "ref"
+            if e.get("kind") not in (None, "call"):
+                row["kind"] = e["kind"]
+            if e.get("via"):
+                row["via"] = e["via"]
             rows.append(row)
         return _paged_result({"symbol": name, "byResolution": grades}, "callers", rows, len(edges), offset)
 
@@ -589,6 +596,19 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
             "truncated": len(shown) < len(files),
         }
         return _fit(payload, [(payload, "files", 1)])
+
+    @extra
+    def implementations(name: str, supertypes: bool = False, limit: int = 40, offset: int = 0) -> str:
+        """The types that extend or implement the type `name`, or the methods that
+        override or implement the method `name` (`Repository.save`), at any depth,
+        nearest first. With `supertypes`, the other way: what `name` extends,
+        implements or overrides. Rows carry the same `resolution` grades as
+        callers_of."""
+        rows = store.supertypes(name) if supertypes else store.implementations(name)
+        page, offset, _limit = _page(rows, limit, offset)
+        shown = [{k: r[k] for k in ("name", "scope", "path", "line", "depth", "resolution") if r.get(k) is not None}
+                 for r in page]
+        return _paged_result({"symbol": name}, "supertypes" if supertypes else "implementations", shown, len(rows), offset)
 
     @extra
     def file_exists(path: str) -> str:

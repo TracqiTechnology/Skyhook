@@ -388,7 +388,7 @@ def _annotated_defs(store: Any, root: Optional[Path], hunks: Mapping[str, Sequen
                 continue
             row = store.conn.execute(
                 "SELECT s.id FROM symbols s JOIN files f ON s.file_id=f.id WHERE f.path=? AND s.start_line > ? "
-                "AND s.start_line <= ? ORDER BY s.start_line LIMIT 1",
+                "AND s.start_line <= ? AND s.structural_kind IS NOT 'field' ORDER BY s.start_line LIMIT 1",
                 (path, number, number + 4),
             ).fetchone()
             if row is not None:
@@ -462,7 +462,7 @@ def _named_sites(store: Any, names: Sequence[str]) -> List[Dict[str, Any]]:
     for name in dict.fromkeys(n for n in names if n):
         row = store.conn.execute(
             "SELECT f.path, s.start_line FROM symbols s JOIN files f ON s.file_id=f.id "
-            "WHERE s.name=? AND f.is_test=0 ORDER BY s.start_line LIMIT 1",
+            "WHERE s.name=? AND f.is_test=0 AND s.structural_kind IS NOT 'field' ORDER BY s.start_line LIMIT 1",
             (name,),
         ).fetchone()
         out.append({"name": name, "path": row[0] if row else None, "line": row[1] if row else None})

@@ -16,11 +16,17 @@ ladder from binding the call to a repo symbol the index also covered
 (``line.trim()`` is ``String#trim``, not the repo's own ``trim``). A source file changed
 after the index was written is left to the ladder, since its lines may have moved:
 a file newer than the index when it is read, or whose content has changed since.
+
+What the index says a symbol implements (``Relationship.is_implementation``: a
+type's supertypes, a method's overridden method or protocol requirement) is kept
+too (``scip_rels``), when both ends are defined in it; :mod:`skyhook.links` turns
+those into links.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
@@ -126,10 +132,38 @@ def _occurrence(buf: bytes, start: int, end: int) -> Optional[Tuple[str, int, bo
     return symbol, start_line, bool(roles & _ROLE_DEFINITION)
 
 
-def _document(buf: bytes, start: int, end: int) -> Document:
+#: ``(symbol, the symbol it implements, is also a reference)``: a SymbolInformation's
+#: relationship with ``is_implementation`` set.
+Relationship = Tuple[str, str, bool, str]  # symbol, the one it implements, is_reference, the document saying so
+
+
+def _implements(buf: bytes, start: int, end: int, out: List[Relationship]) -> None:
+    """The implementation relationships of the ``SymbolInformation`` in ``buf[start:end]``."""
+    symbol = ""
+    found: List[Tuple[str, bool]] = []
+    for field, wire, value in _fields(buf, start, end):
+        if field == 1 and wire == 2:
+            symbol = _text(buf, value)
+        elif field == 4 and wire == 2:
+            parent, reference, implementation = "", False, False
+            for sub, sub_wire, sub_value in _fields(buf, value[0], value[1]):  # type: ignore[index]
+                if sub == 1 and sub_wire == 2:
+                    parent = _text(buf, sub_value)
+                elif sub == 2 and sub_wire == 0:
+                    reference = bool(sub_value)
+                elif sub == 3 and sub_wire == 0:
+                    implementation = bool(sub_value)
+            if parent and implementation and not parent.startswith("local "):
+                found.append((parent, reference))
+    if symbol and not symbol.startswith("local "):
+        out.extend((symbol, parent, reference, "") for parent, reference in found)
+
+
+def _document(buf: bytes, start: int, end: int, relationships: Optional[List[Relationship]] = None) -> Document:
     path = ""
     defs: List[Tuple[str, int]] = []
     refs: List[Tuple[str, int]] = []
+    said: List[Relationship] = []  # this document's, until its path is known
     for field, wire, value in _fields(buf, start, end):
         if field == 1 and wire == 2:
             path = _text(buf, value)
@@ -137,12 +171,19 @@ def _document(buf: bytes, start: int, end: int) -> Document:
             occurrence = _occurrence(buf, value[0], value[1])  # type: ignore[index]
             if occurrence is not None:
                 (defs if occurrence[2] else refs).append((occurrence[0], occurrence[1]))
+        elif field == 3 and wire == 2 and relationships is not None:
+            _implements(buf, value[0], value[1], said)  # type: ignore[index]
+    if relationships is not None:
+        relationships.extend((symbol, parent, reference, path) for symbol, parent, reference, _doc in said)
     return path, defs, refs
 
 
-def read_index(data: bytes) -> Tuple[str, List[Document]]:
+def read_index(data: bytes, relationships: Optional[List[Relationship]] = None) -> Tuple[str, List[Document]]:
     """``(metadata.project_root, documents)`` of a SCIP ``Index``. Several indexes
-    concatenated into one file read as one, as protobuf merges them."""
+    concatenated into one file read as one, as protobuf merges them. With
+    ``relationships``, each symbol's implementation relationships are added to it,
+    from whichever document holds them (scip-swift writes one for an extension in
+    the extension's document)."""
     project_root = ""
     documents: List[Document] = []
     for field, wire, value in _fields(data, 0, len(data)):
@@ -151,7 +192,7 @@ def read_index(data: bytes) -> Tuple[str, List[Document]]:
                 if sub == 3 and sub_wire == 2:
                     project_root = _text(data, sub_value)
         elif field == 2 and wire == 2:
-            documents.append(_document(data, value[0], value[1]))  # type: ignore[index]
+            documents.append(_document(data, value[0], value[1], relationships))  # type: ignore[index]
     return project_root, documents
 
 
@@ -270,13 +311,18 @@ def sync(store, root: Path, paths: Sequence[str]) -> bool:
     if stamp == _recorded(store):
         _cover_late_files(store, root)
         return False
-    docs, rows = _read(store, root, stamp)
+    docs, rows, rels = _read(store, root, stamp)
     conn = store.conn
     conn.execute("DELETE FROM scip_refs")
     conn.execute("DELETE FROM scip_docs")
+    conn.execute("DELETE FROM scip_rels")
     conn.executemany("INSERT INTO scip_docs(path, content_hash, index_mtime) VALUES(?, ?, ?)", docs)
     conn.executemany(
         "INSERT INTO scip_refs(path, line, name, def_path, def_line) VALUES(?, ?, ?, ?, ?)", rows
+    )
+    conn.executemany(
+        "INSERT INTO scip_rels(path, line, name, parent_path, parent_line, parent_name, is_type, is_reference, doc_path)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)", rels
     )
     conn.execute(
         "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -286,23 +332,24 @@ def sync(store, root: Path, paths: Sequence[str]) -> bool:
 
 
 def _read(store, root: Path, stamp: Dict[str, List[int]]):
-    """The ``scip_docs`` and ``scip_refs`` rows the indexes in ``stamp`` give."""
+    """The ``scip_docs``, ``scip_refs`` and ``scip_rels`` rows the indexes in ``stamp`` give."""
     conn = store.conn
     hashes = {row[0]: row[1] for row in conn.execute("SELECT path, content_hash FROM files")}
     known = set(hashes)
     repo_names = {row[0] for row in conn.execute("SELECT DISTINCT name FROM symbols")}
     decoded = []
     for number, (rel, (_size, mtime)) in enumerate(sorted(stamp.items())):
+        relationships: List[Relationship] = []
         try:
-            project_root, documents = read_index((root / rel).read_bytes())
+            project_root, documents = read_index((root / rel).read_bytes(), relationships)
             prefix = _prefix(root, rel, project_root, [doc[0] for doc in documents], known)
         except Exception:  # never let a bad index stop the graph refreshing
             continue
-        decoded.append((number, prefix, mtime, documents))
+        decoded.append((number, prefix, mtime, documents, relationships))
     # Definitions from every index, so one package's index can bind a call into
     # another package that was indexed on its own.
     defined: Dict[str, Dict[int, Dict[str, int]]] = {}
-    for number, prefix, _mtime, documents in decoded:
+    for number, prefix, _mtime, documents, _rels in decoded:
         for path, defs, _refs in documents:
             for symbol, line in defs:
                 lines = defined.setdefault(symbol, {}).setdefault(number, {})
@@ -310,7 +357,7 @@ def _read(store, root: Path, stamp: Dict[str, List[int]]):
     names: Dict[str, Optional[str]] = {}
     docs: Dict[str, Tuple[Optional[str], int]] = {}
     rows: List[Tuple[str, int, str, Optional[str], Optional[int]]] = []
-    for number, prefix, mtime, documents in decoded:
+    for number, prefix, mtime, documents, _rels in decoded:
         for path, _defs, refs in documents:
             full = prefix + path
             # The content the index saw: the file as it is now, unless it changed
@@ -336,7 +383,21 @@ def _read(store, root: Path, stamp: Dict[str, List[int]]):
                 if len(lines) == 1:
                     def_path, def_line = next(iter(lines.items()))
                     rows.append((full, line + 1, name, def_path, def_line))
-    return [(path, seen, mtime) for path, (seen, mtime) in docs.items()], rows
+
+    def place(symbol: str, number: int) -> Optional[Tuple[str, int]]:
+        where = defined.get(symbol)
+        lines = (where.get(number) or (next(iter(where.values())) if len(where) == 1 else {})) if where else {}
+        return next(iter(lines.items())) if len(lines) == 1 else None
+
+    rels: Dict[Tuple, None] = {}
+    for number, at, _mtime, _documents, relationships in decoded:
+        for symbol, parent, reference, document in relationships:
+            child_at, parent_at = place(symbol, number), place(parent, number)
+            child_name, parent_name = symbol_name(symbol), symbol_name(parent)
+            if child_at and parent_at and child_name and parent_name and child_at != parent_at:
+                is_type = symbol.endswith("#") and parent.endswith("#")
+                rels[(*child_at, child_name, *parent_at, parent_name, int(is_type), int(reference), at + document)] = None
+    return [(path, seen, mtime) for path, (seen, mtime) in docs.items()], rows, list(rels)
 
 
 def _unchanged_since(path: Path, mtime_ns: int) -> bool:
@@ -389,6 +450,10 @@ def _prefix(root: Path, index_rel: str, project_root: str, doc_paths: Sequence[s
 
 # --- bindings for the resolver --------------------------------------------------------------
 
+#: What a field declared with a function type says: ``() -> Void``, ``(Int) => void``,
+#: ``func(int)``, ``Callable[[], None]``.
+_HOLDS_A_FUNCTION = re.compile(r"->|=>|\bfunc\s*\(|\bCallable\b")
+
 class Bindings(NamedTuple):
     #: call id -> symbol id, for each call an index binds.
     bound: Dict[int, int]
@@ -405,7 +470,8 @@ def bindings(store, root: Path) -> Bindings:
     to more than one definition (``a.get(b.get())`` on one line), to both a repo
     and a library symbol, on a line with more calls of its name than references,
     or whose file or target file changed after its index was written, gets
-    nothing from the index.
+    nothing from the index. Nor does a call to a field whose type is no function:
+    the reference is the label of an argument (``Lane(history: history())``).
     """
     conn = store.conn
     rows = conn.execute(
@@ -420,13 +486,16 @@ def bindings(store, root: Path) -> Bindings:
     # The calls on each line with each name, and how many references each saw.
     site_calls: Dict[Tuple[str, int, str], Set[int]] = {}
     references: Dict[int, int] = {}
-    for call_id, path, line, def_path, def_line, name in conn.execute(
-        "SELECT c.id, r.path, r.line, r.def_path, r.def_line, r.name FROM calls c "
+    called: Set[int] = set()
+    for call_id, path, line, def_path, def_line, name, kind in conn.execute(
+        "SELECT c.id, r.path, r.line, r.def_path, r.def_line, r.name, c.kind FROM calls c "
         "JOIN files f ON c.src_file_id=f.id "
         "JOIN scip_refs r ON r.path=f.path AND r.line=c.line AND r.name=c.callee_name"
     ):
         site_calls.setdefault((path, line, name), set()).add(call_id)
         references[call_id] = references.get(call_id, 0) + 1
+        if kind == "call":
+            called.add(call_id)
         if path not in covered or (def_path is not None and def_path not in covered):
             refused.add(call_id)
         elif def_path is None:
@@ -443,16 +512,20 @@ def bindings(store, root: Path) -> Bindings:
         return Bindings({}, library, covered)
     # Each definition is the innermost symbol of its name around its line.
     spans: Dict[Tuple[str, str], List[Tuple[int, int, int]]] = {}
-    for sid, path, name, start, end in conn.execute(
-        "SELECT s.id, f.path, s.name, s.start_line, s.end_line FROM symbols s JOIN files f ON s.file_id=f.id"
+    uncallable: Set[int] = set()
+    for sid, path, name, start, end, kind, signature in conn.execute(
+        "SELECT s.id, f.path, s.name, s.start_line, s.end_line, s.structural_kind, s.signature "
+        "FROM symbols s JOIN files f ON s.file_id=f.id"
     ):
         spans.setdefault((path, name), []).append((start or 0, end or start or 0, sid))
+        if kind == "field" and not _HOLDS_A_FUNCTION.search(signature or ""):
+            uncallable.add(sid)
     found: Dict[int, int] = {}
     for call_id, wanted in targets.items():
         if call_id in refused or len(wanted) != 1:
             continue
         def_path, def_line, name = next(iter(wanted))
         inside = [(end - start, sid) for start, end, sid in spans.get((def_path, name), ()) if start <= def_line <= end]
-        if inside:
+        if inside and not (call_id in called and min(inside)[1] in uncallable):
             found[call_id] = min(inside)[1]
     return Bindings(found, library, covered)

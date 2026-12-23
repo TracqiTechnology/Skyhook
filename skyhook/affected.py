@@ -610,7 +610,8 @@ _CONSTANT = re.compile(r"^((?:(?:export|const|let|var|val|private|fileprivate|in
 def _defined(path: str, text: str) -> Tuple[Set[Tuple[str, str]], Set[str]]:
     """``(what it is in, name)`` for all a file defines that another can use, where what is at the top
     is in ``""``. And the names that only it can use."""
-    found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"))
+    found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"),
+                         fields=False)  # a property is no definition another file names on its own
     constants = [("private" in how, name) for how, name in _CONSTANT.findall(text)]
     return ({("" if d.added else d.scope or "", d.name) for d in found.defs if not d.private} | {("", name) for private, name in constants if not private},
             {d.name for d in found.defs if d.private} | {name for private, name in constants if private})
@@ -699,12 +700,18 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
             causes.setdefault(symbol["id"], set()).add(cause)
         if not leaves:  # a change to a type itself: what makes one, and beyond that only what names it directly
             types.update(s["id"] for s in symbols)
+        # A changed field changes its type too.
+        for owner in store.field_owners([s["id"] for s in leaves if s["structuralKind"] == "field"]).values():
+            label.setdefault(owner["id"], owner["name"] + reads)
+            causes.setdefault(owner["id"], set()).add(cause)
+            types.add(owner["id"])
     frontier = set(label)
     first = set(label)
     where = {id: row["path"] for id, row in store.symbol_rows(label).items()}
     renamed = _renamed(root) if label else {}
     known: Dict[str, str] = {}
     started: Dict[str, List[Dict[str, Any]]] = {}
+    bases: Dict[int, Dict[str, Any]] = {}  # the rows of the methods that callers reach targets through
     away: Dict[int, int] = dict.fromkeys(label, 0)  # how many files from the change
     sure: Dict[int, int] = dict(away)  # the same, by calls that are no guess
 
@@ -736,7 +743,13 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
                     edges += [{**place, "target": edge["target"]} for place in started[edge["path"]]]
             for edge in edges:
                 target, caller, path = edge["target"], edge["callerId"], edge["path"]
-                if edge.get("resolution") == "global" and not _can_reach(root, path, edge, rows[target], known):
+                # A call of the method that the target overrides names that method, not the target.
+                named = rows[target]
+                if edge.get("via") is not None:
+                    if edge["via"] not in bases:
+                        bases.update(store.symbol_rows([edge["via"]]))
+                    named = bases.get(edge["via"], named)
+                if edge.get("resolution") == "global" and not _can_reach(root, path, edge, named, known):
                     continue
                 if path in tests:
                     picks.add(path, f"{'calls' if target in first else 'reaches'} {label[target]}", causes[target])
@@ -1211,7 +1224,8 @@ def _scripts_running(root: Path, path: str) -> List[str]:
 
 def _outer(path: str, text: str) -> Dict[str, str]:
     """The types a file declares only inside another one, with that one's name."""
-    found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"))
+    found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"),
+                         fields=False)
     top = {d.name for d in found.defs if not d.scope or d.added}
     return {d.name: d.scope for d in found.defs if d.scope and d.name not in top and d.scope != d.name}
 

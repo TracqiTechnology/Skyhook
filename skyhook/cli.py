@@ -116,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     gquery.add_argument(
         "kind",
         choices=["defs", "callers", "callees", "blast-radius", "exists", "symbols-in-file", "search",
-                 "consumers", "producers", "unmatched"],
+                 "implementations", "supertypes", "consumers", "producers", "unmatched"],
     )
     gquery.add_argument("arg", nargs="?", default=None,
                         help="symbol name, file path, route path, topic:TOPIC, or search text "
@@ -544,6 +544,10 @@ def _run_graph_query(store, args: argparse.Namespace):
         return store.blast_radius(arg, depth=getattr(args, "depth", 3))
     if kind == "search":
         return store.search(arg)
+    if kind == "implementations":
+        return store.implementations(arg)
+    if kind == "supertypes":
+        return store.supertypes(arg)
     raise ValueError(f"unknown query kind: {kind}")
 
 
