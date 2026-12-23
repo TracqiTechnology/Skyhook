@@ -47,6 +47,8 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   plan=$("${skyhook[@]}" affected "${what[@]}" ${EXPECT:+--expect "$EXPECT"} --json) || exit 2
   # Skyhook has no command for an Xcode project: its tests alone say that there is something to do.
   needed=$(jq '[.projects[] | (.build_commands, .test_commands, (select(.known == false) | .tests // []))[]] != [] or .unknown != []' <<<"$plan") || needed=true
+  # The run that failed may have stopped before its other steps, which go by this.
+  [ -z "${TESTED:-}" ] || [ -z "${FAILED:-}" ] || needed=true
   echo "needed=$needed" >> "$GITHUB_OUTPUT"
   file=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/affected-plan.XXXXXX") && jq -c . <<<"$plan" > "$file" && echo "file=$file" >> "$GITHUB_OUTPUT"
   delimiter=plan-$RANDOM$RANDOM

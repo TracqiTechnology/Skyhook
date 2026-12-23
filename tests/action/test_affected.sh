@@ -56,6 +56,9 @@ check "nothing is needed" "needed=false" "$(cat "$work/output")"
 needs() { plan "$@"; : > "$work/output"; run RUN=false BASE="$first" GITHUB_OUTPUT="$work/output" > /dev/null; cat "$work/output"; }
 check "tests are" "needed=true" "$(needs '{"build_commands":[],"test_commands":[["npx"]]}')"
 check "a build is" "needed=true" "$(needs '{"build_commands":[["npx"]],"test_commands":[]}')"
+plan; : > "$work/output"; run RUN=false BASE="$first" TESTED="$first" FAILED=/a GITHUB_OUTPUT="$work/output" > /dev/null
+check "after a run that failed, the job's other steps are, whatever is left of the tests" "needed=true" "$(cat "$work/output")"
+needs '{"build_commands":[["npx"]],"test_commands":[]}' > /dev/null
 check "the plan is in a file too" "$(sed -n '/^plan<</{n;p;}' "$work/output")" "$(cat "$(sed -n 's/^file=//p' "$work/output")")"
 check "a project with neither is not" "needed=false" "$(needs '{"build_commands":[],"test_commands":[]}')"
 check "tests that the repository runs itself are" "needed=true" "$(needs '{"known":false,"build_commands":[],"test_commands":[],"tests":[{"path":"a"}]}')"
