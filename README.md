@@ -572,12 +572,18 @@ skyhook affected --run --all                 # everything, whatever changed: for
 skyhook affected --run --tested 1a2b3c4       # leave out what already passed on that commit
 skyhook affected --run --through "nice -n 10"     # put a command in front of each one
 skyhook affected --run --tool gradle         # one build tool's part, for a CI job that has only that
+skyhook affected --tool android              # the Android tests that need a device, for a job that has one
 ```
 
 The change is your working tree, committed or not, against the merge base. A test file is picked when it
 calls into a changed function (through up to three other files), names a changed file or a type declared in
 one, walks the source tree the way an architecture check does, or was edited itself. A changed data file
-counts as the code that reads it.
+counts as the code that reads it, and a changed type as whatever makes one.
+
+What changed in a file decides, not the file's name. A comment or a reformatted line needs no test. Neither
+does a new release number, an edit to a CI job that runs no tests, or a newer `actions/checkout`: the build
+file or workflow is compared with its old version by what it says. A dependency concerns the modules that
+use it.
 
 What gets built is each changed module and the modules that use it, with their tests, less what running
 the picked tests compiles anyway. That covers an app module without tests, and tests that need a device
@@ -585,15 +591,17 @@ or a browser: they are compiled, not run. TypeScript gets a type check, and a bu
 configuration or dependencies changed.
 
 It does more when it can't tell: a module's tests when nothing changed in it led to one, or when no code
-gives the path of a data file that changed in it, those of a
-module and its users when its build file changed, and the whole project for a lockfile, a shared build file
-or a CI workflow that runs its tests. Changed code that no picked test stands for is listed under "No test
-was found for".
+gives the path of a data file that changed in it, those of a module and its users when its build changed,
+and the whole project for a lockfile, a shared build script, or another way for CI to run the tests. Changed
+code that no picked test stands for is listed under "No test was found for".
 
 It reads the build tool from the repository: Gradle, Vitest, Jest, Create React App, TypeScript, Mix,
-pytest, unittest and SwiftPM. For an Xcode project it lists the tests and leaves the commands to you, and
-`--run` exits with 3 when that leaves something out. In a JavaScript workspace it type-checks only the
-packages you changed.
+pytest, unittest, SwiftPM and Go. In a JavaScript workspace it type-checks only the packages you changed.
+
+For an Xcode project it lists the tests and leaves the commands to you, and `--run` exits with 3 when that
+leaves something out. In the JSON, each test's `only` is what `xcodebuild -only-testing:` takes:
+`["ShopTests/CartTests"]`. Android tests that need a device are listed, or run on the connected one, only
+with `--tool android`.
 
 `--tested` takes a commit (or a tree) on which the tests this work needed have already passed. A test
 is then left out when nothing it reaches differs from that commit, and so is one that only reaches what
@@ -601,10 +609,49 @@ others have landed on the default branch since. Use it for a second push, and in
 default branch has moved. That commit must have been tested against the same default branch: a branch that
 was stacked on another one still needs the tests of what the other one brings.
 
-In CI, check out the full history and pass the commit to compare with on a push to the default branch,
-where there is no merge base to find: `--base ${{ github.event.before }}`.
+#### In GitHub Actions
 
-This is a fast check while you work, not proof. Keep the full suite before a merge.
+```yaml
+  test:
+    permissions:
+      contents: read
+      actions: read                 # to find what an earlier run passed
+    steps:
+      - uses: actions/checkout@v7   # then set up the JDK, Node or whatever the build needs
+      - uses: TracqiTechnology/Skyhook/affected@v0
+        with:
+          tools: gradle             # optional: this job's part, when others have the rest
+          through: nice -n 10       # optional: put before each command
+```
+
+It runs what the change needs, once. When that passes, it records the commit under the pull request's
+number. The next run (another push, the merge queue entry, the push that lands it) finds the record and
+runs only the tests that both the change and whatever differs from that commit reach: usually none, even
+when the default branch has moved. Run it under the same workflow, job name and inputs for all of those
+events. Running a job again by hand looks at no record, so it really does run again.
+
+A job that runs the tests itself, on a simulator or in shards, asks for the plan and says when they passed:
+
+```yaml
+      - id: affected
+        uses: TracqiTechnology/Skyhook/affected@v0
+        with:
+          run: "false"
+      - if: steps.affected.outputs.needed == 'true'
+        run: ./run-tests "$PLAN"
+        env:
+          PLAN: ${{ steps.affected.outputs.plan }}   # the JSON of `skyhook affected --json`
+      - uses: TracqiTechnology/Skyhook/affected/passed@v0
+        with:
+          record: ${{ steps.affected.outputs.record }}
+```
+
+The last step can be in another job, one that needs every job the tests ran in. Pass `record` on as a job
+output. In a merge queue, an entry is compared with the branch it lands on, so it answers for the ones
+ahead of it too. Without a commit to compare with, as on a schedule, everything runs.
+
+It follows the calls it can see. A test that only a framework, reflection or another process connects to the
+change is missed, unless it names the file or the type.
 
 ### `skyhook impact`
 

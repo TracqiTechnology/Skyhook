@@ -7,11 +7,14 @@ repository's own files, so nothing has to be configured.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from . import edits
 
 #: Above this share of a project's tests, run them all: hardly slower, and a command one can read.
 _WHOLE = 0.5
@@ -43,6 +46,8 @@ class Project:
     bundled = re.compile(r"(?!)")
     #: False when the repository has to say how it is built and tested.
     known = True
+    #: What it takes from elsewhere, by the name its code imports.
+    packages = frozenset()  # type: AbstractSet[str]
 
     def text(self, path: str) -> str:
         try:
@@ -74,9 +79,37 @@ class Project:
     def is_bundling(self, path: str) -> bool:
         return (not self.root or path.startswith(self.root + "/")) and bool(self.bundled.search(self.inner(path)))
 
+    def is_source(self, path: str) -> bool:
+        """Whether this build tool compiles or runs it."""
+        return bool(self.sources.search(path))
+
+    def is_input(self, path: str) -> bool:
+        return bool(self.inputs.search(self.inner(path)))
+
+    def is_on_device(self, path: str) -> bool:
+        """Whether it is a test, or the help of one, that only a device can run."""
+        return False
+
+    def only(self, path: str) -> List[str]:
+        """What to call a test file's tests by where the repository runs them itself. Empty when nothing says."""
+        return []
+
     def sets_up_module(self, path: str) -> bool:
         """Whether a setup file concerns only the module it is in."""
         return False
+
+    def seen(self, path: str, text: str) -> Any:
+        """What of a setup file a build or a test can see: not its comments, nor the project's own version."""
+        return edits.plain(path, text)
+
+    def amounts_to(self, path: str, before: str, after: str) -> List[str]:
+        """The setup files whose change an edit to one comes down to. As a rule that is the file
+        itself, or none when nothing that a build or a test can see is different."""
+        return [] if before and after and self.seen(path, before) == self.seen(path, after) else [path]
+
+    def concerns(self, path: str, before: str, after: str) -> Optional[Set[str]]:
+        """The tests an edit to a setup file can reach, where the file says so itself. None is all of them."""
+        return None
 
     def users(self, module: str) -> Optional[List[str]]:
         """The modules that use ``module``, directly or not. None when nothing says."""
@@ -127,6 +160,64 @@ class Gradle(Project):
 
     def sets_up_module(self, path: str) -> bool:
         return bool(re.search(r"/build\.gradle(?:\.kts)?$", path)) and self.module(path) not in ("", self.root) and self._included(self.module(path))
+
+    def is_source(self, path: str) -> bool:
+        """In a source set, or a folder that a build script names as one."""
+        return super().is_source(path) and ("/src/" in "/" + path or any(not f or path.startswith(f + "/") for f in self._named))
+
+    @cached_property
+    def _named(self) -> Set[str]:
+        out: Set[str] = set()
+        for module, script in self._scripts.items():
+            for given in re.findall(r"\b(?:srcDirs?|setSrcDirs)\b(.*(?:\n[^\n)]*)*?)(?:\)|$)", re.sub(r"//.*", "", script), re.M):
+                paths = re.findall(r"[\"']([^\"']+)[\"']", given)
+                # One that is worked out can be anywhere in the module.
+                out.update(posixpath.normpath(posixpath.join(module, path)) if "$" not in path else module for path in paths or [""])
+        return {"" if folder == "." else folder.rstrip("/") for folder in out}
+
+    def is_on_device(self, path: str) -> bool:
+        return bool(self._DEVICE.search(path)) and self.sources.search(path) is not None
+
+    def amounts_to(self, path: str, before: str, after: str) -> List[str]:
+        name = PurePosixPath(path).name
+        if not before or not after:
+            before, after = before or "", after or ""
+        elif re.search(r"\.gradle(?:\.kts)?$", name) and not name.startswith("settings."):
+            if not edits.script_alters(before, after):
+                return []
+        elif name.startswith("settings.gradle"):
+            added = edits.modules_added(before, after)
+            if added is not None:
+                inside = {self.inner(m): m for m in self.modules}
+                return [f for m in added if m in inside for f in self.files if re.fullmatch(re.escape(inside[m]) + r"/build\.gradle(?:\.kts)?", f)]
+        elif name.endswith(".properties"):
+            old, new = edits.properties(before), edits.properties(after)
+            if all(self._own_version(key) for key in old.keys() | new.keys() if old.get(key) != new.get(key)):
+                return []
+        elif self.seen(path, before) == self.seen(path, after):
+            return []
+        scripts = [f for f in self.files if f != path and re.search(r"\.gradle(?:\.kts)?$|^(?:buildSrc|build-logic)/.*\.(?:kts?|groovy|java)$", self.inner(f))]
+        if name.endswith(".versions.toml"):
+            using, known = edits.catalog_uses(name.partition(".")[0], before, after)
+            out: List[str] = []
+            applied: List[str] = []
+            for script in scripts if using else ():
+                for line in edits.plain(script, self.text(script)):
+                    # One that is made available here is applied by the modules that name it, or, if it isn't new, its id.
+                    if using.search(line) and not (line.endswith("apply false") and not (known and known.search(line))):
+                        (applied if self._APPLIED.search(self.inner(script)) else out).append(script)
+                        break
+            return list(dict.fromkeys([*out, *(f for script in applied for f in scripts if PurePosixPath(script).name in self.text(f))]))
+        if self._APPLIED.search(self.inner(path)):
+            return [f for f in scripts if name in self.text(f)]
+        return [path]
+
+    #: A script that others apply.
+    _APPLIED = re.compile(r"^gradle/[^/]+\.gradle(?:\.kts)?$")
+
+    def _own_version(self, key: str) -> bool:
+        return bool(re.fullmatch(r"version|VERSION_(?:NAME|CODE)|version(?:Name|Code)", key)) or any(
+            re.search(rf"\bversion(?:Name|Code)?\s*(?:=|\()[^\n]*[\"']{re.escape(key)}[\"']", text) for text in self._scripts.values())
 
     def _included(self, module: str) -> bool:
         """Whether the settings file names this module. When it names none, all are taken to be in."""
@@ -254,6 +345,36 @@ class Gradle(Project):
         return [prefix + name for name in concrete] if inherits else []
 
 
+class Device(Gradle):
+    """The Android tests of a Gradle build that run on a device or an emulator."""
+
+    tool = "android"
+    called = re.compile(r"\bconnected\w*Test\b|\bam[ \t]+instrument\b")
+    _ON_ANDROID = re.compile(r"(?:^|/)src/(android(?:Instrumented|Device)?Test)\w*/")
+
+    def is_test(self, path: str) -> bool:
+        return bool(self._ON_ANDROID.search(path) and self._TESTS.search(path) and self._classes(path))
+
+    def is_on_device(self, path: str) -> bool:
+        return False
+
+    def build(self, modules: Optional[Set[str]], changed: Sequence[str], testing: Sequence[Sequence[str]]) -> List[List[str]]:
+        return []  # running the tests compiles them, and Gradle's own part compiles the rest
+
+    def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
+        """One for each module: the classes to run are given to every module that a command names."""
+        out: List[List[str]] = []
+        for module in sorted({self.module(t) for t in self.tests}):
+            every = self.in_module(module)
+            chosen = every if tests is None else [t for t in every if t in tests]
+            kinds = sorted({self._ON_ANDROID.search(t).group(1) for t in chosen})
+            for task in dict.fromkeys("connectedAndroidDeviceTest" if kind == "androidDeviceTest" else "connectedDebugAndroidTest" for kind in kinds):
+                names = [] if len(chosen) > len(every) * _WHOLE else list(dict.fromkeys(n for t in chosen for n in self._classes(t)))
+                which = ["-Pandroid.testInstrumentationRunnerArguments.class=" + ",".join(names)] if names else []
+                out.append(self._start + [self._path(module) + task, *which, "--continue"])
+        return out
+
+
 class Node(Project):
     tool = "node"
     setup = re.compile(r"^(?:package(?:-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|npm-shrinkwrap\.json|\.npmrc|\.nvmrc"
@@ -272,11 +393,38 @@ class Node(Project):
         return bool(self.runner)
 
     @cached_property
+    def _package(self) -> Dict[str, Any]:
+        data = edits.from_json(self.text(f"{self.root}/package.json".lstrip("/")))
+        return data if isinstance(data, dict) else {}
+
+    @cached_property
     def _scripts(self) -> Dict[str, str]:
-        try:
-            return dict(json.loads(self.text(f"{self.root}/package.json".lstrip("/"))).get("scripts") or {})
-        except (ValueError, AttributeError, TypeError):
-            return {}
+        found = self._package.get("scripts")
+        return dict(found) if isinstance(found, dict) else {}
+
+    @cached_property
+    def packages(self) -> AbstractSet[str]:  # type: ignore[override]
+        return {name for key in ("dependencies", "devDependencies") if isinstance(self._package.get(key), dict) for name in self._package[key]}
+
+    def seen(self, path: str, text: str) -> Any:
+        data = edits.from_json(text) if path.endswith(".json") else None
+        if not isinstance(data, dict):
+            return super().seen(path, text)
+        name = PurePosixPath(path).name
+        if name == "package.json":
+            scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+            data["scripts"] = {k: v for k, v in scripts.items() if self._FOR_TESTS.search(f"{k} {v}")}
+            return {k: v for k, v in data.items() if k not in self._ABOUT}
+        if name in ("package-lock.json", "npm-shrinkwrap.json") and isinstance(data.get("packages"), dict):
+            # What isn't in node_modules is this package or one beside it.
+            data["packages"] = {k: v if "node_modules/" in k or not isinstance(v, dict) else {n: x for n, x in v.items() if n not in self._ABOUT}
+                                for k, v in data["packages"].items()}
+            return {k: v for k, v in data.items() if k not in ("name", "version")}
+        return data
+
+    #: What a package says about itself, for whoever installs it.
+    _ABOUT = frozenset(("name", "version", "description", "keywords", "homepage", "bugs", "license", "author", "contributors", "funding", "files", "repository", "private", "bin"))
+    _FOR_TESTS = re.compile(r"^(?:pre|post)?(?:install|prepare)\b|\b(?:pre|post)?test|vitest|jest|react-scripts")
 
     def build(self, modules: Optional[Set[str]], changed: Sequence[str], testing: Sequence[Sequence[str]]) -> List[List[str]]:
         """Check the types, which running the tests doesn't. Bundle too when how that is done changed."""
@@ -317,6 +465,10 @@ class Mix(Project):
     inputs = re.compile(r"^(?:apps/[^/]+/)?(?:lib|priv|test)/(?!static/)")
     called = re.compile(r"\bmix\b")
 
+    def seen(self, path: str, text: str) -> Any:
+        own = re.compile(r"^\s*(?:@version\s+|version:\s*)\"[^\"#]*\",?$")
+        return [line for line in edits.plain(path, text) if not (path.endswith("mix.exs") and own.match(line))]
+
     def is_test(self, path: str) -> bool:
         return path.endswith("_test.exs")
 
@@ -338,6 +490,25 @@ class Python(Project):
     setup = re.compile(r"^(?:pyproject\.toml|setup\.(?:py|cfg)|requirements[\w.-]*\.txt|uv\.lock|poetry\.lock|tox\.ini|pytest\.ini|(?:.*/)?conftest\.py)$")
     sources = re.compile(r"\.py$")
     called = re.compile(r"\b(?:pytest|unittest|tox|nox)\b")
+    #: What a package says about itself, and the tools that only read its code.
+    _ABOUT = frozenset(("version", "description", "readme", "license", "license-files", "authors", "maintainers", "keywords", "classifiers", "urls"))
+    _READERS = frozenset(("ruff", "black", "isort", "flake8", "pylint", "mypy", "pyright", "bandit", "vulture", "codespell"))
+
+    def seen(self, path: str, text: str) -> Any:
+        data = edits.from_toml(text) if path.endswith((".toml", ".lock")) else None
+        if data is None:
+            return super().seen(path, text)
+        for table, drop in (("project", self._ABOUT), ("tool", self._READERS)):
+            if isinstance(data.get(table), dict):
+                data[table] = {k: v for k, v in data[table].items() if k not in drop}
+        for package in data.get("package", ()) if isinstance(data.get("package"), list) else ():
+            if isinstance(package.get("source"), dict) and {"editable", "virtual"} & set(package["source"]):
+                package.pop("version", None)
+        return data
+
+    def concerns(self, path: str, before: str, after: str) -> Optional[Set[str]]:
+        folder, _, name = path.rpartition("/")
+        return {t for t in self.tests if t.startswith(folder + "/")} if name == "conftest.py" and folder else None
 
     @cached_property
     def inputs(self) -> re.Pattern:
@@ -378,11 +549,31 @@ class Swift(Project):
     setup = re.compile(r"(?:^|/)(?:Package\.(?:swift|resolved)|project\.pbxproj|project\.yml|[^/]+\.xc(?:config|scheme|testplan))$")
     sources = re.compile(r"\.(?:swift|mm?|h)$")
     inputs = re.compile(r"\.(?:strings|stringsdict|xcstrings|plist|json|storyboard|xib|graphql)$|\.xcdatamodeld?/")
-    called = re.compile(r"\b(?:swift[ \t]+test|xcodebuild|fastlane)\b")
+    called = re.compile(r"\b(?:swift[ \t]+test|xcodebuild)\b|\bfastlane[ \t]+\w")
 
     @property
     def known(self) -> bool:
         return any(self.inner(p) == "Package.swift" for p in self.files)
+
+    def is_input(self, path: str) -> bool:
+        """An app's resources are in the folders of its code."""
+        return super().is_input(path) and (self.known or self.inner(path).partition("/")[0] in self._folders)
+
+    @cached_property
+    def _folders(self) -> Set[str]:
+        return {self.inner(p).partition("/")[0] for p in self.files if self.sources.search(p)}
+
+    def seen(self, path: str, text: str) -> Any:
+        own = re.compile(r"^\s*\"?(?:\w+_)?(?:MARKETING_VERSION|CURRENT_PROJECT_VERSION)\"?\s*[=:][^{}]*$")
+        return [line for line in edits.plain(path, text) if not own.match(line)]
+
+    def amounts_to(self, path: str, before: str, after: str) -> List[str]:
+        # Nothing used a scheme or a test plan that wasn't there.
+        return [] if not before and path.endswith((".xcscheme", ".xctestplan")) else super().amounts_to(path, before, after)
+
+    def concerns(self, path: str, before: str, after: str) -> Optional[Set[str]]:
+        named = edits.plan_tests(before, after) if path.endswith(".xctestplan") else None
+        return None if named is None else {t for t in self.tests if named & set(self.suites(t))}
 
     def build(self, modules: Optional[Set[str]], changed: Sequence[str], testing: Sequence[Sequence[str]]) -> List[List[str]]:
         return [["swift", "build", "--build-tests"]] if self.known and not testing else []
@@ -392,6 +583,44 @@ class Swift(Project):
 
     def suites(self, path: str) -> List[str]:
         return re.findall(r"^[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+|(?:public|final|open|internal)[ \t]+)*(?:class|struct|enum|actor)[ \t]+(\w+)", self.text(path), re.M)
+
+    @cached_property
+    def _targets(self) -> List[Tuple[str, Set[str], Set[str]]]:
+        """An Xcode project's test targets: each one's name, its folders, and the files it lists one by one."""
+        out: List[Tuple[str, Set[str], Set[str]]] = []
+        for path in self.files:
+            if not path.endswith(".xcodeproj/project.pbxproj"):
+                continue
+            objects = {key: body for key, body in re.findall(r"^\t\t(\w+)(?: /\*[^\n]*?\*/)? = \{\n(.*?)^\t\t\};", self.text(path), re.M | re.S)}
+            for body in objects.values():
+                if "isa = PBXNativeTarget;" not in body or not re.search(r"product-type\.bundle\.\w+-test", body):
+                    continue
+                name = re.search(r"^\s*name = \"?([^\";]+)\"?;", body, re.M)
+                parts = [objects.get(key, "") for listed in re.findall(r"(?:fileSystemSynchronizedGroups|buildPhases) = \((.*?)\);", body, re.S)
+                         for key in re.findall(r"^\s*(\w+)", listed, re.M)]
+                folders = {found.group(1) for part in parts if "SynchronizedRootGroup" in part for found in [re.search(r"^\s*path = \"?([^\";]+)\"?;", part, re.M)] if found}
+                listed_files = {file for part in parts if "PBXSourcesBuildPhase" in part for file in re.findall(r"/\* (.+?) in Sources \*/", part)}
+                if name:
+                    out.append((name.group(1), folders, listed_files))
+        return out
+
+    def only(self, path: str) -> List[str]:
+        """As `xcodebuild -only-testing:` takes them: `Target/Suite`, or the target when a test is in no suite."""
+        target = next((name for name, folders, files in self._targets
+                       if PurePosixPath(path).name in files or any(f"/{folder}/" in f"/{self.inner(path)}" for folder in folders)), "")
+        if self.known or not target:
+            return []
+        text = self.text(path)
+        starts = list(re.finditer(r"^(?:@\w+(?:\([^)\n]*\))?\s+|(?:public|final|open|internal|private|fileprivate|nonisolated)[ \t]+)*(class|struct|enum|actor|extension|func)[ \t]+(\w+)", text, re.M))
+        names: List[str] = []
+        for i, start in enumerate(starts):
+            body = text[start.start(): starts[i + 1].start() if i + 1 < len(starts) else len(text)]
+            if start.group(1) == "func":
+                if "@Test" in start.group():
+                    return [target]
+            elif re.search(r"@Test\b|\bfunc test\w*\(|\bXCTestCase\b", body):
+                names.append(f"{target}/{start.group(2)}")
+        return list(dict.fromkeys(names)) or [target]
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         if not self.known:
@@ -403,12 +632,77 @@ class Swift(Project):
         return [["swift", "test", "--filter", r"\b(" + "|".join(dict.fromkeys(n for every in names for n in every)) + r")\b"]] if tests else []
 
 
+class Go(Project):
+    """A Go module. What runs is a package, which is a folder, with all of its tests."""
+
+    tool = "go"
+    setup = re.compile(r"^go\.(?:mod|sum|work|work\.sum)$")
+    sources = re.compile(r"\.go$")
+    called = re.compile(r"\bgo[ \t]+(?:test|vet|build)\b")
+
+    def is_test(self, path: str) -> bool:
+        return path.endswith("_test.go") and bool(re.search(r"^func (?:Test|Benchmark|Fuzz|Example)", self.text(path), re.M))
+
+    @cached_property
+    def _packages(self) -> Dict[str, str]:
+        """Each package's folder, with the text of its files."""
+        out: Dict[str, str] = {}
+        for path in self.files:
+            if path.endswith(".go"):
+                folder = path.rpartition("/")[0]
+                out[folder] = out.get(folder, "") + self.text(path)
+        return out
+
+    def module(self, path: str) -> str:
+        return next((str(f) if str(f) != "." else "" for f in PurePosixPath(path).parents if (str(f) if str(f) != "." else "") in self._packages), self.root)
+
+    def is_input(self, path: str) -> bool:
+        """In a `testdata` folder, which is what tests read, or beside code that embeds files."""
+        return "/testdata/" in "/" + path or "//go:embed" in self._packages.get(self.module(path), "")
+
+    @cached_property
+    def _users(self) -> Dict[str, Set[str]]:
+        named = re.search(r"^module[ \t]+(\S+)", self.text(f"{self.root}/go.mod".lstrip("/")), re.M)
+        out: Dict[str, Set[str]] = {}
+        for folder in self._packages if named else ():
+            path = re.escape("/".join(part for part in (named.group(1).strip('"'), self.inner(folder) if folder != self.root else "") if part))
+            out[folder] = {other for other, text in self._packages.items() if other != folder and re.search(rf'^\s*(?:import\s+)?(?:[\w.]+\s+)?"{path}"', text, re.M)}
+        return out
+
+    def users(self, module: str) -> Optional[List[str]]:
+        found: List[str] = []
+        waiting = [module]
+        while waiting:
+            for user in sorted(self._users.get(waiting.pop(), ())):
+                if user not in found and user != module:
+                    found.append(user)
+                    waiting.append(user)
+        return found
+
+    def _folders(self, modules: Iterable[str]) -> List[str]:
+        return ["./" + self.inner(m) if m != self.root else "." for m in sorted(modules)]
+
+    def build(self, modules: Optional[Set[str]], changed: Sequence[str], testing: Sequence[Sequence[str]]) -> List[List[str]]:
+        """Compile the packages and their tests. `go build` would leave out the tests, and write a program here."""
+        tested = {word for argv in testing for word in argv}
+        left = [f for f in self._folders(m for m in modules if m in self._packages) if f not in tested] if modules is not None else ["./..."]
+        return [["go", "vet", *left]] if left and "./..." not in tested else []
+
+    def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
+        if tests is None:
+            return [["go", "test", "./..."]]
+        return [["go", "test", *self._folders({self.module(t) for t in tests})]] if tests else []
+
+
 #: Code some project may own.
-CODE = re.compile("|".join(kind.sources.pattern for kind in (Gradle, Node, Mix, Python, Swift)))
+CODE = re.compile("|".join(kind.sources.pattern for kind in (Gradle, Node, Mix, Python, Swift, Go)))
+#: The names of the build tools.
+TOOLS = ("gradle", "android", "node", "mix", "python", "swift", "go")
 
 
-def find_projects(top: Path, files: Iterable[str]) -> List[Project]:
-    """Every project in the repository, innermost first, each with the files it owns."""
+def find_projects(top: Path, files: Iterable[str], device: bool = False) -> List[Project]:
+    """Every project in the repository, innermost first, each with the files it owns. The tests
+    of an Android app that need a ``device`` are a project of their own, for who has one."""
     files = sorted(files)
     known = set(files)
     roots: Dict[str, List[Tuple[type, str]]] = {}
@@ -422,6 +716,8 @@ def find_projects(top: Path, files: Iterable[str]) -> List[Project]:
                 roots.setdefault(folder, []).append((Node, runner))
         elif name == "mix.exs" and not re.search(r"(?:^|/)apps/[^/]+$", folder):
             roots.setdefault(folder, []).append((Mix, ""))
+        elif name == "go.mod" and "/testdata/" not in "/" + path:
+            roots.setdefault(folder, []).append((Go, ""))
         elif name in ("pyproject.toml", "setup.py", "requirements.txt") and (Python, "") not in roots.get(folder, []):
             roots.setdefault(folder, []).append((Python, ""))
         elif name == "Package.swift" or path.endswith(".xcodeproj/project.pbxproj"):
@@ -449,6 +745,8 @@ def find_projects(top: Path, files: Iterable[str]) -> List[Project]:
             if kind is Node:
                 project.runner = runner
             projects.append(project)
+            if device and kind is Gradle and Device(root, project.files, top).tests:
+                projects.append(Device(root, project.files, top))
     return projects
 
 

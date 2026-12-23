@@ -1,0 +1,35 @@
+"""The CI action in `affected/`: its scripts, against a fake `gh` and a fake Skyhook."""
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@unittest.skipUnless(all(map(shutil.which, ("bash", "git", "jq", "zip", "unzip"))), "needs bash, git, jq, zip and unzip")
+class Scripts(unittest.TestCase):
+    def script(self, name):
+        done = subprocess.run(["bash", str(ROOT / "tests" / "action" / name)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_what_it_asks_skyhook(self):
+        self.script("test_affected.sh")
+
+    def test_what_it_compares_with(self):
+        self.script("test_affected_base.sh")
+
+    def test_what_passed_before(self):
+        self.script("test_passed.sh")
+
+    def test_the_record_it_leaves(self):
+        self.script("test_record.sh")
+
+
+class Inputs(unittest.TestCase):
+    def test_every_build_tool_is_named(self):
+        from skyhook.runners import TOOLS
+
+        described = re.sub(r"\s+", " ", (ROOT / "affected" / "action.yml").read_text(encoding="utf-8"))
+        self.assertIn(", ".join(TOOLS), described)

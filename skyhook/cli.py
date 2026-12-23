@@ -15,6 +15,7 @@ from .footprint import NEXT_FILES, WIDE_FILES
 from .model import ModelError, orientation_map
 from .render import render_route_markdown
 from .route import DEFAULT_PROFILE, build_route, profile_names
+from .runners import TOOLS
 from .scanner import scan_repo
 from .schema import canonical_json, validate_map
 
@@ -156,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     affected.add_argument("--json", action="store_true", help="emit JSON")
     affected.add_argument("--run", action="store_true", help="run them; exits with the first failure's code")
     affected.add_argument("--through", default="", metavar="COMMAND", help="with --run, put this before each command: \"nice -n 10\"")
-    affected.add_argument("--tool", action="append", choices=["gradle", "node", "mix", "python", "swift"],
+    affected.add_argument("--tool", action="append", choices=TOOLS,
                           help="only this build tool's part, for a CI job that has just that one set up (repeatable)")
 
     hook = sub.add_parser("hook", help="agent hooks (reads the hook payload on stdin)")
@@ -630,7 +631,8 @@ def cmd_affected(args: argparse.Namespace) -> int:
         except (OSError, sqlite3.Error) as error:
             print(f"skyhook: no map of the code: {error}", file=sys.stderr)
     try:
-        result = affected.affected(root, store, base, changes, "--all was given" if args.all else "", tested, since)
+        result = affected.affected(root, store, base, changes, "--all was given" if args.all else "", tested, since,
+                                   device="android" in (args.tool or ()))
     finally:
         if store is not None:
             store.close()

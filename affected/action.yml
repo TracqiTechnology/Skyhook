@@ -1,0 +1,129 @@
+name: Affected
+description: >-
+  Builds and tests what a change needs, as `skyhook affected` works it out, and nothing an earlier
+  run of the same pull request already passed on the same code. Any doubt does more, not less.
+inputs:
+  all:
+    description: "`true` does everything, whatever changed."
+    required: false
+    default: "false"
+  base:
+    description: >-
+      Commit to compare with. Defaults to the tip of the branch a merge queue lands on, so an entry
+      answers for the ones ahead of it too, else the pull request's base, else the commit before a
+      push.
+      Without one, as on a schedule, everything runs.
+    required: false
+    default: ""
+  run:
+    description: >-
+      `false` only works out the plan, for a job that runs the tests itself. It then says that they
+      passed with the `affected/passed` action.
+    required: false
+    default: "true"
+  tools:
+    description: >-
+      Only these build tools' part, separated by spaces: gradle, android, node, mix, python, swift,
+      go. For a job that has just those set up. Empty means every one the repository uses, less
+      `android`: the tests of an Android app that need a device.
+    required: false
+    default: ""
+  through:
+    description: "Put this before each command, for example `nice -n 10`."
+    required: false
+    default: ""
+  skyhook:
+    description: "The command that runs Skyhook. By default this very version, installed with `uv`."
+    required: false
+    default: ""
+  token:
+    description: >-
+      Token with `contents: read` and `actions: read`, to find the earlier run. Without
+      `actions: read`, every test the change needs runs each time.
+    required: false
+    default: ${{ github.token }}
+outputs:
+  needed:
+    description: "`false` when there is nothing to build or run."
+    value: ${{ steps.affected.outputs.needed }}
+  plan:
+    description: >-
+      JSON from `skyhook affected --json`: for each project its `scope`, `build_commands`,
+      `test_commands` and `tests`, and `untested`, the changed code no test was found for.
+    value: ${{ steps.affected.outputs.plan }}
+  record:
+    description: "What `affected/passed` needs, once the tests of a plan have passed. Empty when there is nothing to record under."
+    value: ${{ steps.passed.outputs.record }}
+runs:
+  using: composite
+  steps:
+    - if: ${{ inputs.skyhook == '' }}
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: false
+    - id: base
+      shell: bash
+      env:
+        GIVEN: ${{ inputs.base }}
+        QUEUE_REF: ${{ github.event.merge_group.base_ref }}
+        OTHER: ${{ github.event.pull_request.base.sha || github.event.before }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+      run: bash "$GITHUB_ACTION_PATH/base.sh" >> "$GITHUB_OUTPUT"
+    - id: passed
+      shell: bash
+      env:
+        ALL: ${{ inputs.all }}
+        BASE: ${{ steps.base.outputs.base }}
+        RUN: ${{ inputs.run }}
+        TOOLS: ${{ inputs.tools }}
+        THROUGH: ${{ inputs.through }}
+        SKYHOOK: ${{ inputs.skyhook }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        RUNNER: ${{ runner.name }}
+        WORKFLOW_REF: ${{ github.workflow_ref }}
+        PR: ${{ github.event.pull_request.number }}
+        REF: ${{ github.ref }}
+      run: |
+        out=$(bash "$GITHUB_ACTION_PATH/passed.sh") || out=""
+        [ "$ALL" != true ] || out=$(grep '^record=' <<<"$out") || out=""
+        [ -z "$out" ] || sed "/^record=/s/$/ $BASE $(git rev-parse HEAD)/" <<<"$out" >> "$GITHUB_OUTPUT"
+    - id: affected
+      shell: bash
+      env:
+        TESTED: ${{ steps.passed.outputs.tested }}
+        ALL: ${{ inputs.all }}
+        BASE: ${{ steps.base.outputs.base }}
+        RUN: ${{ inputs.run }}
+        TOOLS: ${{ inputs.tools }}
+        THROUGH: ${{ inputs.through }}
+        SKYHOOK: ${{ inputs.skyhook }}
+      run: |
+        : "${SKYHOOK:=uvx --from $(cd "$GITHUB_ACTION_PATH/.." && pwd) skyhook}"
+        SKYHOOK=$SKYHOOK bash "$GITHUB_ACTION_PATH/affected.sh"
+    # The next run of this pull request, its queue entry and the push that lands it compare with
+    # this. It only saves time, so failing to publish it fails nothing.
+    - id: record
+      if: inputs.run == 'true' && steps.passed.outputs.record != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        RECORD: ${{ steps.passed.outputs.record }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        EVENT: ${{ github.event_name }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: bash "$GITHUB_ACTION_PATH/passed/record.sh" >> "$GITHUB_OUTPUT"
+    - if: steps.record.outputs.file != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.record.outputs.name }}
+        path: ${{ steps.record.outputs.file }}
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 14

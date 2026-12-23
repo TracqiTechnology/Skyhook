@@ -32,6 +32,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
+from . import edits
 from .astextract import extract_file
 from .impact import _readers, diff_hunks
 from .runners import CODE, Project, find_projects
@@ -40,7 +41,7 @@ from .scanner import SOURCE_EXTENSIONS, is_test_path
 _FILES_AWAY = 3
 _SHOWN = 12
 _CI = re.compile(r"^\.github/(?:workflows|actions)/|^\.gitlab-ci\.yml$|^\.circleci/")
-_DOC = re.compile(r"\.(?:mdx?|rst|adoc|pdf)$|^docs/|(?:^|/)(?:LICENSE|CODEOWNERS|NOTICE)(?:\.\w+)?$", re.I)
+_DOC = re.compile(r"\.(?:mdx?|rst|adoc|pdf)$|^docs/|(?:^|/)(?:CODEOWNERS|(?:LICEN[SC]E|COPYING|NOTICE|OFL)(?:[-_.][\w.-]+)?)$", re.I)
 _LOOKS = re.compile(r"\.(?:png|jpe?g|gif|webp|svg|ico|icns|pdf|ttf|otf|woff2?|mp[34]|wav|css|s[ac]ss|less)$", re.I)
 #: Where Markdown is an input to the program, not something written about it.
 _USED = re.compile(r"(?:^|/)(?:resources|templates|prompts|priv|fixtures|__fixtures__|testdata)/")
@@ -60,7 +61,7 @@ CANNOT_RUN = 3
 
 
 def _is_doc(path: str) -> bool:
-    return bool(_DOC.search(path)) and not _USED.search(path)
+    return bool(_DOC.search(path)) and not _USED.search(path) and (path.startswith("docs/") or not CODE.search(path))
 
 
 class NoBase(Exception):
@@ -157,14 +158,15 @@ def _both(project: Project, need: Need, since: Need) -> Need:
 
 
 def affected(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int]], every: str = "",
-             tested: str = "", since: Mapping[str, Sequence[int]] = {}) -> Dict[str, Any]:
+             tested: str = "", since: Mapping[str, Sequence[int]] = {}, device: bool = False) -> Dict[str, Any]:
     """``projects``: for each one the change concerns, what to build, which tests, why, and the commands.
     ``untested``: changed code that none of them stands for. ``unknown``: the part of it whose
     tests, if any, no known build tool runs. ``store`` is None when there is no map, and then every
     project whose code changed runs in full. ``every`` is a reason to do everything, whatever changed.
-    ``tested`` is a tree whose tests passed, and ``since`` what changed from it."""
+    ``tested`` is a tree whose tests passed, and ``since`` what changed from it. ``device`` adds the
+    Android tests that need one."""
     files = [p for p in _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0") if p]
-    projects = find_projects(root, [p for p in files if (root / p).is_file()])
+    projects = find_projects(root, [p for p in files if (root / p).is_file()], device)
     if tested and not since:  # the very tree that passed
         return {"projects": [], "untested": [], "unknown": []}
     needs, untested = _needs(root, projects, store, base, changes, every)
@@ -184,11 +186,20 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
     is for leaving tests out: there, one covered file doesn't excuse another in its module, and what
     changed in a file is all of it."""
     tests = {test for project in projects for test in project.tests}
+    texts = _versions(root, base, changes)
+    # Comments and layout say nothing to a compiler or a test. One that reads the source tree may see them.
+    seen, changes = changes, {p: lines for p, lines in changes.items() if not CODE.search(p) or not edits.same_code(p, *texts[p])}
     picks = Picks()
+    versions = {p for p in changes if CODE.search(p) and edits.same_but_version(p, *texts[p])}
+    changes = {p: lines for p, lines in changes.items() if p not in versions}
+    for project in projects if versions else ():
+        for test in project.tests:
+            if "__version__" in project.text(test):
+                picks.add(test, "it names __version__")
     read: Set[str] = set()  # changed data files that some code names
     placed: Set[str] = set()  # and those whose path it gives
     using: List[Tuple[str, str, int]] = []
-    if changes:
+    if seen:
         for path in changes:
             if path in tests:
                 picks.add(path, "changed")
@@ -201,38 +212,67 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
             if strict:  # all of each file
                 starts = [(cause, path, range(1, 1 + max((s["endLine"] or 0 for s in store.symbols_in_file(path)), default=0)) if CODE.search(path) else lines, reads)
                           for cause, path, lines, reads in starts]
-            using = _users(root, store, base, changes, strict)
+            using = _users(root, store, texts, changes, strict)
             _reaching(store, root, starts + [("", place, [number], f", which uses {name}") for name, place, number in using if place not in tests], tests, picks)
-        _naming_or_scanning(root, base, changes, projects, picks)
+        _naming_or_scanning(root, texts, changes, projects, picks, all(_is_doc(p) or _LOOKS.search(p) for p in seen))
         for name, place, _ in using:
             if place in tests:
                 picks.add(place, f"it uses {name}, which changed")
     whole: Set[str] = set()  # changed files in a module that runs whole
-    needs = [_need(root, project, changes, picks, store is not None, whole, read, placed, every, strict) for project in projects]
+    needs = [_need(root, project, changes, texts, picks, store is not None, whole, read, placed, every, strict) for project in projects]
     return needs, [p for p in changes if (_is_code(p, projects) or p in read) and p not in tests | picks.covered | whole]
 
 
+_SCRIPT = re.compile(r"\.[cm]?[jt]sx?$")
+
+
+def _unused(root: Path, path: str) -> bool:
+    """Whether no code imports or names this JavaScript, so that no test can come by it. Code in
+    other languages may be found by a framework, or run in another process, and nothing shows it."""
+    if not _SCRIPT.search(path):
+        return False
+    name = PurePosixPath(path).name.partition(".")[0]
+    name = PurePosixPath(path).parent.name if name == "index" else name
+    using = _any(r"(?:[/\"'`]|^)", {name}, r"(?:\.\w+)*[\"'`]")
+    shown = _git(root, "grep", "-I", "-z", "--untracked", "--no-color", "-F", "-e", name, "--", check=False) if name else ""
+    places = (line.partition("\0") for line in shown.split("\n"))
+    return bool(name) and not any(CODE.search(place) and place != path and using and using.search(text) for place, _, text in places)
+
+
 def _is_code(path: str, projects: Sequence[Project]) -> bool:
-    return bool(CODE.search(path) or _OTHER_CODE.search(path)) and not any(p.is_setup(path) or p.is_bundling(path) for p in projects)
+    return bool(CODE.search(path) or _OTHER_CODE.search(path)) and not any(p.is_setup(path) or p.is_bundling(path) or p.is_on_device(path) for p in projects)
 
 
 _OTHER_CODE = re.compile(r"\.(?:go|rs|rb|php|cs|c|cc|cpp|dart|clj|lua|zig|sh)$|(?:^|/)Dockerfile[^/]*$")
 
 
-def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], picks: Picks, mapped: bool,
+def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], texts: Mapping[str, Tuple[str, str]], picks: Picks, mapped: bool,
           whole: Set[str], read: Set[str], placed: Set[str], every: str, strict: bool) -> Need:
     prefix = project.root + "/" if project.root else ""
-    mine = [p for p in changes if p.startswith(prefix)]
-    code = [p for p in mine if project.sources.search(p) and p not in project.tests and not project.is_setup(p) and not project.is_bundling(p)]
-    inputs = [p for p in mine if project.inputs.search(project.inner(p)) and not CODE.search(p) and not _is_doc(p) and not _CI.search(p)]
-    data = [p for p in inputs if not _LOOKS.search(p) and not p.endswith(".snap") and p not in picks.covered]
-    own = [p for p in mine if project.sets_up_module(p)]
     chosen = {t: picks.why[t] for t in project.tests if t in picks.why}
-    setup = next((p for p in changes if (project.is_setup(p) and p not in own) or (_CI.search(p) and project.called.search(project.text(p)))), None)
+    setups = [p for p in changes if project.is_setup(p)]
+    stands: Dict[str, str] = {}  # the setup files whose change matters, each with the changed file it comes from
+    for path in setups:
+        few = project.concerns(path, *texts[path])
+        if few is not None and len(few) < len(project.tests):
+            if project.amounts_to(path, *texts[path]):
+                chosen.update({t: chosen.get(t, f"{path} changed") for t in few})
+            continue
+        for file in project.amounts_to(path, *texts[path]):
+            stands.setdefault(file, path)
+    idle = set(setups) - set(stands.values())
+    mine = [p for p in changes if p.startswith(prefix) and p not in idle]
+    code = [p for p in mine if project.is_source(p) and p not in project.tests and not project.is_setup(p) and not project.is_bundling(p) and not project.is_on_device(p)]
+    inputs = [p for p in mine if project.is_input(p) and not CODE.search(p) and not _is_doc(p) and not _CI.search(p)]
+    data = [p for p in inputs if not _LOOKS.search(p) and not p.endswith(".snap") and p not in picks.covered]
+    own = [file for file in stands if project.sets_up_module(file)]
+    shared = [path for file, path in stands.items() if file not in own]
+    setup = next((p for p in changes if p in shared or (_CI.search(p) and edits.workflow_alters(p, *texts[p], project.called, project.tool))), None) or (
+        _ahead(root, project, [p for p in changes if p not in setups], texts))
     # Changed code that led to no test: each one's module, the modules whose tests stand in, and those tests.
     # A data file whose path some code gives stands with that code. Any test may read another one.
     by_module: Dict[str, List[str]] = {}
-    for path in [*code, *(p for p in data if p in placed)]:
+    for path in [*(p for p in code if p in picks.covered or not _unused(root, p)), *(p for p in data if p in placed)]:
         by_module.setdefault(project.module(path), []).append(path)
     alone = {module: next(p for p in paths if p not in picks.covered) for module, paths in by_module.items()
              if not (picks.covered.issuperset(paths) if strict else picks.covered.intersection(paths))}
@@ -255,11 +295,11 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], pi
         for path in own:
             using = project.users(project.module(path))
             if using is None:
-                everything = f"{path} changed"
+                everything = f"{stands[path]} changed"
                 break
-            reason = reason or f"{path} changed"
+            reason = reason or f"{stands[path]} changed"
             for module in [project.module(path), *using]:
-                chosen.update({t: chosen.get(t, f"{path} changed") for t in project.in_module(module)})
+                chosen.update({t: chosen.get(t, f"{stands[path]} changed") for t in project.in_module(module)})
                 whole.update(p for p in code + data if project.in_module(module) and project.module(p) == module)
         for module, using in stand_in.items():
             path = alone[module]
@@ -278,14 +318,48 @@ def _need(root: Path, project: Project, changes: Mapping[str, Sequence[int]], pi
     if chosen and len(chosen) == len(project.tests):
         everything = everything or reason
     # What to compile doesn't depend on which tests there are, so it is worked out from the files alone.
-    built = {project.module(p) for p in [*code, *inputs, *own, *(p for p in mine if p in project.tests)]}
+    built = {project.module(p) for p in [*code, *inputs, *own, *(p for p in mine if p in project.tests or project.is_on_device(p))]}
     modules: Optional[Set[str]] = set(built)
     for module in built:
         using = project.users(module)
         modules = None if using is None or modules is None else modules | set(using)
-    again = [p for p in changes if (project.is_setup(p) and p not in own) or project.is_bundling(p)]
+    again = [p for p in changes if p in shared or project.is_bundling(p)]
     return Need({t: everything for t in project.tests} if everything else chosen, everything, reason, in_doubt, bool(built or again or every),
                 None if again or every else modules, project.files if every else [*mine, *again])
+
+
+_ACTION = re.compile(r"^(\.github/actions/.+)/action\.ya?ml$")
+
+
+def _ahead(root: Path, project: Project, paths: Sequence[str], texts: Mapping[str, Tuple[str, str]]) -> str:
+    """The first of these files that CI puts in front of this project's tests: a local action, or a
+    file that a job names before it runs them, such as the version of something it checks out."""
+    paths = [p for p in paths if _ACTION.search(p) or not (CODE.search(p) or _OTHER_CODE.search(p) or _is_doc(p) or _CI.search(p) or _LOOKS.search(p))]
+    if not paths or not project.tests:
+        return ""
+    jobs = [job for file in sorted((root / ".github" / "workflows").glob("*.y*ml"))
+            for job in edits.before_tests(file.read_text(encoding="utf-8", errors="replace"), project.called, project.tool)]
+    used: Dict[str, str] = {}  # the local actions in those jobs
+    waiting = list(jobs)
+    while waiting:
+        for folder in re.findall(r"^\./(\.github/actions/[\w./-]+?)/?$", waiting.pop(), re.M):
+            if folder not in used:
+                used[folder] = Project("", (), root).text(f"{folder}/action.yml") or Project("", (), root).text(f"{folder}/action.yaml")
+                waiting.append(re.sub(r"^[ \t]*-?[ \t]*uses:[ \t]*", "", used[folder], flags=re.M))
+    steps = "\n".join([*jobs, *("\n".join(edits.plain("a.yml", text)) for text in used.values())])
+    for path in paths:
+        action = _ACTION.search(path)
+        if action and action.group(1) in used and edits.action_alters(*texts[path]):
+            return path
+        # With its folder, if any: another file may have the name.
+        if not action and any(_leads_to(match.group(1), path) for match in re.finditer(rf"(?:\$\{{?\w+\}}?/|\$\{{\{{[^}}]*\}}\}}/)?([\w./-]*)(?<![\w-]){re.escape(PurePosixPath(path).name)}(?![\w-])", steps)):
+            return path
+    return ""
+
+
+def _leads_to(folder: str, path: str) -> bool:
+    folder = re.sub(r"^\.?/", "", folder)
+    return path == folder + PurePosixPath(path).name if folder else "/" not in path
 
 
 def _plan(project: Project, need: Need) -> Optional[Dict[str, Any]]:
@@ -296,7 +370,8 @@ def _plan(project: Project, need: Need) -> Optional[Dict[str, Any]]:
     scope = "none" if not need.tests else "all" if need.everything else "module" if need.reason else "tests"
     return {
         "tool": project.tool, "root": project.root, "scope": scope, "reason": need.everything or need.reason, "total": len(project.tests),
-        "tests": [{"path": t, "why": why} for t, why in sorted(need.tests.items())],
+        # `only`: what to call it by for whoever runs it. See Swift.only.
+        "tests": [{"path": t, "why": why, **({} if project.known else {"only": project.only(t)})} for t, why in sorted(need.tests.items())],
         "build_commands": build, "test_commands": test,
         "known": project.known,  # False: the repository has to say how it is built and tested
     }
@@ -335,7 +410,7 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], tests: Set[str], p
     for line in shown.split("\n"):
         place, _, rest = line.partition("\0")
         number, _, text = rest.partition("\0")
-        if number.isdigit() and CODE.search(place) and place not in tests and exact:
+        if number.isdigit() and CODE.search(place) and place not in tests and exact and not edits.is_comment(place, text):
             for match in exact.finditer(text):
                 out.append((names[match.group("name")], place, [int(number)], f", which reads {match.group('name')}"))
                 if _gives(root, place, text, match, names[match.group("name")]):
@@ -355,7 +430,7 @@ def _defined(path: str, text: str) -> Set[Tuple[str, str]]:
 _IMPORTS = re.compile(r"\b(?:import|from|require|use|alias|export)\b")
 
 
-def _users(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int]], strict: bool) -> List[Tuple[str, str, int]]:
+def _users(root: Path, store: Any, texts: Mapping[str, Tuple[str, str]], changes: Mapping[str, Sequence[int]], strict: bool) -> List[Tuple[str, str, int]]:
     """``(name, file, line)`` wherever code still uses a name the change took away: no call in the
     map leads there. Leaves out a name that something else has too.
 
@@ -367,11 +442,7 @@ def _users(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int
     for path in changes:
         if not CODE.search(path):
             continue
-        before = _defined(path, _git(root, "show", f"{base}:{path}", check=False))
-        try:
-            after = _defined(path, (root / path).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            after = set()
+        before, after = (_defined(path, text) for text in texts[path])
         gone |= {name for _, name in before - after}
         if strict:
             gone |= {name for scope, name in before | after if not scope}
@@ -387,7 +458,7 @@ def _users(root: Path, store: Any, base: str, changes: Mapping[str, Sequence[int
         for line in shown.split("\n"):
             place, _, rest = line.partition("\0")
             number, _, text = rest.partition("\0")
-            if word and number.isdigit() and CODE.search(place):
+            if word and number.isdigit() and CODE.search(place) and not edits.is_comment(place, text):
                 found = next((m.group("name") for m in word.finditer(text) if m.group("name") in names or _IMPORTS.search(text)), None)
                 if found:
                     out.append((found, place, int(number)))
@@ -416,21 +487,25 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
         for symbol in leaves or symbols:
             label.setdefault(symbol["id"], symbol["name"] + reads)
             causes.setdefault(symbol["id"], set()).add(cause)
-        if not leaves:  # a change to a type itself: only what uses the type directly
+        if not leaves:  # a change to a type itself: what makes one, and beyond that only what names it directly
             types.update(s["id"] for s in symbols)
     frontier = set(label)
     first = set(label)
     where = {id: row["path"] for id, row in store.symbol_rows(label).items()}
     renamed = _renamed(root) if label else {}
+    known: Dict[str, str] = {}
     for _ in range(_FILES_AWAY + 1):
         further: Set[int] = set()
         while frontier:  # callers in the same file are no further away
             beside: Set[int] = set()
+            rows = store.symbol_rows(frontier)
             for edge in [*store.callers_of_ids(sorted(frontier)), *_renaming(root, store, frontier, renamed)]:
                 target, caller, path = edge["target"], edge["callerId"], edge["path"]
+                if edge.get("resolution") == "global" and not _can_reach(root, path, edge, rows[target], known):
+                    continue
                 if path in tests:
                     picks.add(path, f"{'calls' if target in first else 'reaches'} {label[target]}", causes[target])
-                if not caller or target in types:
+                if not caller or (target in types and edge.get("kind") != "call"):
                     continue
                 label.setdefault(caller, label[target])
                 where.setdefault(caller, path)
@@ -446,16 +521,52 @@ _RENAMED = re.compile(r"\b([A-Za-z_]\w*)[ \t]+as[ \t]+([A-Za-z_]\w*)")
 
 def _renamed(root: Path) -> Dict[str, Dict[str, Set[str]]]:
     """What the code imports under another name: ``{name: {file: its names there}}``. The map keeps
-    a call by the name it is made with, so it has no edge from these to what they call."""
+    a call by the name it is made with, so it has no edge from these to what they call. Outside an
+    import, `x as Y` is a cast."""
     shown = _git(root, "grep", "-I", "-z", "--untracked", "--no-color", "-E", "[A-Za-z0-9_][ \t]+as[ \t]+[A-Za-z_]", "--",
-                 *(f"*.{ending}" for ending in ("py", "ts", "tsx", "mts", "js", "jsx", "mjs", "vue", "svelte", "kt", "kts", "swift")), check=False)
+                 *(f"*.{ending}" for ending in ("py", "ts", "tsx", "mts", "js", "jsx", "mjs", "vue", "svelte", "kt", "kts")), check=False)
     out: Dict[str, Dict[str, Set[str]]] = {}
+    listed: Dict[str, str] = {}  # the names in the imports of a file that go over several lines
     for line in shown.split("\n"):
         place, _, text = line.partition("\0")
-        for name, other in _RENAMED.findall(text):
+        found = _RENAMED.findall(text)
+        if found and not re.match(r"\s*(?:import|export|from)\b", text):
+            if not re.fullmatch(r"\s*(?:type\s+)?\w+\s+as\s+\w+\s*,?\s*(?:#.*|//.*)?", text) or place.endswith((".kt", ".kts")):
+                continue
+            if place not in listed:
+                whole = Project("", (), root).text(place)
+                listed[place] = "\n".join(re.findall(r"^\s*(?:import|export)\b[^{};]*\{[^}]*\}|^\s*from\s+\S+\s+import\s*\([^)]*\)", whole, re.M))
+            if text.strip() not in listed[place]:
+                continue
+        for name, other in found:
             if name != other:
                 out.setdefault(name, {}).setdefault(place, set()).add(other)
     return out
+
+
+def _can_reach(root: Path, path: str, edge: Mapping[str, Any], target: Mapping[str, Any], known: Dict[str, str]) -> bool:
+    """Whether the code at ``path`` can mean a symbol that is the only one of its name here, and may
+    be a library's there: code has to import what another file or package has at its top, and to name
+    the type that another type is in."""
+    if edge["qualifier"] or target["path"] == path:
+        return True
+    if path not in known:
+        known[path] = "\n".join(edits.plain(path, Project("", (), root).text(path)))
+    text, name, scope = known[path], edge["callee"], target["scope"]
+    if _SCRIPT.search(path):
+        # One that neither imports nor exports shares its names with the page it is loaded in.
+        if not is_test_path(path) and not re.search(r"^\s*(?:import|export)\b", text, re.M):
+            return True
+        return bool(re.search(rf"^\s*(?:import|export)\b[^;\"'`]*\b{re.escape(name)}\b|\{{[^{{}}]*\b{re.escape(name)}\b[^{{}}]*\}}\s*=\s*(?:await\s+import|require)\b", text, re.M))
+    if path.endswith((".kt", ".java")) and not scope:
+        package = re.search(r"^\s*package\s+([\w.]+)", Project("", (), root).text(target["path"]), re.M)
+        return not package or bool(re.search(rf"\b{re.escape(package.group(1))}\b", text))
+    if path.endswith(".swift") and scope and (target["structuralKind"] or "") in _NESTED:
+        return bool(re.search(rf"\b{re.escape(scope.rpartition('.')[2])}\b", text))
+    return True
+
+
+_NESTED = {"class", "struct", "enum", "protocol", "actor", "type"}
 
 
 def _renaming(root: Path, store: Any, symbols: Iterable[int], renamed: Mapping[str, Mapping[str, Set[str]]]) -> List[Dict[str, Any]]:
@@ -474,7 +585,7 @@ def _renaming(root: Path, store: Any, symbols: Iterable[int], renamed: Mapping[s
                 text = (root / place).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            if path.suffix not in (".kt", ".kts", ".swift") and not re.search(rf"\b{re.escape(stem)}\b", text):
+            if path.suffix not in (".kt", ".kts") and not re.search(rf"\b{re.escape(stem)}\b", text):
                 continue
             lines = [n for n, line in enumerate(text.split("\n"), 1) if re.search(using, line)]
             if lines:
@@ -487,8 +598,30 @@ def _either(names: Iterable[str]) -> str:
     return "|".join(map(re.escape, sorted(names)))
 
 
-def _naming_or_scanning(root: Path, base: str, changes: Mapping[str, Sequence[int]], projects: Sequence[Project], picks: Picks) -> None:
+def _versions(root: Path, base: str, paths: Iterable[str]) -> Dict[str, Tuple[str, str]]:
+    """Each file as it was and as it is: empty when there was none, or is none now."""
+    out = {path: ("", "") for path in paths}
+    paths = [path for path in out if "\n" not in path]
+    asked = "".join(f"{base}:{path}\n" for path in paths).encode("utf-8", "surrogateescape")
+    told = subprocess.run(["git", "cat-file", "--batch"], cwd=str(root), input=asked, capture_output=True).stdout
+    at = 0
+    for path in paths:
+        end = told.find(b"\n", at)
+        size = re.search(rb" (?:blob|commit|tree) (\d+)$", told[at:end])
+        at = end + 1
+        old = told[at:at + int(size.group(1))] if size else b""
+        at += len(old) + 1 if size else 0
+        try:
+            now = (root / path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            now = ""
+        out[path] = old.decode("utf-8", "replace").replace("\r\n", "\n"), now
+    return out
+
+
+def _naming_or_scanning(root: Path, texts: Mapping[str, Tuple[str, str]], changes: Mapping[str, Sequence[int]], projects: Sequence[Project], picks: Picks, only_docs: bool) -> None:
     types: Dict[str, Set[str]] = {}
+    within: Dict[Tuple[str, str], Tuple[str, str]] = {}  # a type and its file: the package, and the type it is in
     modules: Dict[str, Set[str]] = {}
     packages: Dict[str, Set[str]] = {}  # Python modules in a package, never imported by their bare name
     names: Dict[str, Set[str]] = {}
@@ -499,15 +632,15 @@ def _naming_or_scanning(root: Path, base: str, changes: Mapping[str, Sequence[in
             names.setdefault(name, set()).add(path)
             continue
         # The old version too: a type that was renamed or deleted still has tests that name it.
-        text = _git(root, "show", f"{base}:{path}", check=False)
-        try:
-            text += "\n" + (root / path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
+        text = "\n".join(texts[path])
         if path.endswith((".ex", ".exs")):
             found = _MODULES.findall(text)
         elif re.search(r"\.(?:kt|java|groovy|scala|swift)$", path):
-            found = [*_TYPES.findall(text), name.partition(".")[0]]
+            stem = name.partition(".")[0]
+            found = [*_TYPES.findall(text), stem]
+            package = re.search(r"^\s*package\s+([\w.]+)", text, re.M) if not path.endswith(".swift") else None
+            outer = _outer(path, text)
+            within.update({(each, path): (package.group(1) if package else "", outer.get(each, "")) for each in found})
         else:
             # `cart.test` for a test, so that changing it doesn't stand for changing `cart`.
             stem = name.rpartition(".")[0] if path in tests else name.partition(".")[0]
@@ -525,17 +658,51 @@ def _naming_or_scanning(root: Path, base: str, changes: Mapping[str, Sequence[in
         (_any(r"^[ \t]*(?:from|import)[ \t][^\n#]*\b", modules, r"\b"), modules),
         (_any(r"(?<![\w-])", names, r"(?![\w-])"), names),
     ]
-    only_docs = all(_is_doc(p) or _LOOKS.search(p) for p in changes)
     for project in projects:
         for test in project.tests:
-            text = project.text(test)
+            text = "\n".join(edits.plain(test, project.text(test)))
             for pattern, sources in patterns:
                 for match in pattern.finditer(text) if pattern else ():
                     causes = sources[match.group("name")] - {test}
+                    if sources is types:
+                        causes = {path for path in causes if _means_type(text, match, *within.get((match.group("name"), path), ("", "")))}
+                    elif sources is modules:
+                        causes = {path for path in causes if _means_module(root, project, test, text, match, path)}
                     if causes:
                         picks.add(test, "it names " + match.group("name"), causes)
             if _SCANS.search(text) and (not only_docs or re.search(r"\.mdx?\b|\bdocs\b", text)):
                 picks.add(test, "it reads the source tree")
+
+
+def _outer(path: str, text: str) -> Dict[str, str]:
+    """The types a file declares only inside another one, with that one's name."""
+    found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"))
+    top = {d.name for d in found.defs if not d.scope}
+    return {d.name: d.scope for d in found.defs if d.scope and d.name not in top and d.scope != d.name}
+
+
+def _means_type(text: str, match: re.Match, package: str, outer: str) -> bool:
+    """Whether a type's name in a test can be this one: another package's has to be imported, and
+    one inside another type is written with it. A file's name is always the file's."""
+    if re.match(r"\.(?:kt|java|groovy|scala|swift)\b", text[match.end():match.end() + 8]):
+        return True
+    return (not package or bool(re.search(rf"\b{re.escape(package)}\b", text))) and (not outer or bool(re.search(rf"\b{re.escape(outer)}\b", text)))
+
+
+def _means_module(root: Path, project: Project, test: str, text: str, match: re.Match, path: str) -> bool:
+    """Whether a path in a test can lead to this script: not one from a package, nor from another folder."""
+    if not _SCRIPT.search(path):
+        return True
+    before = re.search(r"[\"']([^\"'\s]*)$", text[max(0, match.start() - 200):match.start()])
+    if not before:
+        return not re.match(r"\s*(?:from|import)\b", match.group())  # Python's way to name one
+    given = before.group(1)
+    if given.startswith("."):
+        target = re.sub(r"\.\w+$", "", path)
+        target = target[: -len("/index")] if target.endswith("/index") else target
+        spec = f"{given}/{match.group('name')}" if not given.endswith("/") else given + match.group("name")
+        return target in {posixpath.normpath(posixpath.join(folder, spec)) for folder in (str(PurePosixPath(test).parent), project.root)}
+    return given.partition("/")[0] not in project.packages
 
 
 def _any(before: str, names: Iterable[str], after: str) -> Optional[re.Pattern]:

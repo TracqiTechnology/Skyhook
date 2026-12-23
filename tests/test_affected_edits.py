@@ -1,0 +1,664 @@
+"""`skyhook affected` on a setup file: what changed in it decides, not its name."""
+import json
+import textwrap
+
+from tests.test_affected import GRADLE, WEB, Case, git
+
+#: Without the test that reads the source tree, which any change runs.
+SITE = {k: v for k, v in WEB.items() if k != "src/tree.test.ts"}
+WORKFLOW = textwrap.dedent("""\
+    name: CI
+    on:
+      pull_request:
+    env:
+      TZ: UTC
+    jobs:
+      lint:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: ./lint.sh
+      test:
+        name: Tests
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+          # The whole history.
+          - uses: actions/checkout@v4
+            with:
+              fetch-depth: 0
+          - uses: actions/setup-node@v4 # the runtime
+            with:
+              node-version: 22
+          - name: Test
+            run: |
+              # quietly
+              npm test
+          - uses: actions/upload-artifact@v4
+            with: { name: report }
+    """)
+LOCK = {"name": "shop", "version": "1.0.0", "lockfileVersion": 3, "packages": {
+    "": {"name": "shop", "version": "1.0.0", "devDependencies": {"vitest": "1"}},
+    "node_modules/vitest": {"version": "1.2.0"}}}
+MIX = {
+    ".gitignore": ".skyhook/\n",
+    "mix.exs": 'defmodule Shop.MixProject do\n  use Mix.Project\n\n  def project do\n    [\n      app: :shop,\n      version: "0.1.0",\n'
+               '      deps: [{:jason, "~> 1.0"}]\n    ]\n  end\nend\n',
+    "lib/a.ex": "defmodule Shop.A do\n  def a, do: 1\nend\n",
+    "test/a_test.exs": "defmodule Shop.ATest do\n  use ExUnit.Case\n  test \"x\", do: Shop.A.a()\nend\n",
+    "test/b_test.exs": "defmodule Shop.BTest do\n  use ExUnit.Case\n  test \"x\", do: 1\nend\n",
+}
+PYTHON = {
+    ".gitignore": ".skyhook/\n",
+    "pyproject.toml": '[project]\nname = "shop"\nversion = "2.2.1"\ndependencies = ["pytest>=8"]\n\n[tool.ruff]\nline-length = 100\n',
+    "uv.lock": 'version = 1\n\n[[package]]\nname = "shop"\nversion = "2.2.1"\nsource = { editable = "." }\n\n'
+               '[[package]]\nname = "pytest"\nversion = "8.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
+    "shop/__init__.py": "",
+    "shop/a.py": "def a():\n    return 1\n",
+    "tests/conftest.py": "import pytest\n",
+    "tests/test_a.py": "from shop.a import a\n\n\ndef test_a():\n    a()\n",
+    "tests/api/conftest.py": "import pytest\n",
+    "tests/api/test_api.py": "def test_api():\n    pass\n",
+    "tests/api/test_more.py": "def test_more():\n    pass\n",
+}
+XCODE = {
+    ".gitignore": ".skyhook/\n",
+    "Versions.xcconfig": "// Bump for a release.\nSHOP_MARKETING_VERSION = 1.0.22\nCURRENT_PROJECT_VERSION = 7\nSWIFT_VERSION = 6.0\n",
+    "Shop.xcodeproj/project.pbxproj": "// !$*UTF8*$!\n{\n\t\tMARKETING_VERSION = 1.0;\n\t\tSWIFT_STRICT_CONCURRENCY = minimal;\n}\n",
+    "Smoke.xctestplan": json.dumps({"defaultOptions": {"defaultTestExecutionTimeAllowance": 120}, "testTargets": [
+        {"skippedTests": ["TapTests/testSlow()"], "target": {"name": "ShopTests"}}]}, indent=2) + "\n",
+    "Shop/Cart.swift": "struct Cart {\n    func total() -> Int { 1 }\n}\n",
+    "ShopTests/CartTests.swift": "import XCTest\nfinal class CartTests: XCTestCase {\n    func testTotal() { _ = Cart().total() }\n}\n",
+    "ShopTests/TapTests.swift": "import XCTest\nfinal class TapTests: XCTestCase {\n    func testSlow() {}\n}\n",
+    "ShopTests/ListTests.swift": "import XCTest\nfinal class ListTests: XCTestCase {\n    func testList() {}\n}\n",
+    "ShopTests/PlanTests.swift": "import XCTest\nfinal class PlanTests: XCTestCase {\n    func testPlan() {}\n}\n",
+}
+
+
+class Edits(Case):
+    def scope(self, root, tool=None):
+        """``all`` when everything runs, else the names of the test files picked."""
+        found = [p for p in self.report(root)["projects"] if tool in (None, p["tool"])]
+        if any(p["scope"] == "all" for p in found):
+            return "all"
+        return {t["path"].rpartition("/")[2] for p in found for t in p["tests"]}
+
+    def builds(self, root):
+        return [c for p in self.report(root)["projects"] for c in p["build_commands"]]
+
+
+class Workflows(Edits):
+    def after(self, old, new):
+        root = self.repo({**SITE, ".github/workflows/ci.yml": WORKFLOW})
+        self.edit(root, ".github/workflows/ci.yml", old, new)
+        return self.scope(root)
+
+    def test_what_no_test_can_see_runs_nothing(self):
+        for old, new in {
+            "actions/checkout@v4": "actions/checkout@v5",
+            "setup-node@v4 # the runtime": "setup-node@0123456789012345678901234567890123456789 # v6",
+            "# The whole history.": "# All of it.",
+            "# quietly": "# without noise",
+            "./lint.sh": "./lint.sh --fix",
+            "  pull_request:\n": "  pull_request:\n  merge_group:\n",
+            "name: Tests": "name: Unit tests",
+            "timeout-minutes: 10": "timeout-minutes: 20",
+            "with: { name: report }": "with: { name: results }",
+            "fetch-depth: 0": "fetch-depth: 1",
+        }.items():
+            with self.subTest(new):
+                self.assertEqual(self.after(old, new), set())
+
+    def test_what_tests_run_on_runs_them_all(self):
+        for old, new in {
+            "node-version: 22": "node-version: 26",
+            "npm test\n": "npm test -- --pool forks\n",
+            "TZ: UTC": "TZ: Asia/Tokyo",
+            "name: Tests\n    runs-on: ubuntu-latest": "name: Tests\n    runs-on: macos-latest",
+            "      - name: Test\n": "      - run: ./prepare.sh\n      - name: Test\n",
+            "        run: |\n          # quietly\n": "        env:\n          LANG: C\n        run: |\n          # quietly\n",
+        }.items():
+            with self.subTest(new):
+                self.assertEqual(self.after(old, new), "all")
+
+    def test_a_job_that_starts_to_test_runs_them_all(self):
+        self.assertEqual(self.after("./lint.sh", "npm test"), "all")
+
+    def test_going_over_to_this_tool_runs_them_all_once(self):
+        action = "      - uses: acme/ci-actions/affected@v1\n        with: { tools: node }\n"
+        old = "      - name: Test\n        run: |\n          # quietly\n          npm test\n"
+        root = self.repo({**SITE, ".github/workflows/ci.yml": WORKFLOW})
+        self.edit(root, ".github/workflows/ci.yml", old, action)
+        self.assertEqual(self.scope(root), "all")
+        git(root, "commit", "-qam", "adopt")
+        git(root, "branch", "-f", "main")
+        self.edit(root, ".github/workflows/ci.yml", "affected@v1", "affected@v2")
+        self.assertEqual(self.scope(root), set())
+        self.edit(root, ".github/workflows/ci.yml", "node-version: 22", "node-version: 26")
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_test_that_names_the_workflow_still_runs(self):
+        root = self.repo({**SITE, ".github/workflows/ci.yml": WORKFLOW, "src/wiring.test.ts": "it('x', () => { read('.github/workflows/ci.yml') })\n"})
+        self.edit(root, ".github/workflows/ci.yml", "timeout-minutes: 10", "timeout-minutes: 20")
+        self.assertEqual(self.scope(root), {"wiring.test.ts"})
+
+    def test_one_that_cannot_be_read_runs_them_all(self):
+        root = self.repo({**SITE, ".github/workflows/ci.yml": "jobs: { test: { steps: [ { run: npm test } ] } }\n"})
+        self.write(root, {".github/workflows/ci.yml": "jobs: { test: { steps: [ { run: npm test -- x } ] } }\n"})
+        self.assertEqual(self.scope(root), "all")
+
+
+class OwnVersion(Edits):
+    def test_a_release_number_runs_nothing_and_builds_nothing(self):
+        lock = json.dumps(LOCK, indent=2)
+        cases = [
+            (SITE, {"package.json": ('{"scripts"', '{"version": "1.0.1", "scripts"')}),
+            ({**SITE, "package-lock.json": lock}, {"package-lock.json": ('"version": "1.0.0"', '"version": "1.0.1"')}),
+            (MIX, {"mix.exs": ('version: "0.1.0"', 'version: "0.2.0"')}),
+            (PYTHON, {"pyproject.toml": ('version = "2.2.1"', 'version = "2.2.2"'), "uv.lock": ('version = "2.2.1"', 'version = "2.2.2"')}),
+            (XCODE, {"Versions.xcconfig": ("VERSION = 1.0.22", "VERSION = 1.0.23")}),
+            (XCODE, {"Versions.xcconfig": ("PROJECT_VERSION = 7", "PROJECT_VERSION = 8")}),
+            (XCODE, {"Shop.xcodeproj/project.pbxproj": ("MARKETING_VERSION = 1.0;", "MARKETING_VERSION = 1.1;")}),
+            ({**GRADLE, "build.gradle.kts": 'allprojects {\n    version = "1.0"\n}\n'}, {"build.gradle.kts": ('version = "1.0"', 'version = "1.1"')}),
+            ({**GRADLE, "gradle.properties": "shopVersion=1.0\n", "build.gradle.kts": 'version = findProperty("shopVersion") ?: "0"\n'},
+             {"gradle.properties": ("=1.0", "=1.1")}),
+            ({**GRADLE, "app/build.gradle.kts": 'plugins { id("com.android.application") }\nandroid {\n    defaultConfig {\n        versionCode = 7\n        versionName = "1.0"\n    }\n}\n'},
+             {"app/build.gradle.kts": ("versionCode = 7", "versionCode = 8")}),
+        ]
+        for files, edits in cases:
+            with self.subTest(edits):
+                root = self.repo(files)
+                for path, (old, new) in edits.items():
+                    self.edit(root, path, old, new)
+                self.assertEqual(self.scope(root), set())
+                self.assertEqual(self.builds(root), [])
+
+    def test_the_version_of_anything_else_runs_everything(self):
+        lock = json.dumps(LOCK, indent=2)
+        cases = [
+            ({**SITE, "package-lock.json": lock}, "package-lock.json", '"version": "1.2.0"', '"version": "1.3.0"'),
+            (SITE, "package.json", '{"vitest": "1"}', '{"vitest": "2"}'),
+            (MIX, "mix.exs", '"~> 1.0"', '"~> 1.4"'),
+            (PYTHON, "pyproject.toml", "pytest>=8", "pytest>=9"),
+            (PYTHON, "uv.lock", 'version = "8.0.0"', 'version = "8.1.0"'),
+            (XCODE, "Versions.xcconfig", "SWIFT_VERSION = 6.0", "SWIFT_VERSION = 5.0"),
+            (XCODE, "Shop.xcodeproj/project.pbxproj", "minimal", "complete"),
+            ({**GRADLE, "gradle.properties": "kotlinVersion=1.0\n"}, "gradle.properties", "=1.0", "=1.1"),
+            ({**GRADLE, "build.gradle.kts": 'plugins {\n    id("shop.tests") version "1.0" apply false\n}\n'}, "build.gradle.kts", '"1.0"', '"1.1"'),
+            ({**GRADLE, "build.gradle.kts": 'subprojects {\n    cmake {\n        version = "3.1"\n    }\n}\n'}, "build.gradle.kts", '"3.1"', '"3.2"'),
+        ]
+        for files, path, old, new in cases:
+            with self.subTest(f"{path}: {new}"):
+                root = self.repo(files)
+                self.edit(root, path, old, new)
+                self.assertEqual(self.scope(root), "all")
+
+
+class SetupFiles(Edits):
+    def test_a_comment_runs_nothing(self):
+        cases = [
+            ({**GRADLE, "build.gradle.kts": '// See docs/a.md:10.\n/*\n * More.\n */\ngroup = "shop"\n'}, "build.gradle.kts", "a.md:10", "a.md:20"),
+            ({**GRADLE, "gradle.properties": "# Fast.\nkotlin.code.style=official\n"}, "gradle.properties", "Fast", "Faster"),
+            ({**SITE, "vitest.config.ts": "// Workers.\nexport default {}\n"}, "vitest.config.ts", "Workers", "Forks"),
+            (PYTHON, "tests/conftest.py", "import pytest\n", "import pytest\n# Shared.\n"),
+            (MIX, "mix.exs", "  use Mix.Project\n", "  use Mix.Project\n  # The shop.\n"),
+            (XCODE, "Versions.xcconfig", "Bump for a release", "Bump for each release"),
+        ]
+        for files, path, old, new in cases:
+            with self.subTest(path):
+                root = self.repo(files)
+                self.edit(root, path, old, new)
+                self.assertEqual(self.scope(root), set())
+
+    def test_a_comment_in_code_runs_only_what_reads_the_tree(self):
+        root = self.repo({**WEB, "src/price.ts": "// Net.\n" + WEB["src/price.ts"]})
+        self.edit(root, "src/price.ts", "Net.", "Gross.")
+        self.assertEqual(self.scope(root), {"tree.test.ts"})
+        self.edit(root, "src/price.ts", "return n", "return n + 0")
+        self.assertEqual(self.scope(root), {"tree.test.ts", "price.test.ts"})
+
+    def test_a_comment_that_is_an_instruction_counts(self):
+        root = self.repo(SITE)
+        self.edit(root, "src/price.ts", "  return n", "  // @ts-ignore\n  return n")
+        self.assertIn("price.test.ts", self.scope(root))
+
+    def test_what_a_package_says_about_itself_runs_nothing(self):
+        root = self.repo(SITE)
+        self.edit(root, "package.json", '{"scripts": {', '{"license": "MIT", "scripts": {"docs": "typedoc", ')
+        self.assertEqual(self.scope(root), set())
+        self.edit(root, "package.json", '"vitest run"', '"vitest run --pool forks"')
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_linter_s_settings_run_nothing(self):
+        root = self.repo(PYTHON)
+        self.edit(root, "pyproject.toml", "line-length = 100", "line-length = 120")
+        self.assertEqual(self.scope(root), set())
+
+    def test_a_nested_conftest_runs_the_tests_below_it(self):
+        root = self.repo(PYTHON)
+        self.edit(root, "tests/api/conftest.py", "import pytest\n", "import pytest\nX = 1\n")
+        self.assertEqual(self.scope(root), {"test_api.py", "test_more.py"})
+        self.edit(root, "tests/conftest.py", "import pytest\n", "import pytest\nX = 1\n")
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_test_plan_runs_the_tests_it_adds_or_drops(self):
+        root = self.repo(XCODE)
+        self.edit(root, "Smoke.xctestplan", '"defaultTestExecutionTimeAllowance": 120', '"defaultTestExecutionTimeAllowance": 240')
+        self.assertEqual(self.scope(root), set())
+        self.edit(root, "Smoke.xctestplan", '"TapTests/testSlow()"', '"ListTests"')
+        self.assertEqual(self.scope(root), {"TapTests.swift", "ListTests.swift"})
+        self.edit(root, "Smoke.xctestplan", '"defaultOptions": {', '"defaultOptions": {"environmentVariableEntries": [{"key": "A", "value": "1"}], ')
+        self.assertEqual(self.scope(root), "all")
+
+    def test_how_much_memory_the_build_gets_runs_nothing(self):
+        root = self.repo({**GRADLE, "gradle.properties": "org.gradle.jvmargs=-Xmx2g\n"})
+        self.edit(root, "gradle.properties", "-Xmx2g", "-Xmx4g\norg.gradle.caching=true")
+        self.assertEqual(self.scope(root), set())
+
+
+class GradleScripts(Edits):
+    CATALOG = ('[versions]\nktor = "3.0"\nkotlin = "2.0"\n\n[libraries]\nktor-core = { module = "io.ktor:core", version.ref = "ktor" }\n'
+               'ktor-json = { module = "io.ktor:json", version.ref = "ktor" }\n\n[bundles]\nweb = [\n  "ktor-json",\n]\n\n'
+               '[plugins]\nkotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }\n')
+
+    def shop(self, **more):
+        return self.repo({**GRADLE, "gradle/libs.versions.toml": self.CATALOG,
+                          "build.gradle.kts": "plugins {\n    alias(libs.plugins.kotlin.jvm) apply false\n}\n",
+                          "app/build.gradle.kts": 'plugins { id("com.android.application") }\ndependencies {\n    implementation(libs.bundles.web)\n    implementation(project(":core"))\n}\n', **more})
+
+    def test_a_dependency_runs_the_modules_that_use_it(self):
+        root = self.shop()
+        self.edit(root, "gradle/libs.versions.toml", 'ktor = "3.0"', 'ktor = "3.1"')
+        self.assertEqual(self.scope(root), {"ScreenTest.kt"})
+        self.assertEqual(self.report(root)["projects"][0]["reason"], "gradle/libs.versions.toml changed")
+
+    def test_a_plugin_every_module_gets_runs_everything(self):
+        root = self.shop()
+        self.edit(root, "gradle/libs.versions.toml", 'kotlin = "2.0"', 'kotlin = "2.1"')
+        self.assertEqual(self.scope(root), "all")
+
+    def test_an_entry_nothing_uses_runs_nothing(self):
+        root = self.shop()
+        self.edit(root, "gradle/libs.versions.toml", "[plugins]\n", '[plugins]\npitest = "info.solidsoft.pitest:1.19.0"\n')
+        self.edit(root, "build.gradle.kts", "apply false\n", "apply false\n    alias(libs.plugins.pitest) apply false\n")
+        self.assertEqual(self.scope(root), set())
+
+    def test_a_task_no_test_depends_on_runs_nothing(self):
+        before = ('import java.io.File\n\nval checkBoundaries by tasks.registering {\n    doLast {\n        println("a.md:10")\n    }\n}\n\n'
+                  'subprojects {\n    tasks.matching { it.name == "check" }.configureEach { dependsOn(rootProject.tasks.named("checkBoundaries")) }\n}\n')
+        root = self.repo({**GRADLE, "build.gradle.kts": before})
+        self.edit(root, "build.gradle.kts", "a.md:10", "a.md:20")
+        self.assertEqual(self.scope(root), set())
+        self.edit(root, "build.gradle.kts", 'it.name == "check"', 'it.name == "test"')
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_task_a_test_depends_on_runs_everything(self):
+        before = ('val fixtures by tasks.registering {\n    doLast {\n        println("a")\n    }\n}\n\n'
+                  'subprojects {\n    tasks.withType<Test>().configureEach { dependsOn(rootProject.tasks.named("fixtures")) }\n}\n')
+        root = self.repo({**GRADLE, "build.gradle.kts": before})
+        self.edit(root, "build.gradle.kts", 'println("a")', 'println("b")')
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_value_the_modules_get_runs_everything(self):
+        root = self.repo({**GRADLE, "build.gradle.kts": 'val target = "17"\n\nsubprojects {\n    jvm(target)\n}\n'})
+        self.edit(root, "build.gradle.kts", '"17"', '"21"')
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_new_module_runs_its_own_tests(self):
+        root = self.repo(GRADLE)
+        self.edit(root, "settings.gradle.kts", '":app")', '":app", ":api")')
+        self.write(root, {"api/build.gradle.kts": 'plugins { kotlin("jvm") }\ndependencies { implementation(project(":core")) }\n', "api/src/main/kotlin/api/Api.kt": "package api\n\nclass Api\n",
+                          "api/src/test/kotlin/api/ApiTest.kt": "package api\n\nclass ApiTest {\n    @Test\n    fun x() { Api() }\n}\n"})
+        self.assertEqual(self.scope(root), {"ApiTest.kt"})
+        self.edit(root, "settings.gradle.kts", "include(", 'enableFeaturePreview("X")\ninclude(')
+        self.assertEqual(self.scope(root), "all")
+
+
+class Unreachable(Edits):
+    """Code and data that nothing uses: no test can come by them, so running them all proves nothing."""
+
+    def test_a_script_nothing_imports_runs_nothing(self):
+        root = self.repo(SITE)
+        self.write(root, {"scripts/prepare-history.ts": "export function prepare() {\n  return 1\n}\n"})
+        self.assertNotEqual(self.scope(root), "all")
+        self.assertNotIn("plain.test.ts", self.scope(root))
+        self.assertIn("scripts/prepare-history.ts", self.report(root)["untested"])
+
+    def test_code_something_imports_still_runs_its_module(self):
+        root = self.repo({**SITE, "src/odd.ts": "export const odd = 1\n", "src/use.vue": "<script>\nimport { odd } from './odd'\n</script>\n"})
+        self.edit(root, "src/odd.ts", "odd = 1", "odd = 3")
+        self.assertEqual(self.scope(root), "all")
+
+    def test_code_a_framework_finds_still_runs_its_module(self):
+        path = "core/src/main/kotlin/shop/Endpoint.kt"
+        root = self.repo({**GRADLE, path: "package shop\n\n@RestController\nclass Endpoint {\n    fun get() = 1\n}\n"})
+        self.edit(root, path, "get() = 1", "get() = 2")
+        self.assertIn("OtherTest.kt", self.scope(root))
+
+    def test_kotlin_outside_every_source_set_runs_nothing(self):
+        path = ".evidence/probe/BoundaryA.kt"
+        root = self.repo({**GRADLE, path: "class BoundaryA\n"})
+        self.write(root, {path: "class BoundaryA { val x = 1 }\n"})
+        self.assertEqual(self.scope(root), set())
+
+    def test_data_outside_an_app_s_folders_is_not_in_it(self):
+        root = self.repo({**XCODE, "tools/brand/catalog.sha256.json": "{}\n", "Shop/vehicles.json": "[]\n"})
+        self.write(root, {"tools/brand/catalog.sha256.json": '{"a": 1}\n'})
+        self.assertEqual(self.scope(root), set())
+        self.write(root, {"Shop/vehicles.json": "[1]\n"})
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_licence_runs_nothing(self):
+        for name in ("OFL-inter.txt", "LICENSE-APACHE", "COPYING"):
+            with self.subTest(name):
+                root = self.repo({**SITE, f"src/fonts/{name}": "a\n"})
+                self.write(root, {f"src/fonts/{name}": "b\n"})
+                self.assertEqual(self.scope(root), set())
+
+
+class Casts(Edits):
+    """`x as Y` renames only in an import. Elsewhere it is a cast, and says nothing about who calls `x`."""
+
+    def test_a_cast_is_not_another_name(self):
+        swift = {**XCODE, "Shop/Tally.swift": "struct Tally {\n    func count() -> Int { 1 }\n}\n",
+                 "Shop/Codec.swift": "struct Codec {\n    let n = value.count as Int\n    func read() -> Int { 2 }\n}\n",
+                 "ShopTests/TallyTests.swift": "import XCTest\nfinal class TallyTests: XCTestCase {\n    func testIt() { _ = Tally().count() }\n}\n",
+                 "ShopTests/CodecTests.swift": "import XCTest\nfinal class CodecTests: XCTestCase {\n    func testIt() { _ = Codec().read() }\n}\n"}
+        root = self.repo(swift)
+        self.edit(root, "Shop/Tally.swift", "{ 1 }", "{ 2 }")
+        self.assertEqual(self.scope(root), {"TallyTests.swift"})
+        kotlin = {**GRADLE, "core/src/main/kotlin/shop/Codec.kt": "package shop\n\nobject Codec {\n    val n = Clock.now() as Any\n    fun now(): Any = rounded as Any\n    fun read(): Any = 2\n}\n",
+                  "core/src/test/kotlin/shop/CodecTest.kt": "package shop\n\nclass CodecTest {\n    @Test\n    fun reads() {\n        Codec.read()\n    }\n}\n"}
+        root = self.repo(kotlin)
+        self.edit(root, "core/src/main/kotlin/shop/Money.kt", "return 1", "return 2")
+        self.assertEqual(self.scope(root), {"BillTest.kt"})
+        web = {**SITE, "src/codec.ts": "const total = price as unknown\nexport function read(): unknown {\n  return total\n}\n",
+               "src/codec.test.ts": "import { read } from './codec'\nit('x', () => { read() })\n"}
+        root = self.repo(web)
+        self.edit(root, "src/price.ts", "return n", "return n + 0")
+        self.assertEqual(self.scope(root), {"price.test.ts"})
+
+
+class Names(Edits):
+    """A name counts where it can mean the changed code, and not where it can only be another's."""
+
+    def test_a_package_s_module_is_not_the_file_of_that_name(self):
+        root = self.repo({**SITE, "package.json": json.dumps({"scripts": {"test": "vitest run"}, "dependencies": {"next": "16"}, "devDependencies": {"vitest": "1"}}),
+                          "src/lib/navigation.ts": "export const x = 1\n", "src/lib/index.ts": "export * from './navigation'\n",
+                          "src/pkg.test.ts": "vi.mock('next/navigation')\nit('x', () => {})\n",
+                          "src/other/navigation.ts": "export const y = 1\n", "src/other/near.test.ts": "import { y } from './navigation'\nit('x', () => {})\n",
+                          "src/alias.test.ts": "import { x } from '@/lib/navigation'\nit('x', () => {})\n",
+                          "src/other/far.test.ts": "vi.mock('../lib/navigation.js')\nit('x', () => {})\n",
+                          "src/space.test.ts": "vi.mock('@acme/web/navigation')\nit('x', () => {})\n",
+                          "src/base.test.ts": "vi.mock('src/lib/navigation')\nit('x', () => {})\n"})
+        self.edit(root, "src/lib/navigation.ts", "x = 1", "x = 2")
+        self.assertEqual(self.scope(root), {"alias.test.ts", "far.test.ts", "space.test.ts", "base.test.ts"})
+
+    def test_a_nested_type_counts_with_the_one_it_is_in(self):
+        test = "import XCTest\nfinal class {0}: XCTestCase {{\n    func testIt() {{ _ = {1} }}\n}}\n"
+        root = self.repo({**XCODE, "Shop/Order.swift": "struct Order {\n    let id = 1\n\n    enum CodingKeys: String {\n        case id\n    }\n}\n",
+                          "ShopTests/OwnTests.swift": test.format("OwnTests", "CodingKeys.other"),
+                          "ShopTests/OrderTests.swift": test.format("OrderTests", "Order.CodingKeys.id")})
+        self.edit(root, "Shop/Order.swift", "case id", "case id = \"ID\"")
+        self.assertEqual(self.scope(root), {"OrderTests.swift"})
+
+    def test_a_type_counts_where_its_package_does(self):
+        test = "package {0}\n\n{1}\n\nclass {2} {{\n    @Test\n    fun x() {{ Pair(1, 2) }}\n}}\n"
+        root = self.repo({**GRADLE, "core/src/main/kotlin/shop/Pair.kt": "package shop.model\n\nclass Pair(val a: Int, val b: Int) {\n    val sum = a\n}\n",
+                          "core/src/test/kotlin/shop/StdTest.kt": test.format("shop.other", "", "StdTest"),
+                          "core/src/test/kotlin/shop/ImportTest.kt": test.format("shop.other", "import shop.model.Pair", "ImportTest"),
+                          "core/src/test/kotlin/shop/StarTest.kt": test.format("shop.other", "import shop.model.*", "StarTest"),
+                          "core/src/test/kotlin/shop/BesideTest.kt": test.format("shop.model", "", "BesideTest")})
+        self.edit(root, "core/src/main/kotlin/shop/Pair.kt", "val sum = a", "val sum = a + b")
+        self.assertEqual(self.scope(root), {"ImportTest.kt", "StarTest.kt", "BesideTest.kt"})
+
+    def test_a_function_of_a_script_is_called_only_where_it_is_imported(self):
+        root = self.repo({**SITE, "e2e/fixtures.ts": "export const test = base.extend({ a: 1 })\n",
+                          "src/global.test.ts": "test('x', () => {})\n", "src/uses.test.ts": "import { test } from '../e2e/fixtures'\ntest('x', () => {})\n"})
+        self.edit(root, "e2e/fixtures.ts", "a: 1", "a: 2")
+        self.assertEqual(self.scope(root), {"uses.test.ts"})
+
+
+PBX = """\
+// !$*UTF8*$!
+{
+\tobjects = {
+\t\tAA01 /* Exceptions for "ShopTests" folder */ = {
+\t\t\tisa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+\t\t\tmembershipExceptions = (
+\t\t\t\tInfo.plist,
+\t\t\t);
+\t\t};
+\t\tAA10 /* ShopTests */ = {
+\t\t\tisa = PBXFileSystemSynchronizedRootGroup;
+\t\t\texceptions = (
+\t\t\t\tAA01 /* Exceptions for "ShopTests" folder */,
+\t\t\t);
+\t\t\tpath = ShopTests;
+\t\t\tsourceTree = "<group>";
+\t\t};
+\t\tAA20 /* ShopUITests */ = {
+\t\t\tisa = PBXFileSystemSynchronizedRootGroup;
+\t\t\tpath = "Shop UI";
+\t\t\tsourceTree = "<group>";
+\t\t};
+\t\tBB01 /* OldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB02 /* OldTests.swift */; };
+\t\tCC10 /* Sources */ = {
+\t\t\tisa = PBXSourcesBuildPhase;
+\t\t\tfiles = (
+\t\t\t\tBB01 /* OldTests.swift in Sources */,
+\t\t\t);
+\t\t};
+\t\tDD10 /* StoreTests */ = {
+\t\t\tisa = PBXNativeTarget;
+\t\t\tbuildPhases = (
+\t\t\t);
+\t\t\tfileSystemSynchronizedGroups = (
+\t\t\t\tAA10 /* ShopTests */,
+\t\t\t);
+\t\t\tname = StoreTests;
+\t\t\tproductType = "com.apple.product-type.bundle.unit-test";
+\t\t};
+\t\tDD20 /* StoreUITests */ = {
+\t\t\tisa = PBXNativeTarget;
+\t\t\tfileSystemSynchronizedGroups = (
+\t\t\t\tAA20 /* ShopUITests */,
+\t\t\t);
+\t\t\tname = "Store UITests";
+\t\t\tproductType = "com.apple.product-type.bundle.ui-testing";
+\t\t};
+\t\tDD30 /* OldTests */ = {
+\t\t\tisa = PBXNativeTarget;
+\t\t\tbuildPhases = (
+\t\t\t\tCC10 /* Sources */,
+\t\t\t);
+\t\t\tname = OldTests;
+\t\t\tproductType = "com.apple.product-type.bundle.unit-test";
+\t\t};
+\t};
+}
+"""
+
+
+class OnADevice(Edits):
+    """Tests that Skyhook picks and names, and that only a device can run."""
+
+    def test_an_xcode_test_is_named_as_xcodebuild_wants_it(self):
+        call = "import XCTest\nfinal class {0}: XCTestCase {{\n    func testIt() {{ _ = Cart().total() }}\n}}\n"
+        root = self.repo({**XCODE, "Shop.xcodeproj/project.pbxproj": PBX, "Shop UI/Taps/BuyUITests.swift": call.format("BuyUITests"),
+                          "Old/OldTests.swift": call.format("OldTests"), "Loose/LooseTests.swift": call.format("LooseTests"),
+                          "ShopTests/PairTests.swift": "import Testing\n@Suite struct PairTests {\n    @Test func a() { _ = Cart().total() }\n}\nstruct Helper {}\n"
+                                                       "@Suite struct MoreTests {\n    @Test func a() {}\n}\n",
+                          "ShopTests/FreeTests.swift": "import Testing\n@Test func free() { _ = Cart().total() }\n"})
+        self.edit(root, "Shop/Cart.swift", "{ 1 }", "{ 2 }")
+        [project] = self.report(root)["projects"]
+        self.assertEqual({t["path"].rpartition("/")[2]: t.get("only") for t in project["tests"]}, {
+            "BuyUITests.swift": ["Store UITests/BuyUITests"], "OldTests.swift": ["OldTests/OldTests"], "LooseTests.swift": [],
+            "CartTests.swift": ["StoreTests/CartTests"], "PairTests.swift": ["StoreTests/PairTests", "StoreTests/MoreTests"], "FreeTests.swift": ["StoreTests"]})
+
+    def test_device_tests_are_picked_when_asked_for(self):
+        test = "package ui\n\n@RunWith(AndroidJUnit4::class)\nclass {0} {{\n    @Test\n    fun x() {{\n        {1}\n    }}\n}}\n"
+        root = self.repo({**GRADLE, "app/src/main/kotlin/ui/Fmt.kt": "package ui\n\nobject Fmt {\n    fun sep() = 1\n}\n",
+                          "app/src/androidTest/kotlin/ui/FmtTest.kt": test.format("FmtTest", "Fmt.sep()"), "app/src/androidTest/kotlin/ui/OtherTest.kt": test.format("OtherTest", "1"),
+                          "app/src/androidTest/kotlin/ui/MoreTest.kt": test.format("MoreTest", "1"), "app/src/androidTest/kotlin/ui/LastTest.kt": test.format("LastTest", "1")})
+        self.edit(root, "app/src/main/kotlin/ui/Fmt.kt", "= 1", "= 2")
+        self.assertEqual({p["tool"] for p in self.report(root)["projects"]}, {"gradle"})
+        [project] = self.report(root, "--tool", "android")["projects"]
+        self.assertEqual((project["tool"], project["scope"], project["test_commands"]), ("android", "tests", [
+            ["./gradlew", ":app:connectedDebugAndroidTest", "-Pandroid.testInstrumentationRunnerArguments.class=ui.FmtTest", "--continue"]]))
+        self.assertEqual(project["build_commands"], [], "running them compiles them")
+        self.edit(root, "app/build.gradle.kts", "plugins {", "dependencies { implementation(\"a:b:1\") }\nplugins {")
+        [project] = self.report(root, "--tool", "android")["projects"]
+        self.assertEqual(project["test_commands"], [["./gradlew", ":app:connectedDebugAndroidTest", "--continue"]])
+
+    def test_a_changed_device_test_is_no_untested_code(self):
+        root = self.repo({**GRADLE, "app/src/androidTest/kotlin/ui/Robot.kt": "package ui\n\nclass Robot {\n    fun tap() = 1\n}\n"})
+        self.edit(root, "app/src/androidTest/kotlin/ui/Robot.kt", "= 1", "= 2")
+        self.edit(root, "app/src/androidTest/kotlin/ui/TapTest.kt", "Screen()", "Screen(); Robot().tap()")
+        report = self.report(root)
+        self.assertEqual((self.scope(root), report["untested"]), (set(), []))
+        self.assertIn(":app:compileDebugAndroidTestSources", report["projects"][0]["build_commands"][0])
+
+    def test_a_multiplatform_library_has_its_own_name_for_the_task(self):
+        root = self.repo({**GRADLE, "ui/build.gradle.kts": "kotlin {\n    androidLibrary {\n        withDeviceTest {}\n    }\n}\n", "settings.gradle.kts": 'include(":core", ":app", ":ui")\n',
+                          "ui/src/androidDeviceTest/kotlin/u/ATest.kt": "package u\n\nclass ATest {\n    @Test\n    fun x() {}\n}\n"})
+        self.edit(root, "ui/src/androidDeviceTest/kotlin/u/ATest.kt", "fun x", "fun y")
+        [project] = self.report(root, "--tool", "android")["projects"]
+        self.assertEqual(project["test_commands"], [["./gradlew", ":ui:connectedAndroidDeviceTest", "--continue"]])
+
+
+GO = {
+    ".gitignore": ".skyhook/\n",
+    "go.mod": "module example.com/ranch\n\ngo 1.23\n",
+    "main.go": 'package main\n\nimport (\n\t"fmt"\n\n\t"example.com/ranch/internal/pool"\n)\n\nfunc main() {\n\tfmt.Println(pool.Size())\n}\n',
+    "main_test.go": "package main\n\nimport \"testing\"\n\nfunc TestMain1(t *testing.T) { main() }\n",
+    "internal/pool/pool.go": "package pool\n\n// Size is how many there are.\nfunc Size() int {\n\treturn 1\n}\n",
+    "internal/pool/pool_test.go": "package pool\n\nimport \"testing\"\n\nfunc TestSize(t *testing.T) { Size() }\n",
+    "internal/ssh/ssh.go": "package ssh\n\nfunc Dial() int {\n\treturn 1\n}\n",
+    "internal/ssh/ssh_test.go": "package ssh\n\nimport \"testing\"\n\nfunc TestDial(t *testing.T) { Dial() }\n",
+    "internal/ssh/testdata/key.txt": "one\n",
+    "internal/web/web.go": "package web\n\nfunc Page() int {\n\treturn 1\n}\n",
+}
+
+
+class Go(Edits):
+    def commands(self, root):
+        return [c for p in self.report(root)["projects"] for c in p["test_commands"]]
+
+    def test_the_changed_package_and_those_that_import_it(self):
+        root = self.repo(GO)
+        self.edit(root, "internal/pool/pool.go", "return 1", "return 2")
+        self.assertEqual(self.commands(root), [["go", "test", ".", "./internal/pool"]])
+        root = self.repo(GO)
+        self.edit(root, "internal/ssh/ssh.go", "return 1", "return 2")
+        self.assertEqual(self.commands(root), [["go", "test", "./internal/ssh"]])
+        self.assertEqual(self.builds(root), [], "the tests compile it")
+
+    def test_data_beside_a_test_is_its_input(self):
+        root = self.repo(GO)
+        self.write(root, {"internal/ssh/testdata/key.txt": "two\n"})
+        self.assertEqual(self.commands(root), [["go", "test", "./internal/ssh"]])
+
+    def test_a_dependency_concerns_everything_and_a_comment_nothing(self):
+        root = self.repo(GO)
+        self.edit(root, "go.mod", "go 1.23\n", "go 1.23\n\nrequire example.com/x v1.0.0\n")
+        self.assertEqual(self.commands(root), [["go", "test", "./..."]])
+        root = self.repo(GO)
+        self.edit(root, "internal/pool/pool.go", "// Size is how many there are.", "// Size says how many there are.")
+        self.assertEqual(self.report(root)["projects"], [])
+
+    def test_a_package_without_tests_is_built_and_reported(self):
+        root = self.repo(GO)
+        self.edit(root, "internal/web/web.go", "return 1", "return 2")
+        self.assertEqual((self.commands(root), self.builds(root), self.report(root)["untested"]), ([], [["go", "vet", "./internal/web"]], ["internal/web/web.go"]))
+
+
+class Leftovers(Edits):
+    def test_a_workflow_that_no_change_starts(self):
+        text = WORKFLOW.replace("on:\n  pull_request:\n", "on:\n  workflow_dispatch:\n  schedule:\n    - cron: '0 1 * * *'\n")
+        root = self.repo({**SITE, ".github/workflows/calibrate.yml": text})
+        self.edit(root, ".github/workflows/calibrate.yml", "node-version: 22", "node-version: 24")
+        self.assertEqual(self.scope(root), set())
+        for on in ("on: push\n", "on: [push, workflow_dispatch]\n", "on:\n  merge_group:\n", "on:\n  workflow_call:\n", '"on":\n  pull_request:\n'):
+            root = self.repo({**SITE, ".github/workflows/ci.yml": WORKFLOW.replace("on:\n  pull_request:\n", on)})
+            self.edit(root, ".github/workflows/ci.yml", "node-version: 22", "node-version: 24")
+            self.assertEqual(self.scope(root), "all", on)
+
+    def test_a_source_folder_named_by_another_module_is_not_everyone_s(self):
+        root = self.repo({**GRADLE, "app/build.gradle.kts": GRADLE["app/build.gradle.kts"] + 'sourceSets { getByName("test") { java.srcDir("../shared/fakes") } }\n',
+                          "evidence/Proof.kt": "package proof\n\nfun proof() = 1\n", "shared/fakes/Fake.kt": "package fakes\n\nfun fake() = 1\n"})
+        self.edit(root, "evidence/Proof.kt", "= 1", "= 2")
+        self.assertEqual(self.scope(root), set())
+        self.edit(root, "shared/fakes/Fake.kt", "= 1", "= 2")
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_python_module_s_own_version(self):
+        root = self.repo({**PYTHON, "shop/__init__.py": '"""Shop."""\n__version__ = "1.0.0"\n', "shop/b.py": "def b():\n    return 1\n",
+                          "tests/test_version.py": "import shop\n\n\ndef test_version():\n    assert shop.__version__\n"})
+        self.edit(root, "shop/__init__.py", "1.0.0", "1.1.0")
+        self.assertEqual(self.scope(root), {"test_version.py"})
+        self.edit(root, "shop/__init__.py", '"""Shop."""\n', '"""Shop."""\nimport os\n')
+        self.assertEqual(self.scope(root), "all")
+
+    def test_a_dependency_of_a_shared_script_concerns_the_modules_that_apply_it(self):
+        root = self.repo({**GRADLE, "gradle/libs.versions.toml": '[versions]\nkover = "0.9.0"\n\n[libraries]\nkover = { module = "org:kover", version.ref = "kover" }\n',
+                          "gradle/coverage.gradle.kts": "dependencies { add(\"kover\", libs.kover) }\n",
+                          "app/build.gradle.kts": GRADLE["app/build.gradle.kts"] + 'dependencies { implementation(project(":core")) }\napply(from = "../gradle/coverage.gradle.kts")\n'})
+        self.edit(root, "gradle/libs.versions.toml", 'kover = "0.9.0"', 'kover = "0.9.1"')
+        report = self.report(root)["projects"][0]
+        self.assertEqual({t["path"].split("/")[0] for t in report["tests"]}, {"app"})
+
+    def test_a_folder_called_fastlane_is_not_a_lane(self):
+        text = WORKFLOW.replace("npm test", "git diff --name-only | grep -E '^fastlane/' && ./lint.sh")
+        root = self.repo({**XCODE, ".github/workflows/ci.yml": text, ".github/workflows/lane.yml": WORKFLOW.replace("npm test", "bundle exec fastlane tests")})
+        self.edit(root, ".github/workflows/ci.yml", "./lint.sh\n", "./lint.sh now\n")
+        self.assertEqual(self.scope(root), set())
+        self.edit(root, ".github/workflows/lane.yml", "fastlane tests", "fastlane test_all")
+        self.assertEqual(self.scope(root), "all")
+
+
+class Holding(Edits):
+    def test_what_holds_a_changed_type_changes_with_it(self):
+        test = "package shop\n\nclass {0} {{\n    @Test\n    fun x() {{\n        {1}\n    }}\n}}\n"
+        root = self.repo({**GRADLE, "core/src/main/kotlin/shop/Model.kt": "package shop\n\nclass Model : Process {\n    override val start = matrix {\n        put(1)\n    }\n}\n",
+                          "core/src/main/kotlin/shop/Estimator.kt": "package shop\n\nclass Estimator {\n    private val filter = Filter(Model())\n\n    fun tick(): Int {\n        return filter.next()\n    }\n}\n",
+                          "core/src/main/kotlin/shop/Named.kt": "package shop\n\nclass Named {\n    fun of(m: Model): Int {\n        return 1\n    }\n}\n",
+                          "core/src/test/kotlin/shop/EstimatorTest.kt": test.format("EstimatorTest", "Estimator().tick()"),
+                          "core/src/test/kotlin/shop/NamedTest.kt": test.format("NamedTest", "Named().of(any())")})
+        self.edit(root, "core/src/main/kotlin/shop/Model.kt", "put(1)", "put(2)")
+        self.assertEqual(self.scope(root), {"EstimatorTest.kt"})
+
+
+class BeforeTheTests(Edits):
+    ACTION = "name: Framework\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: git -C vendor checkout \"$(cat framework.ref)\"\n    - uses: actions/cache@v4\n"
+    FILES = {**SITE, "framework.ref": "aaa\n", "lint.conf": "a\n", "other/framework.ref": "a\n", ".github/actions/framework/action.yml": ACTION,
+             ".github/workflows/ci.yml": WORKFLOW.replace("      - uses: actions/setup-node@v4", "      - uses: ./.github/actions/framework\n      - uses: actions/setup-node@v4")
+             .replace("./lint.sh", "./lint.sh lint.conf")}
+
+    def after(self, path, old, new):
+        root = self.repo(self.FILES)
+        self.edit(root, path, old, new)
+        return self.scope(root)
+
+    def test_a_file_that_a_job_reads_before_it_runs_the_tests(self):
+        self.assertEqual(self.after("framework.ref", "aaa", "bbb"), "all")
+        self.assertEqual(self.after("lint.conf", "a", "b"), set(), "no test comes after it")
+        root = self.repo({**self.FILES, ".github/actions/framework/action.yml": self.ACTION.replace("cat framework.ref", "cat ${{ github.workspace }}/framework.ref")})
+        self.edit(root, "framework.ref", "aaa", "bbb")
+        self.assertEqual(self.scope(root), "all")
+        self.assertEqual(self.after("other/framework.ref", "a", "b"), set(), "another file of that name")
+
+    def test_a_local_action_that_comes_before_the_tests(self):
+        action = ".github/actions/framework/action.yml"
+        self.assertEqual(self.after(action, "checkout", "checkout --force"), "all")
+        self.assertEqual(self.after(action, "actions/cache@v4", "actions/cache@v5"), set())
+        self.assertEqual(self.after(action, "name: Framework", "name: The framework"), set())
+
+    def test_a_job_that_leaves_the_choice_to_skyhook(self):
+        for run in ("- run: skyhook affected --run", "- uses: acme/ci/affected@v1"):
+            text = WORKFLOW.replace("      - name: Test\n        run: |\n          # quietly\n          npm test\n", f"      {run}\n")
+            self.assertIn(run, text)
+            for old, new in (("node-version: 22", "node-version: 24"), ("TZ: UTC", "TZ: CET"), (run, run + " --tool node" if "run:" in run else run + "\n        with:\n          through: nice")):
+                root = self.repo({**SITE, ".github/workflows/ci.yml": text})
+                self.edit(root, ".github/workflows/ci.yml", old, new)
+                self.assertEqual(self.scope(root), "all", new)

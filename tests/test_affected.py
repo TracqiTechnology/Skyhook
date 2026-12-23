@@ -210,7 +210,7 @@ class GradleChanges(Case):
 
     def test_a_module_build_file_concerns_that_module_and_its_users(self):
         root = self.repo(self.LAYERS)
-        self.edit(root, "app/build.gradle.kts", "dependencies", "\ndependencies")
+        self.edit(root, "app/build.gradle.kts", "dependencies {", "dependencies {\n    implementation(\"a:b:1\")\n")
         [project] = self.affected(root)
         self.assertEqual((project["scope"], project["test_commands"]), ("module", [["./gradlew", ":app:testDebugUnitTest", "--continue"]]))
         self.assertEqual(project["reason"], "app/build.gradle.kts changed")
@@ -239,7 +239,7 @@ class GradleChanges(Case):
 
     def test_a_device_test_is_compiled(self):
         root = self.repo(self.LAYERS)
-        self.edit(root, "app/src/androidTest/kotlin/ui/TapTest.kt", "Screen()", "Screen();")
+        self.edit(root, "app/src/androidTest/kotlin/ui/TapTest.kt", "Screen()", "Screen(); Screen()")
         self.assertIn(":app:compileDebugAndroidTestSources", self.affected(root)[0]["build_commands"][0])
 
     @unittest.skipUnless(_HAS_MCP, "mcp extra not installed")
@@ -781,7 +781,7 @@ class Running(Case):
         root = self.repo({"setup.py": "", "tests/test_base.py": "import unittest\nclass Base(unittest.TestCase):\n    pass\n",
                           "tests/test_x.py": "from test_base import Base\nclass T(Base):\n    def test(self): open('ran', 'w').close()\n",
                           "tests/test_y.py": "", "tests/test_z.py": ""})
-        self.edit(root, "tests/test_x.py", "class T(Base):", "class T(Base):  # edited")
+        self.edit(root, "tests/test_x.py", "'w').close()", "'w').close()\n    edited = 1")
         done = self.run_it(root)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue((root / "ran").exists())
@@ -796,11 +796,11 @@ class Running(Case):
         self.assertIn("scheme", done.stdout)
 
     def test_a_language_it_does_not_know_is_not_a_pass(self):
-        root = self.repo({"go.mod": "", "a.go": "package a\n", "a_test.go": "package a\n"})
-        self.write(root, {"a.go": "package a\n\nfunc A() {}\n"})
+        root = self.repo({"Gemfile": "", "a.rb": "\n", "test/a_test.rb": "\n"})
+        self.write(root, {"a.rb": "def a; end\n"})
         done = self.run_it(root)
         self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
-        self.assertIn("a.go", done.stdout)
+        self.assertIn("a.rb", done.stdout)
         self.assertNotIn("No tests needed", done.stdout)
 
     def test_python_without_any_packaging_file(self):

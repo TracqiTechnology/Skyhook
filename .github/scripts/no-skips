@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Runs a test command, and fails when it skipped any. A missing grammar or the mcp extra turns tests
+# into skips, which unittest reports as a pass.
+set -o pipefail
+log=$(mktemp)
+"$@" 2>&1 | tee "$log" || exit
+if grep -Eq '^OK \(skipped' "$log"; then
+  echo "::error::unittest skipped tests; every test picked must run"
+  exit 1
+fi
