@@ -1028,6 +1028,13 @@ class Missed(Edits):
             self.edit(root, path, "Beta agreement", "Early agreement")
         self.assertEqual(self.scope(root), {"TermsUITests.swift"})
 
+    def test_a_ui_test_whose_base_class_starts_the_app(self):
+        root = self.repo({**Screens.APP, "ShopUITests/ShopCase.swift": "import XCTest\nclass ShopCase: XCTestCase {\n    let app = XCUIApplication()\n}\n",
+                          "ShopUITests/TitleUITests.swift": "import XCTest\nfinal class TitleUITests: ShopCase {\n    private static let title = \"home.title\"\n    func testTitle() {\n        XCTAssert(app.staticTexts[Self.title].exists)\n    }\n}\n"})
+        view = next(path for path, text in Screens.APP.items() if "home.title" in text and "UITests" not in path)
+        self.edit(root, view, "home.title", "home.heading")
+        self.assertIn("TitleUITests.swift", self.scope(root))
+
     def test_what_a_ui_test_starts_the_app_with(self):
         stub = "struct StubPrices {\n    func price() -> String {\n        return \"4.99\"\n    }\n}\n"
         start = "enum Harness {\n    static func prices() -> StubPrices? {\n        let on = ProcessInfo.processInfo.arguments.contains(\"--ui-prices\")\n        return on ? StubPrices() : nil\n    }\n}\n"

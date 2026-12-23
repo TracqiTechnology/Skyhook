@@ -631,8 +631,9 @@ def _views(store: Any, rows: Mapping[int, Mapping[str, Any]]) -> List[Tuple[int,
     return out
 
 
-#: Tests that drive the app from outside, by what is on its screen.
-_DRIVES = re.compile(r"\bXCUI(?:Application|Element)|createAndroidComposeRule<|\bActivityScenario|\bUiDevice\b")
+#: Tests that drive the app from outside, by what is on its screen. A base class may start it for them.
+_DRIVES = (r"XCUI(Application|Element)|waitForExistence\(|[^A-Za-z_]app\.(buttons|staticTexts|otherElements|textFields|switches|cells|images|descendants|navigationBars|tabBars)"
+           r"|createAndroidComposeRule<|ActivityScenario|UiDevice")
 _QUOTED = re.compile(r"\"((?:[^\"\\\n]|\\.)*)\"|\b(R\.string\.\w+)")
 #: Text in more files than this is on too many screens to tell one from another.
 _SCREENS = 3
@@ -660,7 +661,7 @@ def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int],
     """``(file, line, the string, the changed file)`` for what the UI tests look for in the nearest
     screens these symbols lead to, for words the change took away or brought, and for what a test
     starts the app with to get there. Nothing in such a test calls the app."""
-    listed = _git(root, "grep", "-l", "--untracked", "-E", r"XCUI(Application|Element)|createAndroidComposeRule<|ActivityScenario|UiDevice", "--", "*.swift", "*.kt", "*.java", check=False)
+    listed = _git(root, "grep", "-l", "--untracked", "-E", _DRIVES, "--", "*.swift", "*.kt", "*.java", check=False)
     driving = {path for path in listed.split("\n") if path and (path in tests or re.search(r"(?i)test", path))}
     if not driving:
         return []
