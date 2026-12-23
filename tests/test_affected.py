@@ -1,4 +1,5 @@
 """`skyhook affected`: which tests a change needs, and the commands that run them."""
+import importlib.util
 import io
 import json
 import os
@@ -693,6 +694,33 @@ class AlreadyTested(Case):
         self.write(root, {"compose.yml": "services: {}\n"})
         self.assertIn("docker", self.picked(root, "--tested", tested))
 
+    def test_one_that_failed_there_runs_again_and_the_others_do_not(self):
+        root = self.repo(WEB)
+        self.price(root)
+        tested = self.passed(root)
+        self.write(root.parent, {"failed": "src/price.test.ts\nsrc/gone.test.ts\n"})
+        given = ("--tested", tested, "--failed", str(root.parent / "failed"))
+        self.assertEqual(self.picked(root, *given), {"price": "it has not passed yet"}, "the very same tree")
+        self.edit(root, "src/menu.ts", "return 1", "return 2")
+        self.assertEqual(sorted(self.picked(root, *given)), ["menu", "price", "tree"])
+
+    def test_one_that_failed_is_left_out_when_the_change_no_longer_needs_it(self):
+        root = self.repo(WEB)
+        self.price(root)
+        tested = self.passed(root)
+        self.edit(root, "src/price.ts", "return n + 1", "return n")
+        self.edit(root, "src/menu.ts", "return 1", "return 2")
+        self.write(root.parent, {"failed": "src/price.test.ts\n"})
+        self.assertEqual(sorted(self.picked(root, "--tested", tested, "--failed", str(root.parent / "failed"))), ["menu", "tree"])
+
+    def test_after_a_change_that_needs_everything_only_the_failed_one_is_left(self):
+        root = self.repo(WEB)
+        self.write(root, {"package-lock.json": "{}"})
+        tested = self.passed(root)
+        self.write(root.parent, {"failed": "src/menu.test.ts\n"})
+        [project] = self.affected(root, "--tested", tested, "--failed", str(root.parent / "failed"))
+        self.assertEqual((project["scope"], project["test_commands"]), ("tests", [["npx", "vitest", "run", "src/menu.test.ts"]]))
+
     @unittest.skipUnless(grammars.get_language("Kotlin", ""), "needs the Kotlin grammar")
     def test_only_the_modules_both_reach_are_built(self):
         root = self.repo(GradleChanges.LAYERS)
@@ -803,6 +831,63 @@ class Running(Case):
         self.assertTrue((root / "b/ran").exists())
         self.assertIn("$ env X=1 python3 -m unittest test_a.py", done.stdout)
 
+
+    #: Leaves a report as Gradle does: `ClockTest` fails, and the rest pass.
+    GRADLEW = """#!/bin/sh
+case "$*" in *:core:test*) ;; *) echo built > built; exit "${BUILD:-0}" ;; esac
+mkdir -p core/build/test-results/test
+one() { echo "<testsuite><testcase classname='shop.$1' name='x'>$2</testcase></testsuite>" > core/build/test-results/test/TEST-$1.xml; }
+one BillTest
+one OtherTest
+[ -n "$CRASH" ] || one ClockTest "<failure/>"
+exit 1
+"""
+
+    def not_passed(self, root, *args, **env):
+        file = root.parent / "not-passed"
+        file.unlink(missing_ok=True)
+        with patch.dict(os.environ, env):
+            done = self.run_it(root, "--not-passed", str(file), *args)
+        return done.returncode, file.read_text(encoding="utf-8").split() if file.exists() else None
+
+    @unittest.skipUnless(grammars.get_language("Kotlin", ""), "needs the Kotlin grammar")
+    def test_a_failure_names_only_the_tests_that_did_not_pass(self):
+        root = self.repo({**GRADLE, "gradlew": self.GRADLEW, ".gitignore": ".skyhook/\nbuild/\nbuilt\n"})
+        (root / "gradlew").chmod(0o755)
+        for name in ("Money", "Clock"):
+            self.edit(root, f"core/src/main/kotlin/shop/{name}.kt", "return", "return 0 +")
+        tests = "core/src/test/kotlin/shop/"
+        self.assertEqual(sorted(self.picked(root)), ["BillTest", "ClockTest"])
+        self.assertEqual(self.not_passed(root), (1, [tests + "ClockTest.kt"]))
+        (root / "core/build/test-results/test/TEST-ClockTest.xml").unlink()
+        self.assertEqual(self.not_passed(root, CRASH="1"), (1, [tests + "ClockTest.kt"]), "it left no report")
+
+    @unittest.skipUnless(grammars.get_language("Kotlin", ""), "needs the Kotlin grammar")
+    def test_a_build_that_failed_says_nothing_of_the_tests(self):
+        root = self.repo({**GradleChanges.LAYERS, "gradlew": self.GRADLEW, ".gitignore": ".skyhook/\nbuild/\nbuilt\n"})
+        (root / "gradlew").chmod(0o755)
+        self.edit(root, "core/src/main/kotlin/shop/Clock.kt", "return 5", "return 6")
+        self.assertEqual(self.not_passed(root, BUILD="7"), (7, None))
+        self.assertTrue((root / "built").exists())
+
+    def test_without_reports_a_failed_command_leaves_out_none_of_its_tests(self):
+        case = "import unittest\nclass T(unittest.TestCase):\n    def test(self): self.assertTrue({})\n"
+        root = self.repo({"a/setup.py": "", "a/test_a.py": case.format(0), "a/test_b.py": case.format(1), "b/setup.py": "", "b/test_c.py": case.format(1)})
+        for name in ("a/test_a.py", "a/test_b.py", "b/test_c.py"):
+            self.edit(root, name, "import unittest\n", "import unittest\nx = 1\n")
+        self.assertEqual(self.not_passed(root), (1, ["a/test_a.py", "a/test_b.py"]), "and those of another project's passed")
+        self.edit(root, "a/test_a.py", "(0)", "(True)")
+        self.assertEqual(self.not_passed(root), (0, None))
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "needs pytest")
+    def test_pytest_is_asked_for_a_report(self):
+        root = self.repo({"pytest.ini": "[pytest]\n", "tests/test_a.py": "def test_a(): assert 0\n", "tests/test_b.py": "def test_b(): pass\n",
+                          "tests/test_c.py": "import nowhere\ndef test_c(): pass\n"})
+        for name in "abc":
+            self.edit(root, f"tests/test_{name}.py", "def ", "x = 1\ndef ")
+        with patch.dict(os.environ, {"PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}):
+            code, failed = self.not_passed(root, PYTEST_ADDOPTS="-q --continue-on-collection-errors")
+        self.assertEqual((code, failed), (1, ["tests/test_a.py", "tests/test_c.py"]))
 
     def test_commands_run_with_the_repository_s_python(self):
         from skyhook.affected import _without_own
@@ -975,6 +1060,33 @@ class Projects(Case):
         files = {"gradlew": "", "build.gradle": "", "src/test/kotlin/XTest.kt": "class XTest {\n    @Test\n    fun x() {}\n}\n",
                  "src/test/kotlin/YTest.kt": "class YTest {\n    @Test\n    fun x() {}\n}\n"}
         self.assertEqual(self.commands(files, {"src/test/kotlin/XTest.kt"}), {"": [["./gradlew", ":test", "--tests", "XTest", "--continue"]]})
+
+    def test_what_a_report_has_to_name(self):
+        text = """package shop
+
+import org.junit.Test
+
+class FakeStore : Store {
+    fun x() {}
+}
+
+@RunWith(AndroidJUnit4::class)
+class BillTest {
+    // @Test fun gone() {}
+    @Test fun a() {}
+    @Test fun b() {}
+}
+
+class Totals : MoneyTestBase() {}
+
+class Rounding { @ParameterizedTest fun c(n: Int) {} }
+"""
+        files = {"build.gradle.kts": "", "src/test/kotlin/BillTest.kt": text, "tests/test_a.py": "import pytest\n", "setup.py": ""}
+        root = self.repo(files)
+        gradle, python = sorted(find_projects(root, list(files)), key=lambda p: p.tool)
+        found = gradle.reported("src/test/kotlin/BillTest.kt")
+        self.assertEqual({n: found.get(n) for n in ("shop.BillTest", "shop.Totals", "shop.Rounding")}, {"shop.BillTest": 2, "shop.Totals": 0, "shop.Rounding": 1})
+        self.assertEqual(python.reported("tests/test_a.py"), {"tests.test_a": 1})
 
     def test_swift_suites_go_by_their_declared_names(self):
         files = {"Package.swift": "", "Tests/L/Spec.swift": "import Testing\n@Suite struct CartTotals {\n    @Test func a() {}\n}\n",

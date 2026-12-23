@@ -93,6 +93,22 @@ check "a fork's doesn't" "tested=$passed" "$(run PR=7)"
 list "$(artifact 1 2026-01-01T00:00:00Z)" "$(artifact 2 2026-01-02T00:00:00Z false null)"
 check "nor one whose fork is gone" "tested=$passed" "$(run PR=7)"
 
+partly() { # partly <run> <failed, as JSON>
+  record "$1" "$passed" "$tree"
+  jq --argjson failed "$2" '. + {failed: $failed}' "$FAKE_GH/$1/$mine/tested-tree.json" > "$FAKE_GH/$1/$mine/partly-tested-tree.json"
+  rm "$FAKE_GH/$1/$mine/tested-tree.json"
+}
+partly 3 '["a/ATest.kt","b/B Test.kt"]'
+list "$(artifact 1 2026-01-01T00:00:00Z)" "$(artifact 3 2026-01-03T00:00:00Z)"
+out=$(run PR=7)
+check "a run that failed counts for what passed in it" "tested=$passed" "$out"
+check "and hands on the tests that did not" "a/ATest.kt|b/B Test.kt|" "$(tr '\n' '|' < "$(sed -n 's/^failed=//p' <<<"$out")")"
+partly 3 '[]'
+refute "but not when it names none" "tested=$passed" "$(run PR=7)"
+rm -r "${FAKE_GH:?}/3"
+list "$(artifact 1 2026-01-01T00:00:00Z)"
+check "a run that passed hands on none" "" "$(run PR=7 | grep '^failed=')"
+
 list "$(artifact 1 2026-01-01T00:00:00Z)" "$(artifact 99 2026-01-02T00:00:00Z)"
 check "nor one of this very run" "tested=$passed" "$(run PR=7)"
 

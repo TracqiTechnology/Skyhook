@@ -6,6 +6,7 @@
 # was compared with. Prints:
 #   record=<name>    what to publish this run's own record as; nothing when it can't be told apart
 #   tested=<commit>  the commit that passed
+#   failed=<file>    the tests that did not pass there, one to a line, when that run failed
 # Any doubt prints no `tested`, and every test the change needs runs.
 #
 # A record counts only if
@@ -75,7 +76,10 @@ trap 'rm -rf "$folder"' EXIT
 # `gh` unpacks it itself: Git Bash, on Windows, has no unzip.
 gh run download "$run" -R "$REPO" -n "$name" -D "$folder" 2>/dev/null ||
   none "Could not read the record of the earlier run"
-read -r sha tree base <<<"$(jq -r '[.sha, .tree, .base] | map(. // "-") | join(" ")' "$folder/tested-tree.json" 2>/dev/null | tr -d '\r')"
+# The record of a run that failed has another name, so that nothing takes it for a pass.
+found="$folder/tested-tree.json"
+[ -e "$found" ] || found="$folder/partly-tested-tree.json"
+read -r sha tree base <<<"$(jq -r '[.sha, .tree, .base] | map(. // "-") | join(" ")' "$found" 2>/dev/null | tr -d '\r')"
 [[ "$sha $tree $base" =~ ^[0-9a-f]{40}\ [0-9a-f]{40}\ [0-9a-f]{40}$ ]] || none "The record of the earlier run is incomplete"
 
 # A shallow checkout has neither the base nor the commit where the change left it.
@@ -97,5 +101,13 @@ if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
     none "Could not fetch $sha, which passed earlier"
 fi
 [ "$(git rev-parse -q --verify "$sha^{tree}" 2>/dev/null)" = "$tree" ] || none "$sha doesn't have the tree its record names"
-echo "Comparing with $sha, which passed earlier for pull request $pr." >&2
+if [ "$found" = "$folder/partly-tested-tree.json" ]; then
+  failed=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/affected-failed.XXXXXX")
+  jq -r '.failed[]' "$found" 2>/dev/null | tr -d '\r' > "$failed"
+  [ -s "$failed" ] || none "The record of the earlier run doesn't say what failed"
+  echo "Comparing with $sha, where all but $(grep -c . "$failed") of the tests passed for pull request $pr." >&2
+  echo "failed=$failed"
+else
+  echo "Comparing with $sha, which passed earlier for pull request $pr." >&2
+fi
 echo "tested=$sha"

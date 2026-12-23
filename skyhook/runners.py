@@ -21,6 +21,7 @@ _WHOLE = 0.5
 _JVM_TEST = re.compile(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest|Property|RunWith)\b"
                        r"|:\s*(?:String|Fun|Should|Describe|Behavior|Free|Word|Feature|Expect|Annotation)Spec\b")
 _JVM_TYPE = re.compile(r"^((?:@[\w.]+(?:\([^)\n]*\))?[ \t]+|(?:public|internal|open|final|sealed|abstract)[ \t]+)*)class[ \t]+([A-Za-z_]\w*)", re.M)
+_LIKE_A_TEST = r"(?:Test|Tests|TestBase|TestCase|Spec|IT)"
 _PACKAGE = re.compile(r"^\s*package\s+([\w.`]+)", re.M)
 
 
@@ -126,6 +127,14 @@ class Project:
     def only(self, path: str) -> List[str]:
         """What to call a test file's tests by where the repository runs them itself. Empty when nothing says."""
         return []
+
+    def reported(self, path: str) -> Dict[str, int]:
+        """What a JUnit report names when a test file has run whole, each with how many tests it has at
+        least. Empty when this tool writes none."""
+        return {}
+
+    #: Where a run leaves its reports, in the project's folder.
+    reports = re.compile(r"(?!)")
 
     def tag(self, path: str) -> str:
         """The tag of a test file that this build's own test task leaves out, as a slow suite with a
@@ -462,6 +471,22 @@ class Gradle(Project):
     def only(self, path: str) -> List[str]:
         return self._classes(path)
 
+    reports = re.compile(r"(?:^|/)build/(?:test-results|outputs/androidTest-results)/")
+
+    def reported(self, path: str) -> Dict[str, int]:
+        """The classes that have tests of their own, or look as if they inherit some. One that only helps is in no report."""
+        text = "\n".join(edits.plain(path, self.text(path)))
+        types = list(_JVM_TYPE.finditer(text))
+        ends = [match.start() for match in types[1:]] + [len(text)]
+        counts: Dict[str, int] = {}
+        for match, end in zip(types, ends):
+            head, body = text[match.end() : end].partition("{")[::2]
+            own = len(re.findall(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest|Property)\b", body))
+            if own or _JVM_TEST.search(match.group(1) + head) or re.search(rf"{_LIKE_A_TEST}$", match.group(2)) or re.search(rf"(?::|\bextends\b).*\w{_LIKE_A_TEST}\b", head, re.S):
+                counts[match.group(2)] = own
+        classes = self._classes(path)
+        return {name: counts[name.rpartition(".")[2]] for name in classes if name.rpartition(".")[2] in counts} or dict.fromkeys(classes, 1)
+
     def tag(self, path: str) -> str:
         left_out = {tag for given in re.findall(r"\bexcludeTags\s*\(?([^)\n]*(?:\n[^)\n]*)*?)(?:\)|$)", self._scripts.get(self.module(path), ""), re.M)
                     for tag in re.findall(r"[\"']([^\"']+)[\"']", given)}
@@ -735,6 +760,9 @@ class Python(Project):
         """Said in a setup file, or needed: unittest finds nothing in plain `def test_x()` functions, and says so quietly."""
         return any(re.search(r"\bpytest\b", self.text(p)) for p in self.files if self.setup.search(self.inner(p))) or any(
             re.search(r"^(?:import pytest|from pytest|(?:async )?def test_)", self.text(t), re.M) for t in self.tests)
+
+    def reported(self, path: str) -> Dict[str, int]:
+        return {re.sub(r"\.py$", "", self.inner(path)).replace("/", "."): 1} if self.pytest else {}
 
     def command(self, tests: Optional[Set[str]]) -> List[List[str]]:
         chosen = self.tests if tests is None or len(tests) > len(self.tests) * _WHOLE else sorted(tests)

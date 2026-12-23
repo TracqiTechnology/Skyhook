@@ -29,6 +29,9 @@ class Scripts(unittest.TestCase):
     def test_the_record_it_leaves(self):
         self.script("test_record.sh")
 
+    def test_what_a_failed_job_still_passed(self):
+        self.script("test_not_passed.sh")
+
 
 class Inputs(unittest.TestCase):
     def test_every_build_tool_is_named(self):

@@ -623,6 +623,10 @@ others have landed on the default branch since. Use it for a second push, and in
 default branch has moved. That commit must have been tested against the same default branch: a branch that
 was stacked on another one still needs the tests of what the other one brings.
 
+If some of them failed there, name those in a file, one to a line, and give it with `--failed`: they stay.
+`--run --not-passed FILE` writes such a file. It tells the tests apart by the JUnit XML that Gradle and
+pytest leave. With any other tool, a command that fails counts against all of its project's tests.
+
 #### In GitHub Actions
 
 ```yaml
@@ -644,6 +648,9 @@ runs only the tests that both the change and whatever differs from that commit r
 when the default branch has moved. Run it under the same workflow, job name and inputs for all of those
 events. Running a job again by hand looks at no record, so it really does run again.
 
+One failed test doesn't bring the others back. After a failure the record names the tests that did not
+pass, and the next run is those and whatever the new push reaches. A failed build records nothing.
+
 A job that runs the tests itself, on a simulator or in shards, asks for the plan and says when they passed:
 
 ```yaml
@@ -661,7 +668,21 @@ A job that runs the tests itself, on a simulator or in shards, asks for the plan
 ```
 
 The last step can be in another job, one that needs every job the tests ran in. Pass `record` on as a job
-output. In a merge queue, an entry is compared with the branch it lands on, so it answers for the ones
+output. It records a job in which everything passed. To keep what passed when one shard fails, tell it where
+the JUnit XML reports are, and let it run after a failure too:
+
+```yaml
+      - uses: TracqiTechnology/Skyhook/affected/passed@v0
+        if: always()
+        with:
+          record: ${{ needs.plan.outputs.record }}
+          reports: test-results   # where this job downloaded the shards' reports
+```
+
+A test counts as passed only when a report shows all of its class and no failure, so a crash or a lost
+report does more, not less.
+
+In a merge queue, an entry is compared with the branch it lands on, so it answers for the ones
 ahead of it too. Without a commit to compare with, as on a schedule, everything runs.
 
 A cache that only the default branch's run saves needs care, because that run now usually has nothing to do.

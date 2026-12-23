@@ -5,9 +5,13 @@
 # doesn't have.
 #
 # TESTED is an earlier commit of this work whose tests passed (passed.sh finds it): what neither the
-# change nor the difference from that commit reaches is not run again.
+# change nor the difference from that commit reaches is not run again. FAILED is a file with the tests
+# that did not pass there, which are.
 #
-# Env: ALL, BASE, TESTED, RUN, TOOLS (build tools, separated by spaces; none means every one), THROUGH (put
+# With RUN=true the tests that fail now are written to NOT_PASSED, for the record. With RUN=false
+# EXPECT gets what a report will call each planned test, for `affected/passed`.
+#
+# Env: ALL, BASE, TESTED, FAILED, NOT_PASSED, EXPECT, RUN, TOOLS (build tools, separated by spaces; none means every one), THROUGH (put
 # before each command), SKYHOOK (the command, for example `python -m skyhook`).
 set -uo pipefail
 
@@ -31,7 +35,7 @@ else
   fi
   if git merge-base "$BASE" HEAD > /dev/null 2>&1; then
     what=(--base "$BASE")
-    [ -z "${TESTED:-}" ] || what+=(--tested "$TESTED")
+    [ -z "${TESTED:-}" ] || what+=(--tested "$TESTED" ${FAILED:+--failed "$FAILED"})
   else
     everything "$BASE and this commit have no common commit in this checkout"
   fi
@@ -40,7 +44,7 @@ fi
 for tool in ${TOOLS:-}; do what+=(--tool "$tool"); done
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
-  plan=$("${skyhook[@]}" affected "${what[@]}" --json) || exit 2
+  plan=$("${skyhook[@]}" affected "${what[@]}" ${EXPECT:+--expect "$EXPECT"} --json) || exit 2
   # Skyhook has no command for an Xcode project: its tests alone say that there is something to do.
   needed=$(jq '[.projects[] | (.build_commands, .test_commands, (select(.known == false) | .tests // []))[]] != [] or .unknown != []' <<<"$plan") || needed=true
   echo "needed=$needed" >> "$GITHUB_OUTPUT"
@@ -49,7 +53,8 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf 'plan<<%s\n%s\n%s\n' "$delimiter" "$(jq -c . <<<"$plan")" "$delimiter" >> "$GITHUB_OUTPUT"
 fi
 if [ "${RUN:-true}" = true ]; then
-  if [ -n "${THROUGH:-}" ]; then what+=(--run --through "$THROUGH"); else what+=(--run); fi
+  what+=(--run ${NOT_PASSED:+--not-passed "$NOT_PASSED"})
+  [ -z "${THROUGH:-}" ] || what+=(--through "$THROUGH")
   "${skyhook[@]}" affected "${what[@]}"
 else
   "${skyhook[@]}" affected "${what[@]}"
