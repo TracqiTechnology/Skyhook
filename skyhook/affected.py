@@ -700,21 +700,26 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
     started: Dict[str, List[Dict[str, Any]]] = {}
     away: Dict[int, int] = dict.fromkeys(label, 0)  # how many files from the change
     sure: Dict[int, int] = dict(away)  # the same, by calls that are no guess
+
+    def reached(caller: int, target: int, path: str, far: int, certain: bool) -> bool:
+        """Notes that ``caller`` leads to ``target``. Whether that says anything new: a nearer way, a surer one or another cause."""
+        label.setdefault(caller, label[target])
+        where.setdefault(caller, path)
+        new = not causes[target] <= causes.setdefault(caller, set())
+        causes[caller] |= causes[target]
+        for known_way in (away, sure) if certain and target in sure else (away,):
+            if far < known_way.get(caller, far + 1):
+                known_way[caller] = far
+                new = True
+        return new
+
     for hops in range(_FILES_AWAY + 1):
         further: Set[int] = set()
         while frontier:  # callers in the same file are no further away
             beside: Set[int] = set()
             rows = store.symbol_rows(frontier)
             for view, body in _views(store, rows):  # SwiftUI calls it for whatever makes the view
-                known_to = body in sure and view not in sure
-                if known_to or not causes[body] <= causes.setdefault(view, set()):
-                    label.setdefault(view, label[body])
-                    where.setdefault(view, rows[body]["path"])
-                    away.setdefault(view, hops)
-                    if known_to:
-                        sure[view] = hops
-                    causes.setdefault(view, set())
-                    causes[view] |= causes[body]
+                if reached(view, body, rows[body]["path"], hops, True):
                     beside.add(view)
             edges = [*store.callers_of_ids(sorted(frontier)), *_renaming(root, store, frontier, renamed)]
             for edge in list(edges):
@@ -730,17 +735,9 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
                     picks.add(path, f"{'calls' if target in first else 'reaches'} {label[target]}", causes[target])
                 if not caller or (target in types and edge.get("kind") != "call"):
                     continue
-                label.setdefault(caller, label[target])
-                where.setdefault(caller, path)
-                far = hops if path == where.get(target) else hops + 1
-                away.setdefault(caller, far)
-                known_to = target in sure and caller not in sure and edge.get("resolution") != "named"
-                if known_to:
-                    sure[caller] = far
-                if known_to or not causes[target] <= causes.setdefault(caller, set()):
-                    causes.setdefault(caller, set())
-                    causes[caller] |= causes[target]
-                    (beside if path == where.get(target) else further).add(caller)
+                near = path == where.get(target)
+                if reached(caller, target, path, hops if near else hops + 1, edge.get("resolution") != "named"):
+                    (beside if near else further).add(caller)
             frontier = beside
         frontier = further
     for test, name, maker, made in _given(store, root, tests, label, types):

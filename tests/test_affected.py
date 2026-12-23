@@ -673,6 +673,23 @@ class NamesakesOfAMethod(Case):
                 self.assertFalse({name for name in picked if "bar" in name}, picked)
 
 
+class HowFar(Case):
+    """A test three files from the change is picked, by whichever way that is seen first."""
+
+    def test_the_shortest_way_counts(self):
+        # `main` gets to the change through `beside` in its own file, and through `two` in another, a file further.
+        for two, main in (("b", "c"), ("c", "b")):
+            with self.subTest(two=two, main=main):
+                root = self.repo({".gitignore": ".skyhook/\n", "pyproject.toml": "[tool.pytest.ini_options]\n", "shop/__init__.py": "",
+                                  "shop/zero.py": "def zero():\n    return 1\n", "shop/a.py": "from shop.zero import zero\n\n\ndef one():\n    return zero()\n",
+                                  f"shop/{two}.py": "from shop.a import one\n\n\ndef two():\n    return one()\n",
+                                  f"shop/{main}.py": f"from shop.a import one\nfrom shop.{two} import two\n\n\ndef beside():\n    return one()\n\n\ndef main():\n    return two() + beside()\n",
+                                  "shop/last.py": f"from shop.{main} import main\n\n\ndef last():\n    return main()\n",
+                                  "tests/test_last.py": "from shop.last import last\n\n\ndef test_it():\n    assert last()\n", "tests/test_zero.py": "from shop.zero import zero\n\n\ndef test_it():\n    assert zero()\n"})
+                self.edit(root, "shop/zero.py", "return 1", "return 2")
+                self.assertEqual(set(self.picked(root)), {"test_last", "test_zero"})
+
+
 class PassedToANamesake(Case):
     """`Checkout.save` hands the work to `Foo.save`, which is changed. `BarTest` uses neither."""
 
