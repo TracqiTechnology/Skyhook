@@ -104,6 +104,8 @@ class _Indexes:
         self.imports_by_file: Dict[int, List[str]] = {}
         self.opens: Dict[int, Set[str]] = {}  # the Elixir modules a file imports or uses
         self.modules: Dict[str, Set[Tuple[str, int]]] = {}  # by its last name: the name written, and the file
+        self.modules_in: Dict[int, List[str]] = {}
+        self.with_macros: Set[int] = set()
         self.sym_receiver: Dict[int, str] = {}
         self.methods: Set[int] = set()
         self.static: Set[int] = set()
@@ -129,7 +131,7 @@ class _Indexes:
         inits = {posixpath.dirname(path) for path in python if posixpath.basename(path) == "__init__.py"}
         for path, id in python.items():
             top = posixpath.dirname(path)
-            while posixpath.dirname(top) in inits and top in inits:
+            while top and top in inits and posixpath.dirname(top) in inits:
                 top = posixpath.dirname(top)
             above = posixpath.dirname(top) if top in inits else top
             if above and self.file_pkg[id]:
@@ -150,6 +152,9 @@ class _Indexes:
                 self.static.add(row["id"])
             if row["structural_kind"] == "module":
                 self.modules.setdefault(row["name"].rpartition(".")[2], set()).add((row["name"], row["file_id"]))
+                self.modules_in.setdefault(row["file_id"], []).append(row["name"])
+            if (row["signature"] or "").startswith("defmacro"):
+                self.with_macros.add(row["file_id"])
             if row["structural_kind"] == "method":
                 self.methods.add(row["id"])
             entry = (row["id"], row["file_id"])
@@ -216,28 +221,39 @@ class _Indexes:
         last = (qualifier or "").rpartition(".")[2]
         if self.file_lang.get(file_id) == "Elixir":
             if not qualifier or qualifier in _SELF_QUALIFIERS:
-                return target == file_id or any(_same_module(scope, each) for each in self.open_modules(file_id).get(type_name, ()))
+                return target == file_id or self.opened(file_id, scope) or self.quoted_into(file_id, target)
             return _same_module(scope, qualifier) if target == file_id else last in self.by_type_name
         if target == file_id or call["kind"] == "call":
             return True
         if not qualifier:
             return not scope
         if not scope:
-            return self.in_module(qualifier, symbol, target)
+            return self.in_module(file_id, qualifier, symbol, target)
         return type_name in (last, call["qualifier_type"]) or symbol not in self.static and type_name in self.types_in.get(file_id, ())
 
     def is_member(self, symbol: int) -> bool:
         return bool(self.sym_scope.get(symbol) or self.sym_receiver.get(symbol))
 
-    def in_module(self, qualifier: str, symbol: int, target: int) -> bool:
-        """Whether this is what the file or package named ``qualifier`` has at its top: `handlers.run`."""
-        path = self.file_path.get(target, "")
-        return not self.is_member(symbol) and qualifier.rpartition(".")[2] in (
-            posixpath.basename(path).partition(".")[0], posixpath.basename(posixpath.dirname(path)))
+    def in_module(self, file_id: int, qualifier: str, symbol: int, target: int) -> bool:
+        """Whether this is what the module ``qualifier``, which the file imports, has at its top: `handlers.run`.
+        An object may well have the name of a module that the file does not import."""
+        name, path = qualifier.rpartition(".")[2], self.file_path.get(target, "")
+        return (bool(name) and not self.is_member(symbol) and self.file_lang.get(file_id) in _BY_RECEIVER
+                and name in (posixpath.basename(path).partition(".")[0], posixpath.basename(posixpath.dirname(path)))
+                and any(name in re.split(r"[./]", each)[-2:] for each in self.imports_by_file.get(file_id, ())))
 
-    def at_hand(self, file_id: int, symbol: int) -> bool:
+    def opened(self, file_id: int, module: str) -> bool:
+        return any(_same_module(module, each) for each in self.open_modules(file_id).get(module.rpartition(".")[2], ()))
+
+    def quoted_into(self, file_id: int, target: int) -> bool:
+        """Whether what this Elixir file quotes may run in the file ``target``, which uses one of its modules."""
+        return file_id in self.with_macros and any(self.opened(target, module) for module in self.modules_in.get(file_id, ()))
+
+    def at_hand(self, file_id: int, symbol: int, target: int) -> bool:
         """Whether this is a member or an extension of a type that the file names, or has members of."""
         types = self.types_in.get(file_id, ())
+        if self.file_lang.get(file_id) == "Elixir" and self.quoted_into(file_id, target):
+            return True
         return (self.sym_scope.get(symbol) or "").rpartition(".")[2] in types or self.sym_receiver.get(symbol) in types
 
     def imported_files(self, file_id: int) -> Set[int]:
@@ -403,7 +419,7 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
                 pools.append(("qualified", qualified))
 
         # `helpers.load()` is what the module of that name has at its top, also in a `load` of the caller's own.
-        module = [c for c in candidates if idx.in_module(qualifier, *c)] if on_other and not of_type and not qualified else []
+        module = [c for c in candidates if idx.in_module(file_id, qualifier, *c)] if on_other and not of_type and not qualified else []
         module = [c for c in module if c[1] in idx.imported_files(file_id)] or module
         pools.append(("imported" if module and module[0][1] in idx.imported_files(file_id) else "global", module))
 
@@ -414,7 +430,7 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
         # Members of a type that this file names, or has members of. `store.save()` in a
         # `save` of the caller's own class may be any of them, so when there are several,
         # being in the same file or package does not decide between them.
-        named = [c for c in candidates if idx.at_hand(file_id, c[0]) and _reachable(idx, file_id, c[1], production)] if call["kind"] != "ref" else []
+        named = [c for c in candidates if idx.at_hand(file_id, *c) and _reachable(idx, file_id, c[1], production)] if call["kind"] != "ref" else []
         if (on_other or qualifier == "super") and not (of_type or qualified or module) and named:
             # Where a module can be imported whole, the type of what it makes may never be named.
             near = [c for c in imported if idx.is_member(c[0]) and idx.file_lang.get(file_id) in _BY_RECEIVER] + (same_pkg if _unique(idx, same_pkg) is not None else [])
@@ -424,20 +440,15 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
                 candidates = named = imported = same_pkg = []
 
         # 2. same_file — prefer methods of the caller's own class.
-        same_file = [c for c in candidates if c[1] == file_id]
-        if same_file:
-            if caller_scope:
-                same_class = [c for c in same_file if idx.sym_scope.get(c[0]) == caller_scope]
-                if same_class:
-                    same_file = same_class
+        same_file = [c for c in candidates if c[1] == file_id and not (on_other and named and c not in named)]
+        if same_file and caller_scope:
+            same_file = [c for c in same_file if idx.sym_scope.get(c[0]) == caller_scope] or same_file
         pools.append(("same_file", same_file))
         if of_type:
             pools.append(("qualified", qualified))
 
         # 3. imported — defined in a file the caller imports.
         pools.append(("imported", imported))
-
-        production = file_id not in idx.file_test
 
         # 4. same_package — same declared package/namespace (no import needed).
         pools.append(("same_package", same_pkg))
@@ -446,9 +457,7 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
         refused = len(candidates) == 1 and not _reachable(idx, file_id, candidates[0][1], production)
         pools.append(("global", [] if refused else candidates))
 
-        # 6. named — a member of a type this file names.
-        named = [c for c in candidates if (idx.sym_scope.get(c[0]) or "").rpartition(".")[2] in idx.types_in.get(file_id, ())
-                 and _reachable(idx, file_id, c[1], production)] if call["kind"] != "ref" else []
+        # 6. named — a member of a type this file names, when no stage before could tell.
         pools.append(("named", named))
 
         resolved_here = False

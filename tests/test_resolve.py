@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -322,6 +323,49 @@ class WhatANameCanMean(unittest.TestCase):
                     module = {"from .low import load": "from . import low", "from ..low import load": "from .. import low", "from low import load": "import low"}.get(how, module)
                     for form, name in ((module, "low"), (module + " as other", "other")):
                         self.assertEqual(self.bound({**files, path: f"{form}\n\n\ndef load():\n    return {name}.load(1)\n"}), {(f"{path}:5", "load", target)}, form)
+
+    @unittest.skipUnless(_has("Python"), "python grammar not installed")
+    def test_a_repository_that_is_a_package_itself(self):
+        # In a process of its own: what this found was a loop without end.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            for path, text in {"__init__.py": "", "a.py": "def f():\n    return 1\n", "pkg/__init__.py": "", "pkg/b.py": "from a import f\n\n\ndef g():\n    return f()\n"}.items():
+                (root / path).parent.mkdir(exist_ok=True)
+                (root / path).write_text(text)
+            code = ("import sys\nfrom pathlib import Path\nfrom tests.test_resolve import _build, resolve_calls\nstore = _build(Path(sys.argv[1]))\nresolve_calls(store)\n"
+                    "print([row['resolution'] for row in store.conn.execute(\"SELECT resolution FROM calls WHERE callee_name='f'\")])\n")
+            done = subprocess.run([sys.executable, "-c", code, tmp], capture_output=True, text=True, timeout=30, cwd=Path(__file__).parent.parent)
+            self.assertEqual(done.stdout.strip(), "['imported']", done.stderr)
+
+    @unittest.skipUnless(_has("Python") and _has("TypeScript"), "python or typescript grammar not installed")
+    def test_an_object_is_not_the_module_that_happens_to_have_its_name(self):
+        found = self.bound({
+            "app/config.py": "def load():\n    return 1\n", "app/settings.py": "class Settings:\n    def load(self):\n        return 2\n",
+            "app/user.py": "from app.settings import Settings\n\n\ndef run(config):\n    return config.load()\n",
+            "app/same.py": "from app.settings import Settings\n\n\ndef load():\n    return 4\n\n\ndef run(it: Settings):\n    return it.load()\n",
+            "helpers.py": "def load():\n    return 3\n", "made.py": "from app.settings import Settings\n\n\ndef run():\n    return Settings().load()\n",
+            "src/config.ts": "export function load() { return 1 }\n", "src/settings.ts": "export class Settings {\n  load() { return 2 }\n}\n",
+            "src/user.ts": "import { Settings } from './settings'\nexport const run = (all: { config: Settings }) => all.config.load()\n",
+        })
+        self.assertEqual({each for each in found if each[1] == "load"}, {("app/user.py:5", "load", "app/settings.py"), ("made.py:5", "load", "app/settings.py"), ("app/same.py:9", "load", "app/settings.py"), ("src/user.ts:2", "load", "src/settings.ts")})
+
+    @unittest.skipUnless(_has("Elixir"), "elixir grammar not installed")
+    def test_what_a_module_quotes_calls_functions_of_those_that_use_it(self):
+        base = "defmodule Shop.Base do\n  defmacro __using__(_) do\n    quote do\n      def run(x), do: convert(x)\n    end\n  end\nend\n"
+        user = "defmodule Shop.{0} do\n  use Shop.Base\n  def convert(x), do: x\nend\n"
+        self.assertEqual(self.bound({"lib/base.ex": base, "lib/o.ex": user.format("O"), "lib/p.ex": "defmodule Shop.P do\n  def other(x), do: x\nend\n"}), {("lib/base.ex:4", "convert", "lib/o.ex")})
+        self.assertEqual(self.bound({"lib/base.ex": base, "lib/p.ex": "defmodule Shop.P do\n  def convert(x), do: x\nend\n"}), set(), "it does not use it")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            for name, text in {"base": base, "o": user.format("O"), "p": user.format("P")}.items():
+                (root / f"{name}.ex").write_text(text)
+            store = _build(root)
+            resolve_calls(store)
+            for id in [row["id"] for row in store.conn.execute("SELECT id FROM symbols WHERE name='convert'")]:
+                self.assertEqual({row["path"] for row in store.callers_of_ids([id])}, {"base.ex"}, "in each of several")
+            store.close()
 
     @unittest.skipUnless(_has("Go"), "go grammar not installed")
     def test_a_go_method_belongs_to_its_receiver(self):
