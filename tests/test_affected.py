@@ -377,6 +377,22 @@ class WebChanges(Case):
             [project] = self.affected(root)
             self.assertEqual((project["scope"], project["test_commands"]), ("all", [["npx", "vitest", "run"]]), path)
 
+    def test_a_change_the_checkout_leaves_out_still_counts(self):
+        root = self.repo({"README.md": "# Shop\n", ".github/workflows/ci.yml": "run: npm test\n",
+                          **{f"web/{name}": text for name, text in WEB.items()}})
+        git(root, "rm", "-q", "README.md")
+        self.write(root, {".github/workflows/ci.yml": "run: npm test -- --bail\n"})
+        git(root, "commit", "-qam", "ci")
+        git(root, "sparse-checkout", "set", "web")
+        self.assertFalse((root / ".github").exists())
+        [project] = self.affected(root)
+        self.assertEqual((project["root"], project["scope"]), ("web", "all"))
+
+    def test_a_workflow_that_is_gone_is_not_one_that_changed(self):
+        root = self.repo({**WEB, ".github/workflows/ci.yml": "run: npm test\n"})
+        (root / ".github/workflows/ci.yml").unlink()
+        self.assertEqual(list(self.picked(root)), ["tree"])
+
     def test_a_workspace_lockfile_above_the_package_runs_it(self):
         for path in ("pnpm-lock.yaml", "tsconfig.base.json", ".npmrc", "package.json"):
             root = self.repo({"package.json": '{"workspaces": ["p/*"]}', **{f"p/a/{name}": text for name, text in WEB.items()}})

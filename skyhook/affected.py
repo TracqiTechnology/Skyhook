@@ -1057,20 +1057,33 @@ def _versions(root: Path, base: str, paths: Iterable[str]) -> Dict[str, Tuple[st
     """Each file as it was and as it is: empty when there was none, or is none now."""
     out = {path: ("", "") for path in paths}
     paths = [path for path in out if "\n" not in path]
-    asked = "".join(f"{base}:{path}\n" for path in paths).encode("utf-8", "surrogateescape")
-    told = subprocess.run(["git", "cat-file", "--batch"], cwd=str(root), input=asked, capture_output=True).stdout
-    at = 0
-    for path in paths:
+    before = _blobs(root, [f"{base}:{path}" for path in paths])
+    # A sparse checkout leaves files out that are there all the same: those are as the index has them.
+    absent = {path for path in paths if not (root / path).exists()}
+    listed = _git(root, "ls-files", "-z", "-t", "--cached").split("\0") if absent else []
+    left_out = [name[2:] for name in listed if name.startswith("S ") and name[2:] in absent]
+    now = dict(zip(left_out, _blobs(root, [f":{path}" for path in left_out])))
+    for path, old in zip(paths, before):
+        try:
+            new = now[path] if path in now else (root / path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            new = ""
+        out[path] = old, new
+    return out
+
+
+def _blobs(root: Path, names: Sequence[str]) -> List[str]:
+    """What git has under each name, such as ``HEAD:README.md``: empty when it has nothing."""
+    asked = "".join(f"{name}\n" for name in names).encode("utf-8", "surrogateescape")
+    told = subprocess.run(["git", "cat-file", "--batch"], cwd=str(root), input=asked, capture_output=True).stdout if names else b""
+    out, at = [], 0
+    for _ in names:
         end = told.find(b"\n", at)
         size = re.search(rb" (?:blob|commit|tree) (\d+)$", told[at:end])
         at = end + 1
-        old = told[at:at + int(size.group(1))] if size else b""
-        at += len(old) + 1 if size else 0
-        try:
-            now = (root / path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            now = ""
-        out[path] = old.decode("utf-8", "replace").replace("\r\n", "\n"), now
+        blob = told[at:at + int(size.group(1))] if size else b""
+        at += len(blob) + 1 if size else 0
+        out.append(blob.decode("utf-8", "replace").replace("\r\n", "\n"))
     return out
 
 
