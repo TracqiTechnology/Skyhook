@@ -1035,6 +1035,12 @@ class Missed(Edits):
         self.edit(root, view, "home.title", "home.heading")
         self.assertIn("TitleUITests.swift", self.scope(root))
 
+    def test_words_that_a_test_looks_for_as_part_of_a_label(self):
+        root = self.repo({**Screens.APP, "Shop/Prices.swift": 'enum Prices {\n    static let year = "$89.99"\n    static let unit = "a"\n}\n',
+                          "ShopUITests/PlanUITests.swift": Screens.TEST.format("PlanUITests", 'XCTAssertEqual(app.buttons["plan"].label, "Annual, $49.99 per year, a deal")')})
+        self.edit(root, "Shop/Prices.swift", "$89.99", "$49.99")
+        self.assertEqual(self.scope(root), {"PlanUITests.swift"})
+
     def test_what_a_ui_test_starts_the_app_with(self):
         stub = "struct StubPrices {\n    func price() -> String {\n        return \"4.99\"\n    }\n}\n"
         start = "enum Harness {\n    static func prices() -> StubPrices? {\n        let on = ProcessInfo.processInfo.arguments.contains(\"--ui-prices\")\n        return on ? StubPrices() : nil\n    }\n}\n"

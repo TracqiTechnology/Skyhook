@@ -642,7 +642,7 @@ _SCREENS = 3
 def _quoted(line: str) -> Iterable[Tuple[str, bool]]:
     """The strings in a line of code, each with whether it is only the start of one: ``"row.\\(id)"``."""
     for text, resource in _QUOTED.findall(line):
-        start = re.split(r"\\\(|\$\{?|%[@ds]", text, maxsplit=1)[0]
+        start = re.split(r"\\\(|\$\{|\$(?=[A-Za-z_])|%[@ds]", text, maxsplit=1)[0]
         if resource or (start == text and len(text) >= 4):
             yield resource or text, text.endswith((".", "_", "-"))
         elif len(start) >= 4 and start[-1] in "._-":
@@ -674,7 +674,12 @@ def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int],
     out: Set[Tuple[str, int, str, str]] = set()
     for path, (before, after) in texts.items():
         if path not in tests and path not in driving and before and after:
-            out.update((*place, text, path) for text in _wording(path, before) ^ _wording(path, after) for place in looked.get(text, ()))
+            for text in _wording(path, before) ^ _wording(path, after):
+                out.update((*place, text, path) for place in looked.get(text, ()))
+                part = re.compile(rf"(?<!\w){re.escape(text)}(?!\w)")
+                labels = [full for full in looked if len(full) > len(text) > 4 and part.search(full)]
+                if len({place for full in labels for place, _ in looked[full]}) <= _SCREENS:  # else it is a common word
+                    out.update((*place, text, path) for full in labels for place in looked[full])
     # An argument that most of them start the app with tells nothing.
     given = {text for text, places in looked.items() if text.startswith("-") and len({p for p, _ in places}) <= max(4, len(driving) // 4)}
     starts = sorted(looked)
