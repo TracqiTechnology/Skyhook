@@ -1,8 +1,22 @@
 #!/usr/bin/env bash
-# Serves `gh api <endpoint> [--jq <expr>]` from $FAKE_GH/<endpoint>, with / ? & = in the endpoint
+# Serves `gh run download <run> -n <name> -D <folder>` from the folder $FAKE_GH/<run>/<name>, and
+# `gh api <endpoint> [--jq <expr>]` from $FAKE_GH/<endpoint>, with / ? & = in the endpoint
 # replaced by _. A missing file answers like a 404. Every endpoint asked for is logged to
 # $FAKE_GH/calls.
-[ "${1:-}" = api ] || { echo "fake gh: only 'api' is served" >&2; exit 2; }
+if [ "${1:-} ${2:-}" = "run download" ]; then
+  run=$3 name="" folder=""
+  shift 3
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) name=$2 ;;
+      -D) folder=$2 ;;
+    esac
+    shift 2
+  done
+  cp "$FAKE_GH/$run/$name/"* "$folder/" 2>/dev/null || { echo "no artifact matches" >&2; exit 1; }
+  exit 0
+fi
+[ "${1:-}" = api ] || { echo "fake gh: only 'api' and 'run download' are served" >&2; exit 2; }
 endpoint=$2
 shift 2
 expr=""
@@ -15,7 +29,7 @@ done
 echo "$endpoint" >> "$FAKE_GH/calls"
 file="$FAKE_GH/$(printf '%s' "$endpoint" | tr '/?&=' '____')"
 [ -f "$file" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-if [ -n "$expr" ]; then jq -r "$expr" "$file"; else cat "$file"; fi
+if [ -n "$expr" ]; then "$JQ" -r "$expr" "$file"; else cat "$file"; fi
 # A <file>.next answers the following call, so a test can make a run finish.
 [ -f "$file.next" ] && mv "$file.next" "$file"
 exit 0

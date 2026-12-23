@@ -24,13 +24,12 @@ run() {
     BASE="$base" "$@" bash "$ROOT/affected/passed.sh" 2>/dev/null
 }
 name() { sed -n 's/^record=//p' <<<"$1"; }
-record() { # record <artifact id> <sha> <tree> [base]
-  jq -n --arg sha "$2" --arg tree "$3" --arg base "${4-$first}" '{sha: $sha, tree: $tree, base: $base}' > "$work/tested-tree.json"
-  rm -f "$work/$1.zip"; (cd "$work" && zip -q "$1.zip" tested-tree.json)
-  cp "$work/$1.zip" "$FAKE_GH/repos_acme_app_actions_artifacts_$1_zip"
+record() { # record <run> <sha> <tree> [base]
+  mkdir -p "$FAKE_GH/$1/$mine"
+  jq -n --arg sha "$2" --arg tree "$3" --arg base "${4-$first}" '{sha: $sha, tree: $tree, base: $base}' > "$FAKE_GH/$1/$mine/tested-tree.json"
 }
-artifact() { # artifact <id> <created> [expired] [head repository]
-  printf '{"id":%s,"created_at":"%s","expired":%s,"workflow_run":{"id":5,"repository_id":1,"head_repository_id":%s}}' "$1" "$2" "${3:-false}" "${4:-1}"
+artifact() { # artifact <run> <created> [expired] [head repository]
+  printf '{"id":50%s,"created_at":"%s","expired":%s,"workflow_run":{"id":%s,"repository_id":1,"head_repository_id":%s}}' "$1" "$2" "${3:-false}" "$1" "${4:-1}"
 }
 list() { local IFS=,; serve "repos/acme/app/actions/artifacts?name=$mine&per_page=100" "{\"artifacts\":[$*]}"; }
 
@@ -76,8 +75,7 @@ refute "a run compared with another branch says nothing of that branch's changes
 record 1 "$passed" "$tree" "$base"
 check "the same base will do" "tested=$passed" "$(run PR=7)"
 refute "without a base nothing can be compared" "tested=$passed" "$(run PR=7 BASE=)"
-jq -n --arg sha "$passed" --arg tree "$tree" '{sha: $sha, tree: $tree}' > "$work/tested-tree.json"
-(cd "$work" && rm -f 1.zip && zip -q 1.zip tested-tree.json && cp 1.zip "$FAKE_GH/repos_acme_app_actions_artifacts_1_zip")
+jq -n --arg sha "$passed" --arg tree "$tree" '{sha: $sha, tree: $tree}' > "$FAKE_GH/1/$mine/tested-tree.json"
 refute "nor with a record that has none" "tested=$passed" "$(run PR=7)"
 record 1 "$passed" "$tree"
 
@@ -91,7 +89,7 @@ check "a fork's doesn't" "tested=$passed" "$(run PR=7)"
 list "$(artifact 1 2026-01-01T00:00:00Z)" "$(artifact 2 2026-01-02T00:00:00Z false null)"
 check "nor one whose fork is gone" "tested=$passed" "$(run PR=7)"
 
-list "$(artifact 1 2026-01-01T00:00:00Z)" "$(artifact 2 2026-01-02T00:00:00Z | sed 's/"id":5/"id":99/')"
+list "$(artifact 1 2026-01-01T00:00:00Z)" "$(artifact 99 2026-01-02T00:00:00Z)"
 check "nor one of this very run" "tested=$passed" "$(run PR=7)"
 
 list "$(artifact 1 2026-01-01T00:00:00Z)"
@@ -99,10 +97,20 @@ record 1 "$passed" "$(git rev-parse 'HEAD^{tree}')"
 check "a record whose tree is not the commit's" "record=$mine" "$(run PR=7)"
 record 1 1111111111111111111111111111111111111111 "$tree"
 check "a commit that is gone" "record=$mine" "$(run PR=7)"
-rm "$FAKE_GH/repos_acme_app_actions_artifacts_1_zip"
+rm -r "${FAKE_GH:?}/1"
 check "a record that can't be read" "record=$mine" "$(run PR=7)"
 
 record 1 "$passed" "$tree"
+# Git Bash has no unzip, and there jq ends its lines as Windows does.
+windows=$(mktemp -d)
+cat > "$windows/jq" <<'SH'
+#!/usr/bin/env bash
+"$JQ" "$@" | sed $'s/$/\r/'
+SH
+printf '#!/bin/sh\nexit 127\n' > "$windows/unzip"
+chmod +x "$windows"/*
+check "on Windows too" "tested=$passed" "$(run PR=7 PATH="$windows:$PATH")"
+rm -rf "$windows"
 git clone -q --depth 1 "file://$work/origin" "$work/shallow" && cd "$work/shallow" || exit 1
 check "a shallow checkout gets the history it needs" "tested=$passed" "$(run PR=7)"
 rm -rf "$work"

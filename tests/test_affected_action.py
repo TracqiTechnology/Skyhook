@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-@unittest.skipUnless(all(map(shutil.which, ("bash", "git", "jq", "zip", "unzip"))), "needs bash, git, jq, zip and unzip")
+@unittest.skipUnless(all(map(shutil.which, ("bash", "git", "jq"))), "needs bash, git and jq")
 class Scripts(unittest.TestCase):
     def script(self, name):
         # Not with what the action itself runs these tests under.
