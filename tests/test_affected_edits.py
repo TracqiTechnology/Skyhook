@@ -246,6 +246,16 @@ class SetupFiles(Edits):
         self.edit(root, "tests/conftest.py", "import pytest\n", "import pytest\nX = 1\n")
         self.assertEqual(self.scope(root), "all")
 
+    def test_everything_of_a_project_leaves_out_the_one_inside_it(self):
+        """pytest goes into any folder, and the tests of the inner one import what only its own setup finds."""
+        robot = {"tools/robot/pyproject.toml": "[project]\nname = \"robot\"\n", "tools/robot/robot.py": "X = 1\n",
+                 "tools/robot/tests/test_robot.py": "import pytest\nfrom robot import X\n\n\ndef test_x():\n    assert X\n"}
+        root = self.repo({**PYTHON, **robot})
+        self.edit(root, "tests/conftest.py", "import pytest\n", "import pytest\nX = 1\n")
+        self.edit(root, "tools/robot/pyproject.toml", "\"robot\"\n", "\"robot\"\ndependencies = [\"rich\"]\n")
+        run = {p["root"]: p["test_commands"] for p in self.report(root)["projects"]}
+        self.assertEqual(run, {"": [["python3", "-m", "pytest", "--ignore=tools/robot"]], "tools/robot": [["python3", "-m", "pytest"]]})
+
     def test_a_test_plan_runs_the_tests_it_adds_or_drops(self):
         root = self.repo(XCODE)
         self.edit(root, "Smoke.xctestplan", '"defaultTestExecutionTimeAllowance": 120', '"defaultTestExecutionTimeAllowance": 240')
