@@ -22,7 +22,7 @@ except ImportError:  # Python 3.10
 _HASH = re.compile(r"\.(?:ya?ml|toml|py|properties|rb|sh|cfg|ini|exs?|lock)$|(?:^|/)(?:requirements[\w.-]*\.txt|\.tool-versions|\.npmrc)$")
 _SLASH = re.compile(r"\.(?:kts?|go|java|groovy|gradle|scala|swift|[cm]?[jt]sx?|xcconfig|pbxproj|mm?|h)$")
 #: Comments that a compiler or a tool obeys.
-_OBEYED = re.compile(r"^(?:#!|(?://|#)[ \t]*(?:@ts-|type:|eslint|swift-tools-version|-\*-|language=|pragma|noinspection)|//go:|/// <)")
+_OBEYED = re.compile(r"^(?:#!|(?://|#)[ \t]*(?:@ts-|type:|eslint|swift-tools-version|-\*-|language=|pragma|noinspection)|//go:|/// <)|@(?:jest|vitest|jsx|vite)[\w-]*|^//[ \t]*(?:Unordered )?[Oo]utput:")
 
 
 def is_comment(path: str, line: str) -> bool:
@@ -50,7 +50,7 @@ def plain(path: str, text: str) -> List[str]:
             if bare.endswith("*/") and bare.count("*/") == 1:
                 continue
         comment = (hashes and bare.startswith("#")) or (slashes and bare.startswith("//"))
-        if bare and (not comment or _OBEYED.match(bare)):
+        if bare and (not comment or _OBEYED.search(bare)):
             out.append(line.rstrip())
     return text.splitlines() if inside else out  # no comment after all: nothing ended it
 
@@ -66,18 +66,28 @@ def same_code(path: str, before: str, after: str) -> bool:
 def _leaves(path: str, text: str) -> Optional[List[Tuple[int, str, bytes]]]:
     """How the code reads to its compiler: each word, how deep it is nested, in what. None when it can't be parsed."""
     parser = grammars.get_parser(SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), PurePosixPath(path).suffix.lower())
-    root = parser.parse(text.encode("utf-8", "replace")).root_node if parser else None
+    source = text.encode("utf-8", "replace")
+    root = parser.parse(source).root_node if parser else None
     if root is None or root.has_error:
         return None
     out: List[Tuple[int, str, bytes]] = []
     waiting = [(root, 0)]
     while waiting:
         node, depth = waiting.pop()
-        if "comment" in node.type and not _OBEYED.match(node.text.decode("utf-8", "replace")):
+        if "comment" in node.type and not _OBEYED.search(node.text.decode("utf-8", "replace")):
             continue
         out.append((depth, node.type, b"" if node.child_count else node.text))
+        # Text that no child stands for: in a string, what is around an escape.
+        ends = [node.start_byte, *(child.end_byte for child in node.children)]
+        between = [source[a:b] for a, b in zip(ends, [*(child.start_byte for child in node.children), node.end_byte])] if node.child_count else []
+        if not _STRING.search(node.type):
+            between = [text.strip() for text in between]
+        out.extend((depth + 1, str(i), text) for i, text in enumerate(between) if text)
         waiting.extend((child, depth + 1) for child in reversed(node.children))
     return out
+
+
+_STRING = re.compile(r"string|template|quoted|sigil|heredoc|regex|char|content|literal")
 
 
 def same_but_version(path: str, before: str, after: str) -> bool:
@@ -355,6 +365,7 @@ def statements(text: str) -> List[str]:
 
 _TASK = re.compile(r"^(?:val\s+(\w+)\s+by\s+tasks\.(?:registering|creating)\b|(?:val\s+\w+\s*=\s*)?tasks\.(?:register|create)(?:<[\w.]+>)?\(\s*[\"']([\w-]+)[\"']|task\s+(\w+)\b)")
 _KIND = re.compile(r"^(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:(?:private|internal|abstract|open|public)\s+)*(?:class|fun|interface|object)\s+(\w+)")
+_TEST_TASK = re.compile(r"^(?:val\s+\w+\s*(?:=|by)\s*)?tasks\.(?:register|create|registering|creating)\w*\s*(?:<[\w.]*Test[\w.]*>|\([^)\n]*\bTest(?:::class|\b))")
 _FOR_TESTS = re.compile(r"test|compile|process|generate|resources|sourceSets|classes|preBuild|assets|jar\b", re.I)
 
 
@@ -364,20 +375,27 @@ def script_alters(before: str, after: str) -> bool:
     old, new = statements(before), statements(after)
     edited = [s for s in old if s not in new] + [s for s in new if s not in old]
     names: Set[str] = set()
+    code: Set[str] = set()  # those of them that are functions or classes, and not tasks
     for statement in edited:
         if _PLUGINS.match(statement):
             if _plugins_alter(old, new):
                 return True
+        elif _TEST_TASK.match(statement):
+            return True
         elif _declares(statement):
             names.add(_declares(statement))
+            code.update([_declares(statement)] if not _TASK.match(statement) else [])
         else:
             return True
     others = [s for s in dict.fromkeys([*old, *new]) if s not in edited]
     while names:  # what uses these: a task may use a class, and something else that task
         using = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(names))) + r")\b")
         found = [s for s in others if using.search(s)]
-        if any(_FOR_TESTS.search(using.sub("", s)) for s in found if not _declares(s)):
-            return True
+        for statement in found:
+            if not _declares(statement) and (_FOR_TESTS.search(using.sub("", statement)) or (
+                    not statement.startswith("tasks") and any(re.search(rf"\b{re.escape(name)}\b", statement) for name in code))):
+                return True
+        code = {_declares(s) for s in found if not _TASK.match(s)}
         others = [s for s in others if s not in found]
         names = {_declares(s) for s in found} - {""}
     return False
@@ -401,7 +419,7 @@ def _plugins_alter(old: Sequence[str], new: Sequence[str]) -> bool:
     for name in before.keys() | after.keys():
         lines = [line for line in (before.get(name), after.get(name)) if line]
         # One that is new and only made available changes nothing until a module applies it.
-        if before.get(name) != after.get(name) and (len(lines) == 2 or not lines[0].endswith("apply false")):
+        if before.get(name) != after.get(name) and (name in before or not lines[0].endswith("apply false")):
             return True
     return False
 
@@ -424,12 +442,18 @@ def catalog(text: str) -> Dict[Tuple[str, str], str]:
     """A version catalog's entries: ``{(section, alias): value}``."""
     out: Dict[Tuple[str, str], str] = {}
     section = key = ""
+    own = False
     for line in plain("a.toml", text):
         bare = line.strip()
         header = re.match(r"\[([\w.-]+)\]$", bare)
         entry = re.match(r"\"?([\w.-]+)\"?\s*=\s*(.*)$", bare)
         if header:
-            section, key = header.group(1), ""
+            section, _, key = header.group(1).partition(".")  # [libraries.name] is one entry's table
+            own = bool(key)
+            if own:
+                out[section, key] = ""
+        elif entry and own:
+            out[section, key] += " " + bare
         elif entry and (not key or out[section, key].count("[") <= out[section, key].count("]")):
             key = entry.group(1)
             out[section, key] = entry.group(2)
@@ -465,6 +489,15 @@ def catalog_uses(name: str, before: str, after: str) -> Tuple[Optional[Pattern[s
 
 # --- Test plans -----------------------------------------------------------------------------------
 
+def pins(before: str, after: str) -> Optional[Set[str]]:
+    """The dependencies whose version changed in a Package.resolved. None when it can't be read."""
+    read = [from_json(text) for text in (before, after)]
+    if not all(isinstance(r, dict) and isinstance(r.get("pins"), list) for r in read):
+        return None
+    old, new = ({str(pin.get("identity")): pin for pin in r["pins"]} for r in read)
+    return {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
+
+
 _LIMITS = {"defaultTestExecutionTimeAllowance", "maximumTestExecutionTimeAllowance", "testTimeoutsEnabled", "testRepetitionMode", "maximumTestRepetitions"}
 
 
@@ -478,8 +511,12 @@ def plan_tests(before: str, after: str) -> Optional[Set[str]]:
         if not isinstance(value, dict):
             return value
         for key in ("skippedTests", "selectedTests"):
-            names.update(f"{key} {name}" for name in value.get(key) or () if isinstance(name, str))
-        return {k: rest(v, names) for k, v in value.items() if k not in _LIMITS | {"skippedTests", "selectedTests"}}
+            listed = value.get(key) or ()
+            suites = listed.get("suites") or () if isinstance(listed, dict) else ()
+            names.update(f"{key} {name}" for name in listed if isinstance(name, str) and not isinstance(listed, dict))
+            names.update(f"{key} {suite['name']} {json.dumps(suite, sort_keys=True)}" for suite in suites if isinstance(suite, dict) and "name" in suite)
+        return {k: {name: v[name] for name in v if name != "suites"} if k in ("skippedTests", "selectedTests") else rest(v, names)
+                for k, v in value.items() if k not in _LIMITS and (k not in ("skippedTests", "selectedTests") or isinstance(v, dict))}
 
     old, new = from_json(before), from_json(after)
     if old is None or new is None or rest(old, named[0]) != rest(new, named[1]):

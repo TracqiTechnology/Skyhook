@@ -2,6 +2,7 @@
 import json
 import textwrap
 
+from skyhook import edits
 from tests.test_affected import GRADLE, WEB, Case, git
 
 #: Without the test that reads the source tree, which any change runs.
@@ -743,6 +744,22 @@ class Packages(Edits):
                           "ShopTests/ArtTests.swift": test.format("Art", "ArtTests")})
         self.edit(root, "Packages/Net/Package.swift", "1.0.0", "1.0.1")
         self.assertEqual(self.scope(root), {"NetTests.swift", "SyncTests.swift"})
+        self.write(root, {"Shop/Cart.swift": "import Net\n" + XCODE["Shop/Cart.swift"]})
+        git(root, "add", "Shop")
+        git(root, "commit", "-qm", "x")
+        self.assertEqual(self.scope(root), {"NetTests.swift", "SyncTests.swift", "CartTests.swift"}, "through the app's code that imports it")
+
+    def test_a_dependency_that_moved_concerns_the_packages_that_name_it(self):
+        pins = lambda **versions: json.dumps({"originHash": str(versions), "version": 3, "pins": [
+            {"identity": name, "location": f"https://x.dev/{name}", "state": {"version": version}} for name, version in versions.items()]}, indent=2)
+        resolved = "Shop.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+        root = self.repo({**XCODE, resolved: pins(alpha="1.0.0", beta="1.0.0"),
+                          "Packages/Net/Package.swift": 'let package = Package(name: "Net", dependencies: [.package(url: "https://x.dev/alpha.git", from: "1.0.0")], targets: [.target(name: "Net")])\n',
+                          "ShopTests/NetTests.swift": "import XCTest\nimport Net\nfinal class NetTests: XCTestCase {\n    func testIt() {}\n}\n"})
+        self.write(root, {resolved: pins(alpha="1.0.1", beta="1.0.0")})
+        self.assertEqual(self.scope(root), {"NetTests.swift"})
+        self.write(root, {resolved: pins(alpha="1.0.0", beta="1.0.1")})
+        self.assertEqual(self.scope(root), "all", "nothing says who uses it")
 
 
 class Browser(Edits):
@@ -816,3 +833,107 @@ class Tables(Edits):
         root = self.repo(files)
         self.write(root, {"core/src/main/resources/db/V2__b.sql": "create table nobody_yet (id int);\n"})
         self.assertEqual(self.scope(root), {"SchemaMigrationTest.kt"}, "the tests of the migrations stand for it")
+
+
+class Screens(Edits):
+    """A UI test calls none of the app's code: what it looks for on the screen leads to it."""
+
+    VIEW = "import SwiftUI\n\nstruct {0}: View {{\n    var body: some View {{\n        {1}\n    }}\n}}\n"
+    TEST = "import XCTest\n\nfinal class {0}: XCTestCase {{\n    func testIt() {{\n        let app = XCUIApplication()\n        {1}\n    }}\n}}\n"
+    APP = {**XCODE, "Shop/PayView.swift": VIEW.format("PayView", 'Button("Pay") { pay() }.accessibilityIdentifier("pay.confirm")'),
+           "Shop/Badge.swift": VIEW.format("Badge", "Text(Rates.label())"),
+           "Shop/Rates.swift": 'enum Rates {\n    static func label() -> String {\n        return "a"\n    }\n}\n',
+           "Shop/HomeView.swift": VIEW.format("HomeView", 'VStack { Badge(); Text("Hello").accessibilityIdentifier("home.title") }'),
+           "Shop/RowView.swift": VIEW.format("RowView", 'Text(name).accessibilityIdentifier("history.row.\\(id)")'),
+           "Shop/OddView.swift": VIEW.format("OddView", 'Text("x").accessibilityIdentifier("odd.x")'),
+           "ShopUITests/Robot.swift": 'import XCTest\n\nfunc confirmPay(_ app: XCUIApplication) {\n    app.buttons["pay.confirm"].tap()\n}\n',
+           "ShopUITests/PayUITests.swift": TEST.format("PayUITests", "confirmPay(app)"),
+           "ShopUITests/HomeUITests.swift": TEST.format("HomeUITests", 'XCTAssert(app.staticTexts["home.title"].exists)'),
+           "ShopUITests/HistoryUITests.swift": TEST.format("HistoryUITests", 'app.cells["history.row.7"].tap()'),
+           "ShopUITests/OtherUITests.swift": TEST.format("OtherUITests", 'app.buttons["other"].tap()')}
+
+    def after(self, path, old, new, files=None):
+        root = self.repo({**self.APP, **(files or {})})
+        self.edit(root, path, old, new)
+        return self.scope(root), self.report(root)
+
+    def test_what_a_changed_view_shows(self):
+        picked, report = self.after("Shop/PayView.swift", "pay()", "pay(now: true)")
+        self.assertEqual(picked, {"PayUITests.swift"}, "through the helper that looks for it")
+        self.assertEqual(report["untested"], [])
+        picked, report = self.after("Shop/RowView.swift", "Text(name)", "Text(title)")
+        self.assertEqual(picked, {"HistoryUITests.swift"})
+        self.assertIn("history.row.", report["projects"][0]["tests"][0]["why"])
+
+    def test_the_nearest_screen_that_shows_the_code(self):
+        self.assertEqual(self.after("Shop/Rates.swift", '"a"', '"b"')[0], {"HomeUITests.swift"})
+
+    def test_a_screen_no_test_looks_at(self):
+        _, report = self.after("Shop/OddView.swift", '"x"', '"y"')
+        self.assertTrue(all("no test was found" in t["why"] or "no test was found" in report["projects"][0]["reason"] for t in report["projects"][0]["tests"]))
+
+    def test_a_label_on_every_screen_says_nothing(self):
+        same = {f"Shop/V{n}.swift": self.VIEW.format(f"V{n}", 'Text("Continue")') for n in range(5)}
+        picked, _ = self.after("Shop/V1.swift", 'Text("Continue")', 'Text("Continue").bold()',
+                               {**same, "ShopUITests/OtherUITests.swift": self.TEST.format("OtherUITests", 'app.buttons["Continue"].tap()')})
+        self.assertNotEqual(picked, {"OtherUITests.swift"})
+
+    def test_the_tests_of_an_android_app_on_a_device(self):
+        test = ("package shop\n\nclass {0} {{\n    @get:Rule val rule = createAndroidComposeRule<MainActivity>()\n\n    @Test\n    fun x() {{\n        rule.onNodeWithTag(\"{1}\").performClick()\n    }}\n}}\n")
+        root = self.repo({**GRADLE, "core/build.gradle.kts": 'plugins { id("com.android.application") }\n',
+                          "core/src/main/kotlin/shop/PayScreen.kt": 'package shop\n\n@Composable\nfun PayScreen() {\n    Button(Modifier.testTag("pay_confirm")) { Text("a") }\n}\n',
+                          "core/src/androidTest/kotlin/shop/PayE2ETest.kt": test.format("PayE2ETest", "pay_confirm"),
+                          "core/src/androidTest/kotlin/shop/ListE2ETest.kt": test.format("ListE2ETest", "list_row")})
+        self.edit(root, "core/src/main/kotlin/shop/PayScreen.kt", '"a"', '"b"')
+        picked = {t["path"].rpartition("/")[2] for p in self.report(root, "--tool", "android")["projects"] for t in p["tests"]}
+        self.assertEqual(picked, {"PayE2ETest.kt"})
+
+
+class Reviewed(Edits):
+    """Edits that once were taken for no change."""
+
+    def test_text_beside_an_escape(self):
+        for old, new in (('"a\\nfoo"', '"a\\nbar"'), ('"""a\\tfoo\n  x"""', '"""a\\tfoo\n x"""'), ('b"\\x00foo"', 'b"\\x00bar"'), ('f"\\n{y} foo"', 'f"\\n{y} bar"')):
+            self.assertFalse(edits.same_code("a.py", f"x = {old}\n", f"x = {new}\n"), old)
+        self.assertFalse(edits.same_code("a.kt", 'val x = "a\\nfoo $y b"\n', 'val x = "a\\nfoo $y c"\n'))
+        self.assertFalse(edits.same_code("a.ts", "const x = `a\\n${y} foo`\n", "const x = `a\\n${y} bar`\n"))
+        self.assertFalse(edits.same_code("a.swift", 'let x = "a\\n\\(y) foo"\n', 'let x = "a\\n\\(y) bar"\n'))
+        self.assertFalse(edits.same_code("a.ex", 'x = "a\\n#{y} foo"\n', 'x = "a\\n#{y} bar"\n'))
+        self.assertTrue(edits.same_code("a.py", 'x = f(1,\n  "a\\nb")\n', 'x = f(1, "a\\nb")  # c\n'))
+
+    def test_comments_that_a_test_runner_obeys(self):
+        self.assertFalse(edits.same_code("a.test.ts", "/**\n * @jest-environment node\n */\nit('x', () => {})\n", "/**\n * @jest-environment jsdom\n */\nit('x', () => {})\n"))
+        self.assertFalse(edits.same_code("a.test.ts", "// @vitest-environment node\nit('x', () => {})\n", "// @vitest-environment jsdom\nit('x', () => {})\n"))
+        self.assertFalse(edits.same_code("a_test.go", "package a\n\nfunc ExampleX() {\n\tx()\n\t// Output: 1\n}\n", "package a\n\nfunc ExampleX() {\n\tx()\n\t// Output: 2\n}\n"))
+
+    def test_a_test_that_uses_the_resource_itself(self):
+        root = self.repo({**Resources.FILES, "core/src/test/kotlin/shop/PriceLabelTest.kt":
+                          'package shop\n\nclass PriceLabelTest {\n    @Test\n    fun x() {\n        check(getString(R.string.price_label) == "Price")\n    }\n}\n'})
+        self.edit(root, "core/src/main/res/values/strings.xml", ">Price<", ">Cost<")
+        self.assertEqual(self.scope(root), {"BillTest.kt", "PriceLabelTest.kt"})
+
+    def test_what_a_build_script_s_own_function_is_for(self):
+        script = 'fun v() = "{0}"\ndependencies {{\n    implementation("a:b:${{v()}}")\n}}\n'
+        self.assertTrue(edits.script_alters(script.format("1.0"), script.format("2.0")))
+        script = 'fun v() = "{0}"\ntasks.named("check") {{\n    dependsOn(v())\n}}\n'
+        self.assertFalse(edits.script_alters(script.format("1.0"), script.format("2.0")))
+        script = 'tasks.register<Test>("integrationTest") {{\n    systemProperty("u", "{0}")\n}}\n'
+        self.assertTrue(edits.script_alters(script.format("1"), script.format("2")))
+
+    def test_a_plugin_no_longer_made_available(self):
+        with_it, without = 'plugins {\n    id("com.x") version "1" apply false\n}\n', "plugins {\n}\n"
+        self.assertTrue(edits.script_alters(with_it, without))
+        self.assertFalse(edits.script_alters(without, with_it))
+
+    def test_a_catalog_entry_in_a_table_of_its_own(self):
+        before = '[versions]\nk = "1"\n\n[libraries.okhttp]\nmodule = "a:b"\nversion = "4.0.0"\n\n[libraries.ktor]\nmodule = "a:c"\nversion.ref = "k"\n'
+        changed, _ = edits.catalog_uses("libs", before, before.replace("4.0.0", "5.0.0"))
+        self.assertTrue(changed.search("implementation(libs.okhttp)"))
+        self.assertFalse(changed.search("implementation(libs.ktor)"))
+        changed, _ = edits.catalog_uses("libs", before, before.replace('k = "1"', 'k = "2"'))
+        self.assertTrue(changed.search("implementation(libs.ktor)"))
+
+    def test_the_suites_a_test_plan_skips(self):
+        plan = lambda *names, **more: json.dumps({"testTargets": [{"skippedTests": {"suites": [{"name": n} for n in names], **more}, "target": {"name": "T"}}]})
+        self.assertEqual(edits.plan_tests(plan("A", "C"), plan("B", "C")), {"A", "B"})
+        self.assertIsNone(edits.plan_tests(plan("A"), plan("A", testFunctions=["x()"])))

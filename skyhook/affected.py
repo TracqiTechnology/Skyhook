@@ -24,6 +24,7 @@ own changes.
 """
 from __future__ import annotations
 
+import bisect
 import posixpath
 import re
 import shlex
@@ -210,10 +211,20 @@ def _needs(root: Path, projects: Sequence[Project], store: Any, base: str, chang
         if store is not None:
             starts = _starts(root, changes, texts, tests, placed)
             read.update(cause for cause, _, _, reads in starts if reads)
+            for cause, place, _, reads in starts:
+                if reads and place in tests:
+                    picks.add(place, f"it{reads.partition('which')[2]}", [cause])
             if strict:  # all of each file
                 starts = [(cause, path, range(1, 1 + max((s["endLine"] or 0 for s in store.symbols_in_file(path)), default=0)) if CODE.search(path) else lines, reads)
                           for cause, path, lines, reads in starts]
             using = _users(root, store, texts, changes, strict)
+            for project in projects:  # and the code that imports what a changed manifest supplies
+                for path in changes:
+                    supplied = project.supplies(path, *texts[path]) if project.is_setup(path) and project.amounts_to(path, *texts[path]) else None
+                    if supplied:
+                        pattern = project.importing(supplied)
+                        using += [(found.group().split()[-1], place, project.text(place)[:found.end()].count("\n") + 1)
+                                  for place in project.files if project.is_source(place) and place not in tests for found in [pattern.search(project.text(place))] if found]
             _reaching(store, root, starts + [("", place, [number], f", which uses {name}") for name, place, number in using if place not in tests], tests, picks)
         _naming_or_scanning(root, texts, changes, projects, picks, all(_is_doc(p) or _LOOKS.search(p) for p in seen))
         for name, place, _ in using:
@@ -426,11 +437,11 @@ def _starts(root: Path, changes: Mapping[str, Sequence[int]], texts: Mapping[str
         called = edits.resources(path, *texts[path])
         if called is not None:  # code can use it by no other name
             placed.add(path)
-            out += [(path, *site) for name in called for site in _sites(root, [name], re.compile(rf"(?<![\w]){re.escape(name)}\b"), tests)]
+            out += [(path, *site) for name in called for site in _sites(root, [name], re.compile(rf"(?<![\w]){re.escape(name)}\b"))]
             continue
         if path.endswith(".sql"):
             touched = edits.tables("\n".join(line for text in texts[path] for line in text.splitlines() if not all(line in t for t in texts[path])))
-            sites = _sites(root, sorted(n for name in touched for n in (name, _pascal(name))), _using_tables(touched), tests) if touched else []
+            sites = _sites(root, sorted(n for name in touched for n in (name, _pascal(name))), _using_tables(touched)) if touched else []
             out += [(path, *site) for site in sites]
         if not CODE.search(path) and not _LOOKS.search(path) and not _CI.search(path) and not _is_doc(path) and len(PurePosixPath(path).name) > 4:
             names.setdefault(PurePosixPath(path).name, path)
@@ -462,15 +473,15 @@ def _using_tables(names: Set[str]) -> re.Pattern:
                       rf"|\bname\s*=\s*[\"'](?i:{listed})[\"']|\bclass\s+(?:{classes})(?:Entity|Record|Row)?\b") if names else re.compile(r"(?!)")
 
 
-def _sites(root: Path, words: Sequence[str], exact: re.Pattern, tests: Set[str]) -> List[Tuple[str, List[int], str]]:
-    """The lines of code, outside tests, that match: ``(file, [line], how to put it)``."""
+def _sites(root: Path, words: Sequence[str], exact: re.Pattern) -> List[Tuple[str, List[int], str]]:
+    """The lines of code that match: ``(file, [line], how to put it)``."""
     out: List[Tuple[str, List[int], str]] = []
     for i in range(0, len(words), 200):
         shown = _git(root, "grep", "-n", "-I", "-i", "-z", "--untracked", "--no-color", "-F", *(a for word in words[i:i + 200] for a in ("-e", word)), "--", check=False)
         for line in shown.split("\n"):
             place, _, rest = line.partition("\0")
             number, _, text = rest.partition("\0")
-            found = exact.search(text) if number.isdigit() and CODE.search(place) and place not in tests and not edits.is_comment(place, text) else None
+            found = exact.search(text) if number.isdigit() and CODE.search(place) and not edits.is_comment(place, text) else None
             if found:
                 out.append((place, [int(number)], f", which uses {words[0] if len(words) == 1 else found.group().split()[-1].strip(chr(34) + chr(39) + '(')}"))
     return out
@@ -523,7 +534,7 @@ def _users(root: Path, store: Any, texts: Mapping[str, Tuple[str, str]], changes
     return out
 
 
-def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], picks: Picks) -> None:
+def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], picks: Picks, screens: bool = True) -> None:
     """Test files that call into a changed symbol, directly or through up to three other files."""
     from .route import _CONTAINERS
 
@@ -552,11 +563,19 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
     where = {id: row["path"] for id, row in store.symbol_rows(label).items()}
     renamed = _renamed(root) if label else {}
     known: Dict[str, str] = {}
-    for _ in range(_FILES_AWAY + 1):
+    away: Dict[int, int] = dict.fromkeys(label, 0)  # how many files from the change
+    for hops in range(_FILES_AWAY + 1):
         further: Set[int] = set()
         while frontier:  # callers in the same file are no further away
             beside: Set[int] = set()
             rows = store.symbol_rows(frontier)
+            for view, body in _views(store, rows):  # SwiftUI calls it for whatever makes the view
+                if not causes[body] <= causes.setdefault(view, set()):
+                    label.setdefault(view, label[body])
+                    where.setdefault(view, rows[body]["path"])
+                    away.setdefault(view, hops)
+                    causes[view] |= causes[body]
+                    beside.add(view)
             for edge in [*store.callers_of_ids(sorted(frontier)), *_renaming(root, store, frontier, renamed)]:
                 target, caller, path = edge["target"], edge["callerId"], edge["path"]
                 if edge.get("resolution") == "global" and not _can_reach(root, path, edge, rows[target], known):
@@ -567,6 +586,7 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
                     continue
                 label.setdefault(caller, label[target])
                 where.setdefault(caller, path)
+                away.setdefault(caller, hops if path == where.get(target) else hops + 1)
                 if not causes[target] <= causes.setdefault(caller, set()):
                     causes[caller] |= causes[target]
                     (beside if path == where.get(target) else further).add(caller)
@@ -574,6 +594,89 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
         frontier = further
     for test, call, handler in _requests(store, root, tests, label, types):
         picks.add(test, f"requests {call}, which {'is' if handler in first else 'reaches'} {label[handler]}", causes[handler])
+    if screens:
+        found = _on_screen(store, root, tests, away, causes)
+        for test, line, shown, id in found:
+            if test in tests:
+                picks.add(test, f"looks on the screen for {shown}, which {'is in' if id in first else 'shows'} {label[id]}", causes[id])
+        # A helper of the UI tests looks for it on their behalf.
+        _reaching(store, root, [(cause, test, [line], f", which looks on the screen for {shown}") for test, line, shown, id in found for cause in causes[id]], tests, picks, False)
+
+
+def _views(store: Any, rows: Mapping[int, Mapping[str, Any]]) -> List[Tuple[int, int]]:
+    """``(the view, its body)`` for each of these symbols that is the body of a SwiftUI view."""
+    out = []
+    for id, row in rows.items():
+        if row["name"] == "body" and row["path"].endswith(".swift") and row["scope"]:
+            name = row["scope"].rpartition(".")[2]
+            out += [(s["id"], id) for s in store.symbols_in_file(row["path"]) if s["name"] == name and s["structuralKind"] in ("struct", "class")]
+    return out
+
+
+#: Tests that drive the app from outside, by what is on its screen.
+_DRIVES = re.compile(r"\bXCUI(?:Application|Element)|createAndroidComposeRule<|\bActivityScenario|\bUiDevice\b")
+_QUOTED = re.compile(r"\"((?:[^\"\\\n]|\\.)*)\"|\b(R\.string\.\w+)")
+#: Text in more files than this is on too many screens to tell one from another.
+_SCREENS = 3
+
+
+def _quoted(line: str) -> Iterable[Tuple[str, bool]]:
+    """The strings in a line of code, each with whether it is only the start of one: ``"row.\\(id)"``."""
+    for text, resource in _QUOTED.findall(line):
+        start = re.split(r"\\\(|\$\{?|%[@ds]", text, maxsplit=1)[0]
+        if resource or (start == text and len(text) >= 4):
+            yield resource or text, text.endswith((".", "_", "-"))
+        elif len(start) >= 4 and start[-1] in "._-":
+            yield start, True
+
+
+def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int], causes: Mapping[int, Set[str]]) -> List[Tuple[str, int, str, int]]:
+    """``(file, line, the string, the symbol that shows it)`` for what the UI tests look for in the
+    nearest screens these symbols lead to. Nothing in such a test calls the app."""
+    listed = _git(root, "grep", "-l", "--untracked", "-E", r"XCUI(Application|Element)|createAndroidComposeRule<|ActivityScenario|UiDevice", "--", "*.swift", "*.kt", "*.java", check=False)
+    driving = {path for path in listed.split("\n") if path and (path in tests or re.search(r"(?i)test", path))}
+    if not driving:
+        return []
+    looked: Dict[str, List[Tuple[str, int]]] = {}
+    for path in driving:
+        for number, line in enumerate(Project("", (), root).text(path).splitlines(), 1):
+            if not edits.is_comment(path, line):
+                for text, _ in _quoted(line):
+                    looked.setdefault(text, []).append((path, number))
+    starts = sorted(looked)
+    shown: Dict[int, Set[Tuple[str, str]]] = {}  # symbol -> (what it shows, what a test looks for)
+    lines: Dict[str, List[str]] = {}
+    for id, row in store.symbol_rows(away).items():
+        path = row["path"]
+        if path in tests or path in driving or not path.endswith((".swift", ".kt", ".java")):
+            continue
+        if path not in lines:
+            lines[path] = Project("", (), root).text(path).splitlines()
+        for line in lines[path][(row["startLine"] or 1) - 1:row["endLine"] or 0]:
+            for text, partial in _quoted(line):
+                if text in looked:
+                    shown.setdefault(id, set()).add((text, text))
+                if partial:
+                    for full in starts[bisect.bisect_left(starts, text):]:
+                        if not full.startswith(text):
+                            break
+                        shown.setdefault(id, set()).add((text, full))
+    if not shown:
+        return []
+    everywhere: Dict[str, Set[str]] = {}
+    words = sorted({text for pairs in shown.values() for text, _ in pairs})
+    for i in range(0, len(words), 200):
+        for line in _git(root, "grep", "-I", "-o", "-z", "--untracked", "--no-color", "-F", *(a for word in words[i:i + 200] for a in ("-e", word)), "--", "*.swift", "*.kt", "*.java", check=False).split("\n"):
+            path, _, text = line.partition("\0")
+            if text and path not in tests and path not in driving:
+                everywhere.setdefault(text, set()).add(path)
+    nearest: Dict[str, int] = {}
+    for id in shown:
+        shown[id] = {pair for pair in shown[id] if len(everywhere.get(pair[0], ())) <= _SCREENS}
+        for cause in causes[id] if shown[id] else ():
+            nearest[cause] = min(nearest.get(cause, away[id]), away[id])
+    return sorted({(path, number, full, id) for id, pairs in shown.items() if any(nearest.get(cause) == away[id] for cause in causes[id])
+                   for _, full in pairs for path, number in looked[full]})
 
 
 #: A request that a Phoenix test makes of its own app.

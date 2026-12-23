@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Pattern, Sequence, Set, Tuple
 
 from . import edits
 
@@ -125,6 +125,14 @@ class Project:
     def concerns(self, path: str, before: str, after: str) -> Optional[Set[str]]:
         """The tests an edit to a setup file can reach, where the file says so itself. None is all of them."""
         return None
+
+    def supplies(self, path: str, before: str, after: str) -> Optional[Set[str]]:
+        """The modules code imports that an edit to a setup file changes. None when nothing says."""
+        return None
+
+    def importing(self, modules: Iterable[str]) -> Pattern[str]:
+        """The import of one of these modules."""
+        raise NotImplementedError
 
     def users(self, module: str) -> Optional[List[str]]:
         """The modules that use ``module``, directly or not. None when nothing says."""
@@ -596,12 +604,35 @@ class Swift(Project):
         return [] if not before and path.endswith((".xcscheme", ".xctestplan")) else super().amounts_to(path, before, after)
 
     def concerns(self, path: str, before: str, after: str) -> Optional[Set[str]]:
-        if path.endswith("/Package.swift") and not self.known:
-            modules = self._with_users(path.rpartition("/")[0])
-            using = re.compile(r"^\s*(?:@\w+\s+)*import\s+(?:\w+\s+)?(?:" + "|".join(map(re.escape, sorted(modules))) + r")\b", re.M)
+        modules = self.supplies(path, before, after)
+        if modules is not None:
+            using = self.importing(modules)
             return {t for t in self.tests if using.search(self.text(t))}
         named = edits.plan_tests(before, after) if path.endswith(".xctestplan") else None
         return None if named is None else {t for t in self.tests if named & set(self.suites(t))}
+
+    def supplies(self, path: str, before: str, after: str) -> Optional[Set[str]]:
+        if self.known:
+            return None
+        if path.endswith("/Package.swift"):
+            return self._with_users(path.rpartition("/")[0])
+        moved = edits.pins(before, after) if path.endswith("/Package.resolved") else None
+        if moved is None:
+            return None
+        found = [str(p.relative_to(self.top)) for pattern in ("*/Package.swift", "*/*/Package.swift") for p in (self.top / self.root).glob(pattern)]
+        manifests = {p: self.text(p) for p in found}
+        project = "".join(self.text(p) for p in self.files if p.endswith((".pbxproj", "project.yml")))
+        out: Set[str] = set()
+        for name in moved:
+            named = re.compile(rf"/{re.escape(name)}(?:\.git)?[\"/]", re.I)
+            folders = [p.rpartition("/")[0] for p, text in manifests.items() if named.search(text)]
+            if named.search(project) or not folders:
+                return None
+            out.update(m for folder in folders for m in self._with_users(folder))
+        return out
+
+    def importing(self, modules: Iterable[str]) -> Pattern[str]:
+        return re.compile(r"^\s*(?:@\w+(?:\([^)\n]*\))?\s+)*(?:(?:public|internal|package|private|fileprivate)\s+)?import\s+(?:\w+\s+)?(?:" + "|".join(map(re.escape, sorted(modules) or ["$^"])) + r")\b", re.M)
 
     def _with_users(self, folder: str) -> Set[str]:
         """The modules of a package, and of the packages beside it that use it."""
