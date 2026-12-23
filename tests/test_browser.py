@@ -233,6 +233,35 @@ class Browser(Edits):
         both = self.report(root, "--tool", "playwright", "--tool", "playwright:playwright.live.config.ts")["projects"]
         self.assertEqual([p["tool"] for p in both], ["playwright", "playwright:playwright.live.config.ts"])
 
+    def test_the_ways_a_suite_is_started(self):
+        """Any that is missed would let another way to run it pass as nothing to run."""
+        call = "npx playwright test --config live.config.ts"
+        def ci(run):
+            return f"on: push\njobs:\n  live:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 1\n      - run: {run}\n"
+        file, step = ".github/workflows/ci.yml", (".github/workflows/ci.yml", "echo 1", "echo 2")
+        def package(**scripts):
+            return {"package.json": json.dumps({**PACKAGE, "scripts": scripts}, indent=2)}
+        for name, files, edit, specs in (
+            ("by CI", {file: ci(call)}, step, "all"),
+            ("in two lines", {file: ci("|\n          npx playwright test \\\n            --config=live.config.ts")}, step, "all"),
+            ("another suite", {file: ci("npx playwright test")}, step, set()),
+            ("a script of the package", {**package(live=call), file: ci("npm run live -- --headed")}, step, "all"),
+            ("that calls another", {**package(live=call, ci="yarn live"), file: ci("pnpm ci")}, step, "all"),
+            ("one with a like name", {**package(live=call, **{"live:check": "eslint live"}), file: ci("npm run live:check")}, step, set()),
+            ("a script of the package that calls a file", {**package(live="node bin/live.mjs"), "bin/live.mjs": f'exec("{call}");\n', file: ci("npm run live")}, step, "all"),
+            ("a shell script", {"bin/live.sh": f"# starts it\n{call}\n", file: ci("./bin/live.sh")}, step, "all"),
+            ("which itself changes", {"bin/live.sh": f"X=1 {call}\n"}, ("bin/live.sh", "X=1", "X=2"), "all"),
+            ("or what it calls", {"bin/live.sh": f"bin/lock.sh\n{call}\n", "bin/lock.sh": "echo 1\n"}, ("bin/lock.sh", "1", "2"), "all"),
+            ("a shell script that only says so", {"bin/live.sh": f"# not {call}\necho 1\n"}, ("bin/live.sh", "echo 1", "echo 2"), set()),
+            ("one that lists, then runs", {"bin/live.mjs": 'const args = ["playwright", "test", "--config", "live.config.ts"];\nspawn("npx", [...args, "--list"]);\nspawn("npx", args, { X: 1 });\n'},
+             ("bin/live.mjs", "X: 1", "X: 2"), "all"),
+        ):
+            with self.subTest(name):
+                root = self.repo({**APP, "live.config.ts": 'export default { testDir: "./live" };\n', "live/home.spec.ts": spec('await page.goto("/");'), **files})
+                self.edit(root, *edit)
+                found = self.report(root, "--tool", "playwright:live.config.ts")["projects"]
+                self.assertEqual("all" if found and found[0]["scope"] == "all" else {t["path"] for p in found for t in p["tests"]}, specs)
+
     def test_a_configuration_that_is_not_there(self):
         """Nothing to run would read as nothing to test."""
         root = self.repo(APP)

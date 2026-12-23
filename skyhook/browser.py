@@ -12,11 +12,12 @@ import posixpath
 import re
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Pattern, Sequence, Set, Tuple
 
 from . import edits, grammars
 
 _CODE = re.compile(r"\.[cm]?[jt]sx?$")
+_SCRIPT = re.compile(r"\.(?:sh|bash|zsh|py|rb)$")
 _STYLE = re.compile(r"\.(?:css|s[ac]ss|less)$")
 _ENDINGS = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".css", ".scss", ".sass", ".less", ".json",
             "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs", "/_index.scss")
@@ -202,22 +203,48 @@ class Site:
         folder, _, name = path.rpartition("/")
         return folder == self.suite and (name == self.config if self.config else bool(re.match(r"playwright\.config\.\w+$", name)))
 
+    def _words(self, path: str) -> Set[str]:
+        """What a script may name: the words in its strings or, in a shell script, all but the comments."""
+        texts = [text for name in self.module(path).names.values() for text in name.strings] if _CODE.search(path) else (
+            edits.plain(path, self.text(path)) if _SCRIPT.search(path) else [])
+        return {word for text in texts for word in re.split(r"[\s=\"'`;]+", text)}
+
     @cached_property
-    def runners(self) -> List[str]:
-        """The scripts that give Playwright the ``config``, and those that run such a script: what has its
-        path in a string. One that asks for a ``--list`` runs nothing."""
-        out: List[str] = []
+    def starters(self) -> Tuple[List[str], List[str]]:
+        """What gives Playwright the ``config``, and what starts that: the files, and the names of the scripts in
+        package.json. One that asks only for a ``--list`` starts nothing."""
+        files: List[str] = []
+        names: List[str] = []
+        data = edits.from_json(self.text(posixpath.join(self.suite, "package.json")))
+        scripts = {name: text for name, text in ((data.get("scripts") or {}) if isinstance(data, dict) else {}).items() if isinstance(text, str)}
+
+        def starts(named: str, words: Iterable[str], folders: Sequence[str], parts: Sequence[str]) -> bool:
+            said = [part for part in parts if posixpath.basename(named) in part]
+            return bool(said) and not all(re.search(r"--list(?![\w-])", part) for part in said) and any(
+                posixpath.normpath(posixpath.join(folder, word)) == named for word in words for folder in folders)
+
         waiting = [posixpath.join(self.suite, self.config)] if self.config else []
         while waiting:
             named = waiting.pop()
+            for name, text in scripts.items():
+                if name not in names and starts(named, text.split(), [self.suite], [text]):
+                    names.append(name)
             for path in sorted(self.files):
-                if path in out or not _CODE.search(path) or _TEST.search(path) or self.is_config(path) or posixpath.basename(named) not in self.text(path):
-                    continue
-                words = {word for name in self.module(path).names.values() for text in name.strings for word in re.split(r"[\s=]+", text)}
-                if "--list" not in words and any(posixpath.normpath(posixpath.join(folder, word)) == named for word in words for folder in (self.suite, posixpath.dirname(path), "")):
-                    out.append(path)
+                text = "" if path in files or _TEST.search(path) or self.is_config(path) or not (_CODE.search(path) or _SCRIPT.search(path)) else self.text(path)
+                if posixpath.basename(named) in text and starts(named, self._words(path), [self.suite, posixpath.dirname(path), ""],
+                                                                re.split(r"[\[\]()]" if _CODE.search(path) else r"(?<!\\)\n", text)):
+                    files.append(path)
                     waiting.append(path)
-        return out
+        for each in names:  # it grows
+            names += [name for name, text in scripts.items() if name not in names and _by_name(each).search(text)]
+        return files, names
+
+    @property
+    def called(self) -> Pattern[str]:
+        """How CI runs the suite with its ``config``."""
+        files, names = self.starters
+        return re.compile("|".join([rf"\bplaywright[ \t]+test\b(?:\\\n|[^\n])*?\s(?:--config|-c)[\s=\\]+\S*{re.escape(self.config)}(?![\w-])",
+                                    *(rf"(?<![\w.-]){re.escape(posixpath.basename(path))}(?![\w-])" for path in files), *(_by_name(name).pattern for name in names)]))
 
     def path(self, inner: str) -> str:
         return f"{self.root}/{inner}".lstrip("/") if self.root else inner
@@ -523,11 +550,10 @@ class Site:
     @cached_property
     def _set_up(self) -> Set[str]:
         """The files that say how the app and the browser are started, with all that these name."""
-        found = set(self.reach([(p, ALL) for p in [*(p for p in self.files if self.is_config(p)), *self.runners]], IMPORT))
-        for path in list(found):
-            for name in self.module(path).names.values():
-                words = {word for text in name.strings for word in text.split() if "/" in word and "\0" not in word}  # `"node e2e/server.mjs --port 1"`
-                found |= {p for word in words for p in self._file(self.path(word)) if not any(p.startswith(start) for start, _ in self._folders)}
+        found = set(self.reach([(p, ALL) for p in [*(p for p in self.files if self.is_config(p)), *self.starters[0]]], IMPORT))
+        for path in list(found):  # `"node e2e/server.mjs --port 1"`
+            found |= {p for word in self._words(path) if "/" in word and "\0" not in word
+                      for p in self._file(self.path(word)) if not any(p.startswith(start) for start, _ in self._folders)}
         return found | set(self.reach([(p, ALL) for p in found if _CODE.search(p)], IMPORT))
 
     @cached_property
@@ -658,6 +684,11 @@ class Site:
 
 
 _LOCKS = frozenset(("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"))
+
+
+def _by_name(script: str) -> Pattern[str]:
+    """A call of a script in package.json."""
+    return re.compile(rf"\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]*\s{re.escape(script)}(?![\w:.-])")
 
 
 def _packages(before: str, after: str) -> Optional[Set[str]]:

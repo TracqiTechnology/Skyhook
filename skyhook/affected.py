@@ -417,8 +417,7 @@ def _in_a_browser(root: Path, project: Playwright, changes: Mapping[str, Sequenc
     mine = {p: texts[p] for p in changes if not _CI.search(p)}
     site = Site.of(project.root, {*project.all_files, *mine}, root, project.config)
     if project.config:
-        project.called = re.compile("|".join([rf"\bplaywright[ \t]+test\b.*[ \t](?:--config|-c)[ \t=]+\S*{re.escape(project.config)}",
-                                              *(rf"(?<![\w.-]){re.escape(PurePosixPath(p).name)}(?![\w-])" for p in site.runners)]))
+        project.called = site.called
     ci = next((p for p in changes if _CI.search(p) and edits.workflow_alters(p, *texts[p], project.called, project.tool)), "") or _ahead(root, project, list(changes), texts)
     chosen, everything = ({}, every or f"{ci} changed") if every or ci else site.need(project.tests, mine)
     everything = everything if project.tests else ""
