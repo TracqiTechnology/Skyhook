@@ -411,7 +411,7 @@ class WireImpactTests(unittest.TestCase):
         self.assertEqual(impact["wire"], [])
         self.assertEqual(impact["wireNotes"], [
             f"web: its map is from another Skyhook (graph schema 5, this one reads {SCHEMA_VERSION}); rebuild it"])
-        self.assertEqual(SCHEMA_VERSION, 10)  # endpoints arrived with 6; 7 scoped the name-only rungs; 8 topics; 9 receiver types; 10 private
+        self.assertEqual(SCHEMA_VERSION, 11)  # endpoints arrived with 6; 7 scoped the name-only rungs; 8 topics; 9 receiver types; 10 private; 11 functions as values
 
     def test_serializer_words_in_tests_and_docs_change_no_route(self):
         _write(self.server, {

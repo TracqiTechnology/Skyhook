@@ -1,0 +1,11 @@
+;; Types named in annotations, and the classes that a class builds on.
+(type (identifier) @name)
+(type (attribute attribute: (identifier) @name))
+(type (generic_type (identifier) @name))
+(type (binary_operator (identifier) @name))
+(type (binary_operator (attribute attribute: (identifier) @name)))
+(type (string (string_content) @name))
+(type (subscript value: (identifier) @name))
+(type (subscript subscript: (identifier) @name))
+(class_definition superclasses: (argument_list (identifier) @name))
+(class_definition superclasses: (argument_list (attribute attribute: (identifier) @name)))

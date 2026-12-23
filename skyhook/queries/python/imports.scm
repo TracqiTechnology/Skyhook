@@ -1,2 +1,8 @@
 (import_statement (dotted_name) @name)
+(import_statement (aliased_import name: (dotted_name) @name))
 (import_from_statement module_name: (dotted_name) @name)
+(import_from_statement module_name: (dotted_name) @prefix name: (dotted_name) @name)
+(import_from_statement module_name: (dotted_name) @prefix name: (aliased_import name: (dotted_name) @name))
+(import_from_statement module_name: (relative_import) @name)
+(import_from_statement module_name: (relative_import) @prefix name: (dotted_name) @name)
+(import_from_statement module_name: (relative_import) @prefix name: (aliased_import name: (dotted_name) @name))

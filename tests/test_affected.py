@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -596,6 +597,173 @@ class Renamed(Case):
                    ("src/rates.ts", "return 1", "return 2"), ["a", "rates"])
 
 
+class FunctionsPassedOn(Case):
+    """`rows` hands `price` on without calling it, and a test calls only `rows`."""
+
+    PROJECTS = {
+        "Elixir": {"mix.exs": "", "lib/shop.ex": "defmodule Shop do\n  def rows(xs), do: Enum.map(xs, &price/1)\n  def price(x), do: x + 1\nend\n",
+                   "test/rows_test.exs": "defmodule RowsTest do\n  test \"x\" do\n    Shop.rows([1])\n  end\nend\n", "test/other_test.exs": "defmodule OtherTest do\nend\n"},
+        "Kotlin": {**{k: v for k, v in GRADLE.items() if "/src/" not in k},
+                   "core/src/main/kotlin/shop/Shop.kt": "package shop\n\nfun price(x: Int) = x + 1\n\nfun rows(xs: List<Int>) = xs.map(::price)\n",
+                   "core/src/test/kotlin/shop/RowsTest.kt": "package shop\n\nclass RowsTest {\n    @Test fun x() { rows(listOf(1)) }\n}\n",
+                   "core/src/test/kotlin/shop/OtherTest.kt": "package shop\n\nclass OtherTest {\n    @Test fun x() {}\n}\n"},
+        "Python": {"pyproject.toml": "[tool.pytest.ini_options]\n", "shop.py": "def price(x):\n    return x + 1\n\n\ndef rows(xs):\n    return sorted(xs, key=price)\n",
+                   "tests/test_rows.py": "from shop import rows\n\n\ndef test_x():\n    rows([1])\n", "tests/test_other.py": "def test_x():\n    pass\n"},
+        "TypeScript": {"package.json": WEB["package.json"], "src/price.ts": "export function price(x: number) {\n  return x + 1\n}\n",
+                       "src/shop.ts": "import { price } from './price'\nexport function rows(xs: number[]) {\n  return xs.map(price)\n}\n",
+                       "src/rows.test.ts": "import { rows } from './shop'\nit('x', () => { rows([1]) })\n", "src/other.test.ts": "it('x', () => {})\n"},
+        "Swift": {"Package.swift": "", "Sources/Shop/Shop.swift": "public func price(_ x: Int) -> Int {\n    x + 1\n}\npublic func rows(_ xs: [Int]) -> [Int] {\n    xs.map(price)\n}\n",
+                  "Tests/ShopTests/RowsTests.swift": "import XCTest\nclass RowsTests: XCTestCase {\n    func testX() { rows([1]) }\n}\n",
+                  "Tests/ShopTests/OtherTests.swift": "import XCTest\nclass OtherTests: XCTestCase {\n    func testX() {}\n}\n"},
+    }
+
+    def test_a_change_to_the_function_picks_the_test(self):
+        for language, files in self.PROJECTS.items():
+            if not grammars.get_language(language, ""):
+                continue
+            with self.subTest(language):
+                root = self.repo({".gitignore": ".skyhook/\n", **files})
+                self.edit(root, next(path for path, text in files.items() if "x + 1" in text), "x + 1", "x + 2")
+                self.assertEqual(list(self.picked(root)), [Path(path).name.partition(".")[0] for path in files if "rows" in path.lower()])
+
+
+class NamesakesOfAMethod(Case):
+    """`Foo` and `Bar` both have a `save`, `Checkout` uses the first, and one is changed."""
+
+    @staticmethod
+    def projects():
+        def both(path, text):
+            return {path.format(name): text.replace("NAME", name) for name in ("Foo", "Bar")}
+
+        gradle = {k: v for k, v in GRADLE.items() if "/src/" not in k}
+        yield "Swift", {"Package.swift": "", **both("Sources/S/{}.swift", "public class NAME {\n    public func save(_ x: Int) -> Int {\n        x + 1\n    }\n}\n"),
+                        "Sources/S/Checkout.swift": "public class Checkout {\n    let store: Foo = Foo()\n    public func pay() -> Int {\n        store.save(1)\n    }\n}\n",
+                        "Tests/STests/CheckoutTests.swift": "import XCTest\nclass CheckoutTests: XCTestCase {\n    func testX() { Checkout().pay() }\n}\n",
+                        **both("Tests/STests/{}Tests.swift", "import XCTest\nclass NAMETests: XCTestCase {\n    func testX() { NAME().save(1) }\n}\n")}
+        yield "Swift", {"Package.swift": "", **both("Sources/S/{}.swift", "public class NAME {}\n"), **both("Sources/S/{}+Save.swift", "extension NAME {\n    func save(_ x: Int) -> Int {\n        x + 1\n    }\n}\n"),
+                        "Sources/S/Foo+Pay.swift": "extension Foo {\n    public func pay() -> Int {\n        save(1)\n    }\n}\n",
+                        "Tests/STests/PayTests.swift": "import XCTest\nclass PayTests: XCTestCase {\n    func testX() { made().pay() }\n}\n",
+                        "Tests/STests/BarTests.swift": "import XCTest\nclass BarTests: XCTestCase {\n    func testX() { Bar().save(1) }\n}\n"}
+        yield "Elixir", {"mix.exs": "", **both("lib/{}.ex", "defmodule NAME do\n  def save(x) when x > 9, do: x\n\n  def save(x), do: x + 1\nend\n"),
+                         "lib/checkout.ex": "defmodule Checkout do\n  def pay, do: Foo.save(1)\nend\n", "test/checkout_test.exs": "defmodule CheckoutTest do\n  test \"x\", do: Checkout.pay()\nend\n",
+                         **both("test/{}_test.exs", "defmodule NAMETest do\n  test \"x\", do: NAME.save(1)\nend\n")}
+        yield "Kotlin", {**gradle, **both("core/src/main/kotlin/shop/{}.kt", "package shop\n\nclass NAME {\n    fun save(x: String) = 0\n\n    fun one() = 1\n\n    fun save(x: Int) = x + 1\n}\n"),
+                         "core/src/main/kotlin/shop/Checkout.kt": "package shop\n\nclass Checkout(private val store: Foo = Foo()) {\n    fun pay() = store.save(1)\n}\n",
+                         "core/src/test/kotlin/shop/CheckoutTest.kt": "package shop\n\nclass CheckoutTest {\n    @Test fun x() { Checkout().pay() }\n}\n",
+                         **both("core/src/test/kotlin/shop/{}Test.kt", "package shop\n\nclass NAMETest {\n    @Test fun x() { NAME().save(1) }\n}\n")}
+        yield "Java", {**gradle, **both("core/src/main/java/shop/{}.java", "package shop;\n\nclass NAME {\n    int save(int x) {\n        return x + 1;\n    }\n}\n"),
+                       "core/src/main/java/shop/Checkout.java": "package shop;\n\nclass Checkout {\n    private final Foo store = new Foo();\n\n    int pay() {\n        return store.save(1);\n    }\n}\n",
+                       "core/src/test/java/shop/CheckoutTest.java": "package shop;\n\nclass CheckoutTest {\n    @Test void x() { new Checkout().pay(); }\n}\n",
+                       **both("core/src/test/java/shop/{}Test.java", "package shop;\n\nclass NAMETest {\n    @Test void x() { new NAME().save(1); }\n}\n")}
+        yield "TypeScript", {"package.json": WEB["package.json"], **both("src/{}.ts", "export class NAME {\n  save(x: number) {\n    return x + 1\n  }\n}\n"),
+                             "src/stores.ts": "export { Foo } from './Foo'\n",
+                             "src/checkout.ts": "import { Foo } from './stores'\nexport class Checkout {\n  store = new Foo()\n  pay() {\n    return this.store.save(1)\n  }\n}\n",
+                             "src/checkout.test.ts": "import { Checkout } from './checkout'\nit('x', () => { new Checkout().pay() })\n",
+                             **both("src/{}.test.ts", "import { NAME } from './NAME'\nit('x', () => { new NAME().save(1) })\n")}
+
+    def test_only_what_can_mean_the_changed_one_is_picked(self):
+        for language, files in self.projects():
+            if not grammars.get_language(language, ""):
+                continue
+            with self.subTest(language, files=len(files)):
+                root = self.repo({".gitignore": ".skyhook/\n", **files})
+                self.edit(root, next(path for path, text in files.items() if "Foo" in path and "x + 1" in text), "x + 1", "x + 2")
+                picked = {name.lower() for name in self.picked(root)}
+                self.assertTrue({name for name in picked if "checkout" in name or "pay" in name}, picked)
+                self.assertFalse({name for name in picked if "bar" in name}, picked)
+
+
+class HowFar(Case):
+    """A test three files from the change is picked, by whichever way that is seen first."""
+
+    def test_the_shortest_way_counts(self):
+        # `main` gets to the change through `beside` in its own file, and through `two` in another, a file further.
+        for two, main in (("b", "c"), ("c", "b")):
+            with self.subTest(two=two, main=main):
+                root = self.repo({".gitignore": ".skyhook/\n", "pyproject.toml": "[tool.pytest.ini_options]\n", "shop/__init__.py": "",
+                                  "shop/zero.py": "def zero():\n    return 1\n", "shop/a.py": "from shop.zero import zero\n\n\ndef one():\n    return zero()\n",
+                                  f"shop/{two}.py": "from shop.a import one\n\n\ndef two():\n    return one()\n",
+                                  f"shop/{main}.py": f"from shop.a import one\nfrom shop.{two} import two\n\n\ndef beside():\n    return one()\n\n\ndef main():\n    return two() + beside()\n",
+                                  "shop/last.py": f"from shop.{main} import main\n\n\ndef last():\n    return main()\n",
+                                  "tests/test_last.py": "from shop.last import last\n\n\ndef test_it():\n    assert last()\n", "tests/test_zero.py": "from shop.zero import zero\n\n\ndef test_it():\n    assert zero()\n"})
+                self.edit(root, "shop/zero.py", "return 1", "return 2")
+                self.assertEqual(set(self.picked(root)), {"test_last", "test_zero"})
+
+
+class PassedToANamesake(Case):
+    """`Checkout.save` hands the work to `Foo.save`, which is changed. `BarTest` uses neither."""
+
+    @staticmethod
+    def projects():
+        gradle = {k: v for k, v in GRADLE.items() if "/src/" not in k}
+        swift = "import XCTest\nclass NAMETests: XCTestCase {\n    func testX() { NAME().save(1) }\n}\n"
+        kotlin = "package shop\n\nclass NAMETest {\n    @Test fun x() { NAME().save(1) }\n}\n"
+        java = "package shop;\n\nclass NAMETest {\n    @Test void x() { new NAME().save(1); }\n}\n"
+        python = "from shop.low import NAME\n\n\ndef test_x():\n    assert NAME().save(1)\n"
+        web = "import { NAME } from './low'\nit('x', () => { new NAME().save(1) })\n"
+        go = "package shop\n\nimport \"testing\"\n\nfunc TestNAME(t *testing.T) { (&NAME{}).Save(1) }\n"
+        elixir = "defmodule NAMETest do\n  test \"x\", do: NAME.save(1)\nend\n"
+
+        def tests(path, text, **changed):
+            return {path.format(changed.get(name, name)): text.replace("NAME", name).replace("low", name.lower()) for name in ("Foo", "Bar", "Checkout")}
+
+        foo = "{} Foo {{\n    {}save({}) {} x + 1 }}\n}}\n"
+        for how in ("store.save(x)", "Foo.save(x)"):
+            static = "static " if how.startswith("Foo") else ""
+            yield "Swift", {"Package.swift": "", "S/Foo.swift": foo.format("class", static + "func ", "_ x: Int", "-> Int {"), "S/Bar.swift": "class Bar {\n    func save(_ x: Int) -> Int { x }\n}\n",
+                            "S/Checkout.swift": "class Checkout {\n    let store: Foo = Foo()\n    func save(_ x: Int) -> Int {\n        " + how + "\n    }\n}\n", **tests("Tests/{}Tests.swift", swift)}
+            yield "Java", {**gradle, "core/src/main/java/shop/Foo.java": "package shop;\n\n" + foo.format("class", static + "int ", "int x", "{ return").replace("1 }", "1; }"), "core/src/main/java/shop/Bar.java": "package shop;\n\nclass Bar {\n    int save(int x) { return x; }\n}\n",
+                           "core/src/main/java/shop/Checkout.java": "package shop;\n\nclass Checkout {\n    private final Foo store = new Foo();\n    int save(int x) { return " + how + "; }\n}\n", **tests("core/src/test/java/shop/{}Test.java", java)}
+        yield "Kotlin", {**gradle, "core/src/main/kotlin/shop/Foo.kt": "package shop\n\nclass Foo {\n    fun save(x: Int) = x + 1\n}\n", "core/src/main/kotlin/shop/Bar.kt": "package shop\n\nclass Bar {\n    fun save(x: Int) = x\n}\n",
+                         "core/src/main/kotlin/shop/Checkout.kt": "package shop\n\nclass Checkout(maker: Maker) {\n    private val store = maker.make<Foo>()\n    fun save(x: Int) = store.save(x)\n}\n", **tests("core/src/test/kotlin/shop/{}Test.kt", kotlin)}
+        yield "Python", {"pyproject.toml": "[tool.pytest.ini_options]\n", "shop/__init__.py": "", "shop/foo.py": "class Foo:\n    def save(self, x):\n        return x + 1\n", "shop/bar.py": "class Bar:\n    def save(self, x):\n        return x\n",
+                         "shop/checkout.py": "from shop.foo import Foo\n\n\nclass Checkout:\n    def __init__(self):\n        self.store = Foo()\n\n    def save(self, x):\n        return self.store.save(x)\n", **tests("tests/test_{}.py", python, Foo="foo", Bar="bar", Checkout="checkout")}
+        yield "TypeScript", {"package.json": WEB["package.json"], "src/foo.ts": "export class Foo {\n  save(x: number) { return x + 1 }\n}\n", "src/bar.ts": "export class Bar {\n  save(x: number) { return x }\n}\n",
+                             "src/checkout.ts": "import { Foo } from './foo'\nexport class Checkout {\n  store = new Foo()\n  save(x: number) { return this.store.save(x) }\n}\n", **tests("src/{}.test.ts", web)}
+        yield "Go", {"go.mod": "module shop\n", "foo/foo.go": "package foo\n\ntype Foo struct{}\n\nfunc (f *Foo) Save(x int) int { return x + 1 }\n", "bar/bar.go": "package bar\n\ntype Bar struct{}\n\nfunc (b *Bar) Save(x int) int { return x }\n",
+                     "checkout/checkout.go": "package checkout\n\nimport \"shop/foo\"\n\ntype Checkout struct{ store *foo.Foo }\n\nfunc (c *Checkout) Save(x int) int { return c.store.Save(x) }\n",
+                     **{f"{name.lower()}/{name.lower()}_test.go": go.replace("package shop", "package " + name.lower()).replace("NAME", name) for name in ("Foo", "Bar", "Checkout")}}
+        yield "Elixir", {"mix.exs": "", "lib/foo.ex": "defmodule Foo do\n  def save(x), do: x + 1\nend\n", "lib/bar.ex": "defmodule Bar do\n  def save(x), do: x\nend\n",
+                         "lib/checkout.ex": "defmodule Checkout do\n  def save(x), do: Foo.save(x)\nend\n", **tests("test/{}_test.exs", elixir)}
+
+    def test_every_way_to_hand_it_on(self):
+        ways = {
+            "Swift": ("class Checkout {\n    func save(_ x: Int) -> Int { Foo().save(x) }\n}\n", "class Checkout: Foo {\n    override func save(_ x: Int) -> Int { super.save(x) }\n}\n",
+                      "class Checkout {\n    var all: [Foo] = []\n    func save(_ x: Int) -> Int { all[0].save(x) }\n}\n", "class Checkout {\n    func save(_ x: Int, in store: Foo) -> Int { store.save(x) }\n}\n"),
+            "Java": ("package shop;\n\nclass Checkout {\n    int save(int x) { return new Foo().save(x); }\n}\n", "package shop;\n\nclass Checkout extends Foo {\n    int save(int x) { return super.save(x); }\n}\n"),
+            "Kotlin": ("package shop\n\nclass Checkout {\n    fun save(x: Int) = Foo().save(x)\n}\n", "package shop\n\nclass Checkout : Foo() {\n    override fun save(x: Int) = super.save(x)\n}\n"),
+            "Python": ("from shop.foo import Foo\n\n\nclass Checkout:\n    def save(self, x):\n        return Foo().save(x)\n", "from shop.foo import Foo\n\n\nclass Checkout(Foo):\n    def save(self, x):\n        return super().save(x)\n",
+                       "from shop import foo\n\n\nclass Checkout:\n    def __init__(self, store: foo.Foo):\n        self.store = store\n\n    def save(self, x):\n        return self.store.save(x)\n",
+                       "from shop import foo\n\n\nclass Checkout:\n    def save(self, x):\n        return foo.made().save(x)\n"),
+            "TypeScript": ("import { Foo } from './foo'\nexport class Checkout {\n  save(x: number) { return new Foo().save(x) }\n}\n", "import { Foo } from './foo'\nexport class Checkout extends Foo {\n  save(x: number) { return super.save(x) }\n}\n",
+                           "import { Foo as Store } from './foo'\nexport class Checkout {\n  constructor(private store: Store) {}\n  save(x: number) { return this.store.save(x) }\n}\n"),
+            "Elixir": ("defmodule Checkout do\n  alias Foo, as: Store\n  def save(x), do: Store.save(x)\nend\n", "defmodule Checkout do\n  def save(x), do: Enum.map([x], &Foo.save/1)\nend\n"),
+        }
+        seen = set()
+        for language, files in self.projects():
+            if language in seen or language not in ways or not grammars.get_language(language, ""):
+                continue
+            seen.add(language)
+            changed, checkout = (next(path for path, text in files.items() if mark in text) for mark in ("x + 1", "store" if language != "Elixir" else "Foo.save(x)"))
+            for way in ways[language]:
+                with self.subTest(language, way=way):
+                    root = self.repo({".gitignore": ".skyhook/\n", **files, checkout: way})
+                    self.edit(root, changed, "x + 1", "x + 2")
+                    picked = {re.sub(r"(?i)^test_|[._]?tests?$", "", name).lower() for name in self.picked(root)}
+                    self.assertEqual(picked, {"foo", "checkout"})
+
+    def test_the_tests_of_the_one_that_hands_it_on_are_picked(self):
+        for language, files in self.projects():
+            if not grammars.get_language(language, ""):
+                continue
+            changed = next(path for path, text in files.items() if "x + 1" in text)
+            with self.subTest(language, changed=files[changed]):
+                root = self.repo({".gitignore": ".skyhook/\n", **files})
+                self.edit(root, changed, "x + 1", "x + 2")
+                picked = {re.sub(r"(?i)^test_|[._]?tests?$", "", name).lower() for name in self.picked(root)}
+                self.assertEqual(picked, {"foo", "checkout"})
+
+
 class AlreadyTested(Case):
     """`--tested`: a commit whose tests passed. Only what both the change and the difference from it reach is left."""
 
@@ -715,6 +883,17 @@ class AlreadyTested(Case):
         self.assertEqual(sorted(self.picked(root)), ["MenuTest", "PageTest", "TillTest"])
         self.edit(root, "core/src/test/kotlin/shop/PageTest.kt", "== 2", "== 3")
         self.assertEqual(self.picked(root, "--tested", tested), {"PageTest": "changed"})
+
+    @unittest.skipUnless(grammars.get_language("Kotlin", ""), "needs the Kotlin grammar")
+    def test_what_used_a_private_name_that_is_gone_means_another_now(self):
+        for gone in ("private fun rate(x: Int) = 2\n\n", "private const val LIMIT = 5\n\n"):
+            root = self.repo({**{k: v for k, v in GRADLE.items() if "/src/" not in k},
+                              "core/src/main/kotlin/shop/Shop.kt": f"package shop\n\nfun rows() = rate(1) + LIMIT\n\nfun one() = 1\n\n{gone}fun two() = 2\n",
+                              "core/src/main/kotlin/shop/Rates.kt": "package shop\n\nfun rate(x: Int) = 3\nconst val LIMIT = 6\n",
+                              "core/src/test/kotlin/shop/RowsTest.kt": "package shop\n\nclass RowsTest {\n    @Test fun x() { rows() }\n}\n",
+                              "core/src/test/kotlin/shop/TwoTest.kt": "package shop\n\nclass TwoTest {\n    @Test fun x() { two() }\n}\n"})
+            self.edit(root, "core/src/main/kotlin/shop/Shop.kt", gone, "")
+            self.assertIn("RowsTest", self.picked(root), gone)
 
     def test_one_that_failed_is_left_out_when_the_change_no_longer_needs_it(self):
         root = self.repo(WEB)

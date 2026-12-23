@@ -461,7 +461,7 @@ skyhook graph stats
 
 Add `--json` for a harness. Every call edge carries a `resolution` grade
 (`scip`, `same_file`, `qualified`, `imported` and `same_package` are precise;
-`global` and `candidate` are heuristic and keep the `approximate` flag).
+`global`, `named` and `candidate` are heuristic and keep the `approximate` flag).
 `skyhook graph stats` breaks resolution down by stage.
 
 #### Exact references from a SCIP index

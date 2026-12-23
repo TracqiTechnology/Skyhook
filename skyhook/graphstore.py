@@ -20,10 +20,12 @@ from bisect import bisect_right
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .resolve import STAGES
+
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
@@ -76,7 +78,8 @@ CREATE TABLE IF NOT EXISTS imports (
     id INTEGER PRIMARY KEY,
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     target TEXT NOT NULL,
-    line INTEGER
+    line INTEGER,
+    opens INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS call_candidates (
     call_id INTEGER NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
@@ -263,7 +266,7 @@ class GraphStore:
         return summary
 
     def _prune_unbound_refs(self) -> None:
-        """Drop type references to names no type in the repo has.
+        """Drop type references to names no type in the repo has, and values nothing in it has.
 
         Every `String` and `List` in a signature is extracted as a reference;
         only the ones naming a repo type can ever resolve.
@@ -281,6 +284,7 @@ class GraphStore:
         self.conn.execute(
             "DELETE FROM calls WHERE kind='ref' AND callee_name NOT IN (SELECT name FROM type_names)"
         )
+        self.conn.execute("DELETE FROM calls WHERE kind='value' AND callee_name NOT IN (SELECT name FROM symbols)")
 
     def _replace_file(self, record, summary: Optional[Dict[str, int]] = None) -> None:
         """Replace one scanned source file's rows (cascade clears its symbols/calls/imports)."""
@@ -336,8 +340,8 @@ class GraphStore:
         # Imports.
         for imp in fa.imports:
             self.conn.execute(
-                "INSERT INTO imports(file_id, target, line) VALUES(?,?,?)",
-                (file_id, imp.target, imp.line),
+                "INSERT INTO imports(file_id, target, line, opens) VALUES(?,?,?,?)",
+                (file_id, imp.target, imp.line, int(imp.opens)),
             )
             summary["imports"] += 1
 
@@ -570,8 +574,9 @@ class GraphStore:
         name: str, path: Optional[str], line: Optional[int], resolution: Optional[str], kind: Optional[str] = None
     ) -> Dict:
         """Row shape for edges: graded ``resolution`` + derived ``approximate``.
-        ``kind`` is ``"call"``, or ``"ref"`` when the symbol names the type
-        (a parameter, property or supertype) without calling it."""
+        ``kind`` is ``"call"``, ``"value"`` when the symbol passes the function
+        on without calling it, or ``"ref"`` when it names the type (a parameter,
+        property or supertype)."""
         return {
             "name": name,
             "path": path,
@@ -608,7 +613,7 @@ class GraphStore:
             if (
                 current is None
                 or (current["approximate"] and not edge["approximate"])
-                or (current["approximate"] == edge["approximate"] and current["kind"] == "ref" and edge["kind"] == "call")
+                or (current["approximate"] == edge["approximate"] and current["kind"] == "ref" and edge["kind"] != "ref")
             ):
                 out[key] = edge
         if not strict:
@@ -857,19 +862,25 @@ class GraphStore:
 
         Unlike :meth:`callers_of`, which takes a name and so matches every
         ``handle_info`` in the repo, this follows the edges of these exact symbols.
-        Candidate (name-only) matches are left out. A call outside any symbol
+        A call to a function of several clauses leads to each of them, and one that
+        may be a member of several types its file names, to each of those. Other
+        candidate (name-only) matches are left out. A call outside any symbol
         reports ``callerId`` None.
         """
         out: List[Dict] = []
         for chunk in _chunks(list(dict.fromkeys(ids))):
             ph = ",".join("?" * len(chunk))
-            for r in self.conn.execute(
-                "SELECT c.resolved_symbol_id AS target, c.src_symbol_id AS caller_id, s.name AS name, "
+            columns = (
+                "c.src_symbol_id AS caller_id, s.name AS name, "
                 "f.path AS path, f.is_test AS is_test, c.line AS line, c.resolution AS resolution, c.kind AS kind, "
                 "c.callee_name AS callee, c.qualifier AS qualifier "
-                "FROM calls c JOIN files f ON c.src_file_id=f.id LEFT JOIN symbols s ON c.src_symbol_id=s.id "
-                f"WHERE c.resolved_symbol_id IN ({ph})",
-                chunk,
+            )
+            tables = "calls c JOIN files f ON c.src_file_id=f.id LEFT JOIN symbols s ON c.src_symbol_id=s.id "
+            for r in self.conn.execute(
+                f"SELECT c.resolved_symbol_id AS target, {columns} FROM {tables} WHERE c.resolved_symbol_id IN ({ph}) "
+                f"UNION ALL SELECT k.symbol_id AS target, {columns} FROM {tables}JOIN call_candidates k ON k.call_id=c.id "
+                f"WHERE k.symbol_id IN ({ph}) AND k.symbol_id IS NOT c.resolved_symbol_id AND (c.resolved_symbol_id IS NOT NULL OR k.rank={STAGES.index('named')})",
+                [*chunk, *chunk],
             ):
                 out.append(
                     {
@@ -957,8 +968,8 @@ class GraphStore:
             entry = {"path": r["path"], "callee_name": r["callee_name"], "line": r["line"]}
             if r["qualifier"]:
                 entry["qualifier"] = r["qualifier"]
-            if r["kind"] == "ref":
-                entry["kind"] = "ref"
+            if r["kind"] in ("ref", "value"):
+                entry["kind"] = r["kind"]
             call_entries.append(entry)
         stats = self.stats()
         return {

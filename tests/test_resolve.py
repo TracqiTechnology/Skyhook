@@ -1,11 +1,12 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from skyhook import grammars
 from skyhook.config import default_config
-from skyhook.graphstore import GraphStore
+from skyhook.graphstore import PRECISE_STAGES, GraphStore
 from skyhook.resolve import resolve_calls
 from skyhook.scanner import scan_repo
 
@@ -254,6 +255,165 @@ def _bound(store: GraphStore, callee: str, src_path: str, line: int):
     return row["resolution"], row["signature"]
 
 
+class WhatANameCanMean(unittest.TestCase):
+    def bound(self, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            for path, text in files.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            store = _build(root)
+            resolve_calls(store)
+            rows = store.conn.execute(
+                "SELECT sf.path || ':' || c.line AS source, c.callee_name AS name, tf.path AS target FROM calls c JOIN files sf ON sf.id=c.src_file_id "
+                "JOIN symbols s ON s.id=c.resolved_symbol_id JOIN files tf ON tf.id=s.file_id WHERE c.kind!='ref' AND sf.id!=tf.id").fetchall()
+            store.close()
+            return {(row["source"], row["name"], row["target"]) for row in rows}
+
+    @unittest.skipUnless(_has("Elixir"), "elixir grammar not installed")
+    def test_a_bare_name_in_elixir_is_one_that_was_imported(self):
+        test = "defmodule {0}Test do\n  {1}\n\n  setup do\n    made(1)\n  end\nend\n"
+        found = self.bound({
+            "lib/probe.ex": "defmodule Shop.Probe do\n  def setup(x), do: x\nend\n",
+            "test/support/factory.ex": "defmodule Shop.Factory do\n  def made(x), do: x\nend\n",
+            "test/support/case.ex": "defmodule Shop.Case do\n  defmacro __using__(_) do\n    quote do\n      import Shop.Factory\n    end\n  end\nend\n",
+            "test/a_test.exs": test.format("A", "import Shop.Factory"),
+            "test/b_test.exs": test.format("B", "alias Shop.Factory\n  import Factory"),
+            "test/c_test.exs": test.format("C", "use Shop.Case"),
+            "test/d_test.exs": test.format("D", "alias Shop.{Factory, Probe}\n  def f, do: [Probe, Factory]"),
+            "test/e_test.exs": test.format("E", "import Shop.Probe"),
+        })
+        self.assertEqual(found, {(f"test/{name}_test.exs:{line}", "made", "test/support/factory.ex") for name, line in (("a", 5), ("b", 6), ("c", 5))}
+                         | {("test/e_test.exs:4", "setup", "lib/probe.ex")})
+
+    @unittest.skipUnless(_has("Elixir"), "elixir grammar not installed")
+    def test_the_ways_a_name_gets_into_an_elixir_module(self):
+        for how in ("import Shop.Outer.Inner", "alias Shop.Outer\n  import Outer.Inner", "alias Shop.Outer, as: O\n  import O.Inner", "alias Shop.Outer.Inner, as: I\n  import I",
+                    "import Shop.Outer.Inner, only: [helper: 1]", "@before_compile Shop.Outer.Inner", "require Shop.Outer.Inner\n  Shop.Outer.Inner.bring()"):
+            for outer in ("defmodule Shop.Outer do\n  defmodule Inner do\n    def helper(x), do: x\n  end\nend\n", "defmodule Shop.Outer.Inner do\n  def helper(x), do: x\nend\n"):
+                with self.subTest(how, outer=outer):
+                    found = self.bound({"lib/outer.ex": outer, "lib/case.ex": "defmodule Shop.Case do\n  import Shop.Other\nend\n",
+                                        "lib/uses.ex": f"defmodule Shop.Uses do\n  use ExUnit.Case\n  {how}\n  def a(x), do: helper(x)\n  def b(x), do: other(x)\nend\n",
+                                        "lib/other.ex": "defmodule Shop.Other do\n  def other(x), do: x\nend\n"})
+                    self.assertEqual({(name, target) for _, name, target in found}, {("helper", "lib/outer.ex")})
+
+    @unittest.skipUnless(_has("Python") and _has("TypeScript"), "python or typescript grammar not installed")
+    def test_a_function_of_a_module_is_not_the_namesake_that_calls_it(self):
+        found = self.bound({
+            "shop/helpers.py": "def load(x):\n    return x\n", "shop/other.py": "def load(x):\n    return x\n",
+            "shop/a.py": "from shop import helpers as h\n\n\nclass A:\n    def load(self, x):\n        return h.load(x)\n",
+            "shop/b.py": "from shop.helpers import load\n\n\nclass B:\n    def load(self, x):\n        return load(x)\n",
+            "src/helpers.ts": "export function load(x: number) { return x }\n",
+            "src/a.ts": "import * as h from './helpers'\nexport class A {\n  load(x: number) { return h.load(x) }\n}\n",
+        })
+        self.assertEqual(found, {("shop/a.py:6", "load", "shop/helpers.py"), ("shop/b.py:6", "load", "shop/helpers.py"), ("src/a.ts:3", "load", "src/helpers.ts")})
+
+    @unittest.skipUnless(_has("Python"), "python grammar not installed")
+    def test_the_ways_to_import_a_python_module(self):
+        files = {"src/shop/__init__.py": "", "src/shop/sub/__init__.py": "", "src/shop/sub/low.py": "def load(x):\n    return x\n", "src/shop/low.py": "def load(x):\n    return x + 1\n",
+                 "tools/low.py": "def load(x):\n    return x + 2\n"}
+        for path, how, target in (("tests/test_a.py", "from shop.low import load", "src/shop/low.py"), ("tests/test_a.py", "from shop.sub.low import load", "src/shop/sub/low.py"),
+                                  ("src/shop/a.py", "from .low import load", "src/shop/low.py"), ("src/shop/a.py", "from .sub.low import load", "src/shop/sub/low.py"),
+                                  ("src/shop/sub/a.py", "from ..low import load", "src/shop/low.py"), ("src/shop/sub/a.py", "from .low import load", "src/shop/sub/low.py"), ("tools/a.py", "from low import load", "tools/low.py")):
+            with self.subTest(path, how=how):
+                self.assertEqual(self.bound({**files, path: f"{how}\n\n\ndef a():\n    return load(1)\n"}), {(f"{path}:5", "load", target)})
+                if "load" in how:
+                    module = how.replace(".low import load", " import low" if "from .low" not in how and "from ..low" not in how else "")
+                    module = {"from .low import load": "from . import low", "from ..low import load": "from .. import low", "from low import load": "import low"}.get(how, module)
+                    for form, name in ((module, "low"), (module + " as other", "other")):
+                        self.assertEqual(self.bound({**files, path: f"{form}\n\n\ndef load():\n    return {name}.load(1)\n"}), {(f"{path}:5", "load", target)}, form)
+
+    @unittest.skipUnless(_has("Python"), "python grammar not installed")
+    def test_a_repository_that_is_a_package_itself(self):
+        # In a process of its own: what this found was a loop without end.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            for path, text in {"__init__.py": "", "a.py": "def f():\n    return 1\n", "pkg/__init__.py": "", "pkg/b.py": "from a import f\n\n\ndef g():\n    return f()\n"}.items():
+                (root / path).parent.mkdir(exist_ok=True)
+                (root / path).write_text(text)
+            code = ("import sys\nfrom pathlib import Path\nfrom tests.test_resolve import _build, resolve_calls\nstore = _build(Path(sys.argv[1]))\nresolve_calls(store)\n"
+                    "print([row['resolution'] for row in store.conn.execute(\"SELECT resolution FROM calls WHERE callee_name='f'\")])\n")
+            done = subprocess.run([sys.executable, "-c", code, tmp], capture_output=True, text=True, timeout=30, cwd=Path(__file__).parent.parent)
+            self.assertEqual(done.stdout.strip(), "['imported']", done.stderr)
+
+    @unittest.skipUnless(_has("Python") and _has("TypeScript"), "python or typescript grammar not installed")
+    def test_an_object_is_not_the_module_that_happens_to_have_its_name(self):
+        found = self.bound({
+            "app/config.py": "def load():\n    return 1\n", "app/settings.py": "class Settings:\n    def load(self):\n        return 2\n",
+            "app/user.py": "from app.settings import Settings\n\n\ndef run(config):\n    return config.load()\n",
+            "app/same.py": "from app.settings import Settings\n\n\ndef load():\n    return 4\n\n\ndef run(it: Settings):\n    return it.load()\n",
+            "helpers.py": "def load():\n    return 3\n", "made.py": "from app.settings import Settings\n\n\ndef run():\n    return Settings().load()\n",
+            "src/config.ts": "export function load() { return 1 }\n", "src/settings.ts": "export class Settings {\n  load() { return 2 }\n}\n",
+            "src/user.ts": "import { Settings } from './settings'\nexport const run = (all: { config: Settings }) => all.config.load()\n",
+        })
+        self.assertEqual({each for each in found if each[1] == "load"}, {("app/user.py:5", "load", "app/settings.py"), ("made.py:5", "load", "app/settings.py"), ("app/same.py:9", "load", "app/settings.py"), ("src/user.ts:2", "load", "src/settings.ts")})
+
+    @unittest.skipUnless(_has("Elixir"), "elixir grammar not installed")
+    def test_what_a_module_quotes_calls_functions_of_those_that_use_it(self):
+        base = "defmodule Shop.Base do\n  defmacro __using__(_) do\n    quote do\n      def run(x), do: convert(x)\n    end\n  end\nend\n"
+        user = "defmodule Shop.{0} do\n  use Shop.Base\n  def convert(x), do: x\nend\n"
+        self.assertEqual(self.bound({"lib/base.ex": base, "lib/o.ex": user.format("O"), "lib/p.ex": "defmodule Shop.P do\n  def other(x), do: x\nend\n"}), {("lib/base.ex:4", "convert", "lib/o.ex")})
+        self.assertEqual(self.bound({"lib/base.ex": base, "lib/p.ex": "defmodule Shop.P do\n  def convert(x), do: x\nend\n"}), set(), "it does not use it")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            for name, text in {"base": base, "o": user.format("O"), "p": user.format("P")}.items():
+                (root / f"{name}.ex").write_text(text)
+            store = _build(root)
+            resolve_calls(store)
+            for id in [row["id"] for row in store.conn.execute("SELECT id FROM symbols WHERE name='convert'")]:
+                self.assertEqual({row["path"] for row in store.callers_of_ids([id])}, {"base.ex"}, "in each of several")
+            store.close()
+
+    @unittest.skipUnless(_has("Go"), "go grammar not installed")
+    def test_a_go_method_belongs_to_its_receiver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            (root / "a.go").write_text("package x\n\ntype A struct{}\ntype B struct{}\n\nfunc (a *A) Run() {}\nfunc (b B) Run() {}\nfunc (l List[T]) Run() {}\n\nfunc use(b *B) {\n\tb.Run()\n}\n")
+            store = _build(root)
+            resolve_calls(store)
+            self.assertEqual([row["scope"] for row in store.conn.execute("SELECT scope FROM symbols WHERE name='Run' ORDER BY start_line")], ["A", "B", "List"])
+            call = store.conn.execute("SELECT id, resolved_symbol_id AS bound FROM calls WHERE callee_name='Run'").fetchone()
+            self.assertIsNone(call["bound"], "either of them")
+            self.assertEqual({row["name"] for id in [r["id"] for r in store.conn.execute("SELECT id FROM symbols WHERE name='Run' AND scope IN ('A', 'B')")] for row in store.callers_of_ids([id])}, {"use"})
+            store.close()
+
+    @unittest.skipUnless(_has("Elixir"), "elixir grammar not installed")
+    def test_a_library_module_in_elixir_is_none_of_the_repo(self):
+        found = self.bound({
+            "lib/channel.ex": "defmodule Shop.Channel do\n  def join(x), do: x\nend\n",
+            "lib/orders.ex": "defmodule Shop.Orders do\n  def total(x), do: x\nend\n",
+            "lib/uses.ex": "defmodule Shop.Uses do\n  alias Shop.Channel\n  alias Shop.Orders, as: Bought\n  def a(x), do: Path.join(x, x)\n  def b(x), do: Channel.join(x)\n  def c(x), do: Bought.total(x)\nend\n",
+        })
+        self.assertEqual(found, {("lib/uses.ex:5", "join", "lib/channel.ex"), ("lib/uses.ex:6", "total", "lib/orders.ex")})
+
+    @unittest.skipUnless(_has("Swift"), "swift grammar not installed")
+    def test_a_property_is_not_a_function_of_its_name(self):
+        found = self.bound({
+            "S/Labels.swift": "enum Labels {\n    static func rpm(_ x: Double) -> String { \"\" }\n}\nfunc total(_ x: Int) -> Int { x }\n",
+            "S/Store.swift": "class Store {\n    func refresh() {}\n}\n",
+            "S/View.swift": "struct Row {\n    let store: Store\n    func body(point: Point) {\n        show(point.rpm, Labels.rpm, point.total, made().total)\n"
+                            "        button(action: store.refresh)\n        rows.map(total)\n        rows.sum(\\.total)\n    }\n}\n",
+            "S/Other.swift": "struct Other {\n    func body(point: Point) {\n        show(point.rpm, point.refresh)\n    }\n}\n",
+        })
+        self.assertEqual(found, {("S/View.swift:4", "rpm", "S/Labels.swift"), ("S/View.swift:5", "refresh", "S/Store.swift"), ("S/View.swift:6", "total", "S/Labels.swift")})
+
+    @unittest.skipUnless(_has("TypeScript") and _has("Python"), "typescript or python grammar not installed")
+    def test_a_property_may_be_a_function_of_an_imported_module(self):
+        found = self.bound({
+            "src/api.ts": "export function view(x: number) { return x }\nexport function outer() {\n  const inner = () => 1\n  return inner\n}\n",
+            "src/uses.ts": "import * as api from './api'\nexport const a = () => run(api.view, x.inner)\n",
+            "src/reads.ts": "export const b = (filter: Filter) => run(filter.view)\n",
+            "py/jobs.py": "def sweep():\n    return 1\n\n\nclass Queue:\n    def list(self):\n        return []\n",
+            "py/uses.py": "from py import jobs\n\n\ndef a():\n    return run(jobs.sweep, list)\n",
+            "py/reads.py": "from py.jobs import Queue\n\n\ndef b(args):\n    return run(args.sweep, list)\n",
+        })
+        self.assertEqual(found, {("src/uses.ts:2", "view", "src/api.ts"), ("py/uses.py:5", "sweep", "py/jobs.py")})
+
+
 @unittest.skipUnless(_has("Kotlin"), "kotlin grammar not installed")
 class ReceiverTypeTests(unittest.TestCase):
     """A call on a variable whose type its declaration gives binds to the
@@ -453,12 +613,14 @@ class ReceiverTypeTests(unittest.TestCase):
         self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 29),
                          ("qualified", "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)"))
 
-    def test_a_library_type_or_an_untyped_name_binds_to_nothing(self):
+    def test_a_library_type_or_an_untyped_name_is_not_taken_for_a_typed_one(self):
         # gson is a Gson (no extension here); a lambda parameter hides the typed
-        # `entity`; a local with no type hides the typed property `client`.
+        # `entity`; a local with no type hides the typed property `client`, so its
+        # `publish` is only a guess, by the type this file names.
         self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 14)[0], None)
         self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 24)[0], None)
-        self.assertEqual(_bound(self.store, "publish", "sync/VehicleService.kt", 33)[0], None)
+        self.assertEqual(_bound(self.store, "publish", "sync/VehicleService.kt", 33)[0], "named")
+        self.assertNotIn("named", PRECISE_STAGES)
 
     def test_a_call_inside_one_of_several_same_named_functions_comes_from_that_one(self):
         # TripMapping.kt holds Trip.toJson and List<T>.toJson: TripJson(id) is Trip.toJson's call.

@@ -892,6 +892,14 @@ class Screens(Edits):
     def test_the_nearest_screen_that_shows_the_code(self):
         self.assertEqual(self.after("Shop/Rates.swift", '"a"', '"b"')[0], {"HomeUITests.swift"})
 
+    def test_a_nearer_screen_that_is_only_a_guess_does_not_stand_for_it(self):
+        guess = {"Shop/Tags.swift": "enum Tags {\n    static func label() -> String {\n        return \"t\"\n    }\n}\n",
+                 "Shop/OddView.swift": "import SwiftUI\n\nstruct OddView: View {\n    let rates: Rates.Type\n    var body: some View {\n        Text(rates.label()).accessibilityIdentifier(\"odd.x\")\n    }\n}\n",
+                 "ShopUITests/OddUITests.swift": self.TEST.format("OddUITests", 'app.staticTexts["odd.x"].tap()')}
+        self.assertEqual(self.after("Shop/Rates.swift", '"a"', '"b"', guess)[0], {"HomeUITests.swift"})
+        unsure = {**guess, "Shop/Badge.swift": self.VIEW.format("Badge", 'Text("b")')}
+        self.assertEqual(self.after("Shop/Rates.swift", '"a"', '"b"', unsure)[0], {"OddUITests.swift"}, "but it does when no other is known")
+
     def test_a_screen_no_test_looks_at(self):
         _, report = self.after("Shop/OddView.swift", '"x"', '"y"')
         self.assertTrue(all("no test was found" in t["why"] or "no test was found" in report["projects"][0]["reason"] for t in report["projects"][0]["tests"]))

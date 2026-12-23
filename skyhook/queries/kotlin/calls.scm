@@ -9,3 +9,6 @@
     (_) @qualifier
     .
     (identifier) @name .)) @reference.call
+
+(callable_reference (identifier) @name .) @reference.call
+(navigation_expression (_) @qualifier "::" (identifier) @name .) @reference.call

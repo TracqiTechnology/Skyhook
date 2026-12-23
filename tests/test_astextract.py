@@ -117,6 +117,84 @@ class KotlinTheGrammarRejectsTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 3)
 
 
+class LongChainTests(unittest.TestCase):
+    @unittest.skipUnless(_has("Python"), "python grammar not installed")
+    def test_a_long_chain_of_calls_takes_no_longer_than_its_length(self):
+        def seconds(count):
+            source = ("x = b" + ".a(1)" * count + "\n").encode()
+            began = time.perf_counter()
+            self.assertEqual(len([c for c in extract_file("a.py", "Python", source).calls if c.kind == "call"]), count)
+            return time.perf_counter() - began
+        self.assertLess(seconds(1000), 2)
+
+
+class ValueTests(unittest.TestCase):
+    """A function passed on without a call is an edge; a variable passed on is none."""
+
+    def names(self, language, ext, source, kind="value"):
+        if not _has(language):
+            self.skipTest(f"no {language} grammar")
+        return sorted({(c.qualifier + "." if c.qualifier else "") + c.callee_name + " in " + str(c.enclosing)
+                       for c in extract_file("a" + ext, language, source.encode()).calls if c.kind == kind})
+
+    def test_python(self):
+        self.assertEqual(self.names("Python", ".py", """
+@deco
+def load(xs, n=default):
+    f = other.parse
+    for i in xs:
+        run(i, n, f, key=parse)
+    with opened() as h:
+        run([h], {"a": handler}, (lambda k: run(k)))
+    return Thread(target=self.work)
+"""), ["deco in load", "default in load", "handler in load", "other.parse in load", "parse in load", "self.work in load"])
+
+    def test_typescript(self):
+        self.assertEqual(self.names("TypeScript", ".tsx", """
+const save = () => 1
+function Load({ a, b: c }: P, n?: number) {
+  const f = parse
+  xs.map(p => run(p, f, a, c, n))
+  on({ x: handler, short })
+  return <B onClick={save} onBlur={this.blur} n={n} />
+}
+"""), ["handler in Load", "parse in Load", "save in Load", "short in Load", "this.blur in Load"])
+
+    def test_javascript(self):
+        self.assertEqual(self.names("JavaScript", ".js", "function load(xs, n) {\n  run(xs, n)\n  return xs.map(parse)\n}\nmodule.exports = { load }\n"),
+                         ["load in None", "parse in load"])
+
+    def test_go(self):
+        self.assertEqual(self.names("Go", ".go", """package a
+func (s *Server) Load(xs []int, n int) F {
+	http.HandleFunc("/x", s.rows)
+	f := parse
+	for i := range xs { run(i, n, f) }
+	o := Options{Run: work}
+	return finish
+}
+"""), ["finish in Load", "parse in Load", "s.rows in Load", "work in Load"])
+
+    def test_swift(self):
+        self.assertEqual(self.names("Swift", ".swift", """
+func load(_ xs: [Int], by n: Int) -> F {
+    let f = parse
+    guard let p = q else { return finish }
+    xs.map { k in run(k, f, p, n) }
+    run(action: save, perform: self.work)
+    return xs.isEmpty ? first : second
+}
+"""), ["finish in load", "first in load", "parse in load", "save in load", "second in load", "self.work in load"])
+
+    def test_those_with_a_sign_of_their_own_are_calls(self):
+        self.assertLessEqual({"parse in load", "this.save in load", "Till.pull in load"},
+                             set(self.names("Kotlin", ".kt", "class A {\n    fun load(xs: List<Int>) {\n        xs.map(::parse)\n        run(this::save, Till::pull)\n    }\n}\n", "call")))
+        self.assertLessEqual({"Till in load", "this.save in load", "Till.pull in load"},
+                             set(self.names("Java", ".java", "class A { void load(X xs) { xs.map(this::save); xs.map(Till::pull); xs.map(Till::new); } }", "call")))
+        self.assertLessEqual({"parse in load", "Till.pull in load", "__MODULE__.save in load"},
+                             set(self.names("Elixir", ".ex", "defmodule A do\n  def load(xs) do\n    Enum.map(xs, &parse/1)\n    run(&Till.pull/1, &__MODULE__.save/1)\n  end\nend\n", "call")))
+
+
 class PrivateTests(unittest.TestCase):
     def private(self, language, ext, source):
         if not _has(language):
@@ -233,10 +311,10 @@ class AstExtractKotlinEnrichmentTests(unittest.TestCase):
         fa = extract_file("C.kt", "Kotlin", src)
         self.assertIn("initializeProtocol", {c.callee_name for c in fa.calls})
 
-    def test_lambda_chain_receiver_normalizes_to_none(self):
+    def test_a_lambda_chain_is_a_receiver_without_a_name(self):
         fa = extract_file("Car.kt", "Kotlin", self.SRC)
         sum_call = next(c for c in fa.calls if c.callee_name == "sum")
-        self.assertIsNone(sum_call.qualifier)  # `listOf(1).map {...}` is unusable
+        self.assertEqual(sum_call.qualifier, "")  # `listOf(1).map {...}`: not None, which is a call on nothing
 
     def test_unnamed_companion_member_scopes_to_class(self):
         fa = extract_file("Car.kt", "Kotlin", self.SRC)
