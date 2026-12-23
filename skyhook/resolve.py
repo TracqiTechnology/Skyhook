@@ -20,6 +20,20 @@ pool is exactly one candidate wins):
   imported      defined in a file the caller imports
   same_package  defined in the caller's declared package/namespace
   global        unique repo-wide name match (heuristic)
+  named         a member of a type that the caller's file names, or is in itself
+                (heuristic: ``store.save()`` with a ``Store`` and a ``Cart`` that
+                both have a ``save``)
+
+Two things narrow what a name can mean before the ladder. A bare name in Elixir is
+a function of its own module or of one that is imported, itself or by what is used,
+and ``Path.join`` is no function of the repo unless one of its modules is a ``Path``.
+And a function passed on without a call (``xs.map(parse)``) is written like any
+property (``row.total``), so in another file it is only a function of the module
+or a member of a type that the caller's file names.
+
+A function's clauses or overloads in one place count as one candidate. The call is
+bound to the first and has them all in ``call_candidates``. When the file names
+several types with such a member, the call stays ambiguous between those.
 
 Production code does not call into its tests, and a call does not cross into
 another language family. So ``same_package`` leaves test files out of a
@@ -37,17 +51,19 @@ full pass over ~100k calls stays well under a second.
 from __future__ import annotations
 
 import posixpath
+import re
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 # structural kinds a call can bind to (functions/methods + constructor-style class calls).
+_STATIC = re.compile(r"(?:\w+ )*?(?:static|class func)\b")
 _CALLABLE = ("function", "method", "class", "struct", "constant", "module")
 # structural kinds a type reference can bind to.
 _TYPES = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
 
 # Ladder order; index doubles as the candidate rank for ambiguous calls.
-STAGES = ("same_file", "qualified", "imported", "same_package", "global")
+STAGES = ("same_file", "qualified", "imported", "same_package", "global", "named")
 
-_SELF_QUALIFIERS = {"this", "self", "super"}
+_SELF_QUALIFIERS = {"this", "self", "super", "__MODULE__"}
 
 # Languages that call each other's code with no binding Skyhook can see. Any
 # other language is a family of its own for the global rung.
@@ -83,6 +99,11 @@ class _Indexes:
         self.file_test: Set[int] = set()
         self.pkg_files: Dict[str, Set[int]] = {}
         self.imports_by_file: Dict[int, List[str]] = {}
+        self.opens: Dict[int, Set[str]] = {}  # the Elixir modules a file imports or uses
+        self.module_files: Dict[str, Set[int]] = {}
+        self.static: Set[int] = set()
+        self.types_in: Dict[int, Set[str]] = {}  # the types a file names, or has members of
+        self._open_cache: Dict[int, Set[str]] = {}
         self._imported_files_cache: Dict[int, Set[int]] = {}
 
         # Object/companion parents, so `Car.create()` also matches a method
@@ -99,7 +120,7 @@ class _Indexes:
                 self.pkg_files.setdefault(row["package"], set()).add(row["id"])
 
         rows = conn.execute(
-            "SELECT id, name, file_id, structural_kind, scope, receiver, private FROM symbols"
+            "SELECT id, name, file_id, structural_kind, scope, receiver, private, signature FROM symbols"
         ).fetchall()
         for row in rows:
             if row["structural_kind"] == "object" and row["scope"]:
@@ -109,6 +130,10 @@ class _Indexes:
             self.sym_name[row["id"]] = row["name"]
             if row["private"]:
                 self.private.add(row["id"])
+            if _STATIC.match(row["signature"] or ""):
+                self.static.add(row["id"])
+            if row["structural_kind"] == "module":
+                self.module_files.setdefault(row["name"], set()).add(row["file_id"])
             entry = (row["id"], row["file_id"])
             if row["structural_kind"] in _TYPES:
                 self.by_type_name.setdefault(row["name"], []).append(entry)
@@ -131,8 +156,59 @@ class _Indexes:
                 if grandparent:
                     self.by_scope_name.setdefault((grandparent, row["name"]), []).append(entry)
 
-        for row in conn.execute("SELECT file_id, target FROM imports"):
+        for row in conn.execute("SELECT file_id, target, opens FROM imports"):
             self.imports_by_file.setdefault(row["file_id"], []).append(row["target"])
+            if row["opens"]:
+                self.opens.setdefault(row["file_id"], set()).add(row["target"])
+
+        types = {name.rpartition(".")[2] for name in self.by_type_name}
+        for file_id, name, qualifier in conn.execute("SELECT src_file_id, callee_name, qualifier FROM calls"):
+            for each in (name, qualifier and qualifier.partition(".")[0]):
+                if each and each.rpartition(".")[2] in types:
+                    self.types_in.setdefault(file_id, set()).add(each.rpartition(".")[2])
+        for file_id, targets in self.imports_by_file.items():
+            self.types_in.setdefault(file_id, set()).update(types.intersection(target.rpartition(".")[2] for target in targets))
+        for row in rows:
+            if row["scope"]:
+                self.types_in.setdefault(row["file_id"], set()).add(row["scope"].rpartition(".")[2])
+
+    def open_modules(self, file_id: int) -> Set[str]:
+        """The modules whose functions this Elixir file may call by their bare name: those it
+        imports or uses, and those that these do, for a `use` brings what its module imports."""
+        if file_id not in self._open_cache:
+            out: Set[str] = set()
+            files, seen = [file_id], {file_id}
+            while files:
+                at = files.pop()
+                declared = self.imports_by_file.get(at, ())
+                for target in self.opens.get(at, ()):
+                    # `alias Shop.Factory` and then `import Factory`.
+                    for name in [target, *(each for each in declared if each.endswith("." + target))]:
+                        out.add(name)
+                        new = self.module_files.get(name, set()) - seen
+                        seen |= new
+                        files.extend(new)
+            self._open_cache[file_id] = out
+        return self._open_cache[file_id]
+
+    def may_mean(self, call, symbol: int, target: int) -> bool:
+        """Whether a function of another file can be what this bare name or value stands for."""
+        file_id, qualifier, scope = call["src_file_id"], call["qualifier"], self.sym_scope.get(symbol)
+        if target == file_id or call["kind"] == "ref":
+            return True
+        if call["kind"] == "call":
+            if self.file_lang.get(file_id) != "Elixir":
+                return True
+            return qualifier.rpartition(".")[2] in self.by_type_name if qualifier else scope in self.open_modules(file_id)
+        if not qualifier:
+            return scope is None
+        last = qualifier.rpartition(".")[2]
+        if scope is None:  # a function of a module: `handlers.run`
+            path = self.file_path.get(target, "")
+            of = {posixpath.basename(path).partition(".")[0], posixpath.basename(posixpath.dirname(path))}
+            return last in of or any(re.split(r"[./]", each)[-1] in of for each in self.imports_by_file.get(file_id, ()))
+        type_name = scope.rpartition(".")[2]
+        return type_name in (last, call["qualifier_type"]) or symbol not in self.static and type_name in self.types_in.get(file_id, ())
 
     def imported_files(self, file_id: int) -> Set[int]:
         """File ids this file's imports point at (package/module/path matching)."""
@@ -159,8 +235,9 @@ class _Indexes:
         return out
 
 
-def _unique(pool: List[Tuple[int, int]]) -> Optional[int]:
-    return pool[0][0] if len(pool) == 1 else None
+def _unique(idx: "_Indexes", pool: List[Tuple[int, int]]) -> Optional[int]:
+    """The one function in ``pool``: the first of its clauses, or of overloads in one place."""
+    return pool[0][0] if len({(fid, idx.sym_scope.get(sid)) for sid, fid in pool}) == 1 else None
 
 
 def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -> Dict[str, object]:
@@ -203,8 +280,8 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
         file_id = call["src_file_id"]
 
         def usable(found: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
-            """Those that are not private to another file."""
-            return [c for c in found if c[0] not in idx.private or c[1] == file_id]
+            """Those that are not private to another file, and that a name written like this can mean."""
+            return [c for c in found if (c[0] not in idx.private or c[1] == file_id) and idx.may_mean(call, *c)]
 
         # A type reference binds to a type; a call to anything callable.
         candidates = usable((idx.by_type_name if call["kind"] == "ref" else idx.by_name).get(name, ()))
@@ -297,10 +374,17 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
         refused = len(candidates) == 1 and not _reachable(idx, file_id, candidates[0][1], production)
         pools.append(("global", [] if refused else candidates))
 
+        # 6. named — a member of a type this file names.
+        named = [c for c in candidates if (idx.sym_scope.get(c[0]) or "").rpartition(".")[2] in idx.types_in.get(file_id, ())
+                 and _reachable(idx, file_id, c[1], production)] if call["kind"] != "ref" else []
+        pools.append(("named", named))
+
         resolved_here = False
         for stage, pool in pools:
-            sid = _unique(pool)
+            sid = _unique(idx, pool)
             if sid is not None:
+                if len(pool) > 1:
+                    candidate_rows.extend((call["id"], each, STAGES.index(stage)) for each, _fid in pool)
                 resolved_rows.append((sid, stage, call["id"]))
                 by_stage[stage] = by_stage.get(stage, 0) + 1
                 resolved_here = True
@@ -313,7 +397,7 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
 
         # Ambiguous: record the earliest non-empty pool at its stage rank.
         ambiguous += 1
-        for stage, pool in pools:
+        for stage, pool in [("named", named), *pools]:
             if pool:
                 rank = STAGES.index(stage)
                 candidate_rows.extend((call["id"], sid, rank) for sid, _fid in pool)

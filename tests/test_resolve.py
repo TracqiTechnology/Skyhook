@@ -5,7 +5,7 @@ from pathlib import Path
 
 from skyhook import grammars
 from skyhook.config import default_config
-from skyhook.graphstore import GraphStore
+from skyhook.graphstore import PRECISE_STAGES, GraphStore
 from skyhook.resolve import resolve_calls
 from skyhook.scanner import scan_repo
 
@@ -254,6 +254,71 @@ def _bound(store: GraphStore, callee: str, src_path: str, line: int):
     return row["resolution"], row["signature"]
 
 
+class WhatANameCanMean(unittest.TestCase):
+    def bound(self, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init(root)
+            for path, text in files.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            store = _build(root)
+            resolve_calls(store)
+            rows = store.conn.execute(
+                "SELECT sf.path || ':' || c.line AS source, c.callee_name AS name, tf.path AS target FROM calls c JOIN files sf ON sf.id=c.src_file_id "
+                "JOIN symbols s ON s.id=c.resolved_symbol_id JOIN files tf ON tf.id=s.file_id WHERE c.kind!='ref' AND sf.id!=tf.id").fetchall()
+            store.close()
+            return {(row["source"], row["name"], row["target"]) for row in rows}
+
+    @unittest.skipUnless(_has("Elixir"), "elixir grammar not installed")
+    def test_a_bare_name_in_elixir_is_one_that_was_imported(self):
+        test = "defmodule {0}Test do\n  {1}\n\n  setup do\n    made(1)\n  end\nend\n"
+        found = self.bound({
+            "lib/probe.ex": "defmodule Shop.Probe do\n  def setup(x), do: x\nend\n",
+            "test/support/factory.ex": "defmodule Shop.Factory do\n  def made(x), do: x\nend\n",
+            "test/support/case.ex": "defmodule Shop.Case do\n  defmacro __using__(_) do\n    quote do\n      import Shop.Factory\n    end\n  end\nend\n",
+            "test/a_test.exs": test.format("A", "import Shop.Factory"),
+            "test/b_test.exs": test.format("B", "alias Shop.Factory\n  import Factory"),
+            "test/c_test.exs": test.format("C", "use Shop.Case"),
+            "test/d_test.exs": test.format("D", "alias Shop.{Factory, Probe}\n  def f, do: [Probe, Factory]"),
+            "test/e_test.exs": test.format("E", "import Shop.Probe"),
+        })
+        self.assertEqual(found, {(f"test/{name}_test.exs:{line}", "made", "test/support/factory.ex") for name, line in (("a", 5), ("b", 6), ("c", 5))}
+                         | {("test/e_test.exs:4", "setup", "lib/probe.ex")})
+
+    @unittest.skipUnless(_has("Elixir"), "elixir grammar not installed")
+    def test_a_library_module_in_elixir_is_none_of_the_repo(self):
+        found = self.bound({
+            "lib/channel.ex": "defmodule Shop.Channel do\n  def join(x), do: x\nend\n",
+            "lib/orders.ex": "defmodule Shop.Orders do\n  def total(x), do: x\nend\n",
+            "lib/uses.ex": "defmodule Shop.Uses do\n  alias Shop.Channel\n  alias Shop.Orders, as: Bought\n  def a(x), do: Path.join(x, x)\n  def b(x), do: Channel.join(x)\n  def c(x), do: Bought.total(x)\nend\n",
+        })
+        self.assertEqual(found, {("lib/uses.ex:5", "join", "lib/channel.ex"), ("lib/uses.ex:6", "total", "lib/orders.ex")})
+
+    @unittest.skipUnless(_has("Swift"), "swift grammar not installed")
+    def test_a_property_is_not_a_function_of_its_name(self):
+        found = self.bound({
+            "S/Labels.swift": "enum Labels {\n    static func rpm(_ x: Double) -> String { \"\" }\n}\nfunc total(_ x: Int) -> Int { x }\n",
+            "S/Store.swift": "class Store {\n    func refresh() {}\n}\n",
+            "S/View.swift": "struct Row {\n    let store: Store\n    func body(point: Point) {\n        show(point.rpm, Labels.rpm, point.total, made().total)\n"
+                            "        button(action: store.refresh)\n        rows.map(total)\n        rows.sum(\\.total)\n    }\n}\n",
+            "S/Other.swift": "struct Other {\n    func body(point: Point) {\n        show(point.rpm, point.refresh)\n    }\n}\n",
+        })
+        self.assertEqual(found, {("S/View.swift:4", "rpm", "S/Labels.swift"), ("S/View.swift:5", "refresh", "S/Store.swift"), ("S/View.swift:6", "total", "S/Labels.swift")})
+
+    @unittest.skipUnless(_has("TypeScript") and _has("Python"), "typescript or python grammar not installed")
+    def test_a_property_may_be_a_function_of_an_imported_module(self):
+        found = self.bound({
+            "src/api.ts": "export function view(x: number) { return x }\nexport function outer() {\n  const inner = () => 1\n  return inner\n}\n",
+            "src/uses.ts": "import * as api from './api'\nexport const a = () => run(api.view, x.inner)\n",
+            "src/reads.ts": "export const b = (filter: Filter) => run(filter.view)\n",
+            "py/jobs.py": "def sweep():\n    return 1\n\n\nclass Queue:\n    def list(self):\n        return []\n",
+            "py/uses.py": "from py import jobs\n\n\ndef a():\n    return run(jobs.sweep, list)\n",
+            "py/reads.py": "def b(args):\n    return run(args.sweep, list)\n",
+        })
+        self.assertEqual(found, {("src/uses.ts:2", "view", "src/api.ts"), ("py/uses.py:5", "sweep", "py/jobs.py")})
+
+
 @unittest.skipUnless(_has("Kotlin"), "kotlin grammar not installed")
 class ReceiverTypeTests(unittest.TestCase):
     """A call on a variable whose type its declaration gives binds to the
@@ -453,12 +518,14 @@ class ReceiverTypeTests(unittest.TestCase):
         self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 29),
                          ("qualified", "fun Vehicle.toJson(): VehicleJson = VehicleJson(uuid)"))
 
-    def test_a_library_type_or_an_untyped_name_binds_to_nothing(self):
+    def test_a_library_type_or_an_untyped_name_is_not_taken_for_a_typed_one(self):
         # gson is a Gson (no extension here); a lambda parameter hides the typed
-        # `entity`; a local with no type hides the typed property `client`.
+        # `entity`; a local with no type hides the typed property `client`, so its
+        # `publish` is only a guess, by the type this file names.
         self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 14)[0], None)
         self.assertEqual(_bound(self.store, "toJson", "sync/VehicleService.kt", 24)[0], None)
-        self.assertEqual(_bound(self.store, "publish", "sync/VehicleService.kt", 33)[0], None)
+        self.assertEqual(_bound(self.store, "publish", "sync/VehicleService.kt", 33)[0], "named")
+        self.assertNotIn("named", PRECISE_STAGES)
 
     def test_a_call_inside_one_of_several_same_named_functions_comes_from_that_one(self):
         # TripMapping.kt holds Trip.toJson and List<T>.toJson: TripJson(id) is Trip.toJson's call.

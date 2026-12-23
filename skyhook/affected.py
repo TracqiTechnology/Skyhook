@@ -597,13 +597,16 @@ def _lines(root: Path, wanted: Sequence[str]) -> Iterable[Tuple[str, int, str]]:
             yield from ((place, number, line) for number, line in enumerate(text.split("\n"), 1))
 
 
-_CONSTANT = re.compile(r"^(?:(?:export|const|let|var|val|internal|public|static|final)[ \t]+)*([A-Za-z_]\w*)[ \t]*(?::[^=\n]+)?=(?!=)", re.M)
+_CONSTANT = re.compile(r"^((?:(?:export|const|let|var|val|private|fileprivate|internal|public|static|final)[ \t]+)*)([A-Za-z_]\w*)[ \t]*(?::[^=\n]+)?=(?!=)", re.M)
 
 
-def _defined(path: str, text: str) -> Set[Tuple[str, str]]:
-    """``(what it is in, name)`` for all a file defines that another can use. What is at the top is in ``""``."""
+def _defined(path: str, text: str) -> Tuple[Set[Tuple[str, str]], Set[str]]:
+    """``(what it is in, name)`` for all a file defines that another can use, where what is at the top
+    is in ``""``. And the names that only it can use."""
     found = extract_file(path, SOURCE_EXTENSIONS.get(PurePosixPath(path).suffix.lower(), ""), text.encode("utf-8", "replace"))
-    return {(d.scope or "", d.name) for d in found.defs if not d.private} | {("", name) for name in _CONSTANT.findall(text)}
+    constants = [("private" in how, name) for how, name in _CONSTANT.findall(text)]
+    return ({(d.scope or "", d.name) for d in found.defs if not d.private} | {("", name) for private, name in constants if not private},
+            {d.name for d in found.defs if d.private} | {name for private, name in constants if private})
 
 
 _IMPORTS = re.compile(r"\b(?:import|from|require|use|alias|export)\b")
@@ -618,10 +621,15 @@ def _users(root: Path, store: Any, texts: Mapping[str, Tuple[str, str]], changes
     gives the users of anything the changed files define, or did, and whatever imports them."""
     gone: Dict[str, Set[str]] = {}  # by language: a script's names are not the app's
     modules: Dict[str, Set[str]] = {}
+    out: List[Tuple[str, str, int]] = []
     for path in changes:
         if not CODE.search(path):
             continue
-        before, after = (_defined(path, text) for text in texts[path])
+        (before, own), (after, still) = (_defined(path, text) for text in texts[path])
+        lost = _any(r"(?<!\w)", own - still, r"(?!\w)")
+        for number, text in enumerate(texts[path][1].split("\n"), 1) if lost else ():  # it means another's now
+            if (found := lost.search(text)) and not edits.is_comment(path, text):
+                out.append((found.group("name"), path, number))
         gone.setdefault(_tongue(path), set()).update(name for _, name in before - after)
         if strict:
             gone[_tongue(path)].update(name for scope, name in before | after if not scope)
@@ -630,7 +638,6 @@ def _users(root: Path, store: Any, texts: Mapping[str, Tuple[str, str]], changes
     for tongue, found in gone.items():
         gone[tongue] = {n for n in found if len(n) > 2 and re.fullmatch(r"\w+[?!]?", n) and (strict or not store.find_symbol(n, 1))}
     words = {tongue: _any(r"(?<!\w)", gone[tongue] | modules.get(tongue, set()) - {""}, r"(?!\w)") for tongue in gone}
-    out: List[Tuple[str, str, int]] = []
     for place, number, text in _lines(root, sorted(set().union(*gone.values(), *modules.values()) - {""})):
         tongue = _tongue(place)
         word = words.get(tongue)
@@ -692,16 +699,21 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
     known: Dict[str, str] = {}
     started: Dict[str, List[Dict[str, Any]]] = {}
     away: Dict[int, int] = dict.fromkeys(label, 0)  # how many files from the change
+    sure: Dict[int, int] = dict(away)  # the same, by calls that are no guess
     for hops in range(_FILES_AWAY + 1):
         further: Set[int] = set()
         while frontier:  # callers in the same file are no further away
             beside: Set[int] = set()
             rows = store.symbol_rows(frontier)
             for view, body in _views(store, rows):  # SwiftUI calls it for whatever makes the view
-                if not causes[body] <= causes.setdefault(view, set()):
+                known_to = body in sure and view not in sure
+                if known_to or not causes[body] <= causes.setdefault(view, set()):
                     label.setdefault(view, label[body])
                     where.setdefault(view, rows[body]["path"])
                     away.setdefault(view, hops)
+                    if known_to:
+                        sure[view] = hops
+                    causes.setdefault(view, set())
                     causes[view] |= causes[body]
                     beside.add(view)
             edges = [*store.callers_of_ids(sorted(frontier)), *_renaming(root, store, frontier, renamed)]
@@ -720,8 +732,13 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
                     continue
                 label.setdefault(caller, label[target])
                 where.setdefault(caller, path)
-                away.setdefault(caller, hops if path == where.get(target) else hops + 1)
-                if not causes[target] <= causes.setdefault(caller, set()):
+                far = hops if path == where.get(target) else hops + 1
+                away.setdefault(caller, far)
+                known_to = target in sure and caller not in sure and edge.get("resolution") != "named"
+                if known_to:
+                    sure[caller] = far
+                if known_to or not causes[target] <= causes.setdefault(caller, set()):
+                    causes.setdefault(caller, set())
                     causes[caller] |= causes[target]
                     (beside if path == where.get(target) else further).add(caller)
             frontier = beside
@@ -731,7 +748,7 @@ def _reaching(store: Any, root: Path, starts: Sequence[Start], tests: Set[str], 
     for test, call, handler in _requests(store, root, tests, label, types):
         picks.add(test, f"requests {call}, which {'is' if handler in first else 'reaches'} {label[handler]}", causes[handler])
     if texts:
-        found = _on_screen(store, root, tests, away, causes, texts)
+        found = _on_screen(store, root, tests, away, sure, causes, texts)
         for test, _, shown, cause in found:
             if test in tests:
                 picks.add(test, f"looks on the screen for {shown}, which {PurePosixPath(cause).name or 'a changed file'} leads to", [cause])
@@ -775,11 +792,12 @@ def _wording(path: str, text: str) -> Set[str]:
     return {t for line in text.splitlines() if not edits.is_comment(path, line) for t, partial in _quoted(line) if not partial} if path.endswith((".swift", ".kt", ".java", ".strings", ".xcstrings")) else set()
 
 
-def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int], causes: Mapping[int, Set[str]],
+def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int], sure: Mapping[int, int], causes: Mapping[int, Set[str]],
                texts: Mapping[str, Tuple[str, str]]) -> List[Tuple[str, int, str, str]]:
     """``(file, line, the string, the changed file)`` for what the UI tests look for in the nearest
     screens these symbols lead to, for words the change took away or brought, and for what a test
-    starts the app with to get there. Nothing in such a test calls the app."""
+    starts the app with to get there. Nothing in such a test calls the app. A screen that only a
+    guess leads to is no nearer than one that is ``sure``."""
     listed = _git(root, "grep", "-l", "--untracked", "-E", _DRIVES, "--", "*.swift", "*.kt", "*.java", check=False)
     driving = {path for path in listed.split("\n") if path and (path in tests or re.search(r"(?i)test", path))}
     if not driving:
@@ -803,7 +821,8 @@ def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int],
     given = {text for text, places in looked.items() if text.startswith("-") and len({p for p, _ in places}) <= max(4, len(driving) // 4)}
     starts = sorted(looked)
     makers = _makers(store, away, causes)
-    away = {**{maker: _FILES_AWAY for maker in makers}, **away}
+    away = {id: (id not in sure, sure.get(id, hops)) for id, hops in away.items()}
+    away = {**{maker: (False, _FILES_AWAY) for maker in makers}, **away}
     causes = {**makers, **causes}
     shown: Dict[int, Set[Tuple[str, str]]] = {}  # symbol -> (what it shows, what a test looks for)
     lines: Dict[str, List[str]] = {}
@@ -831,7 +850,7 @@ def _on_screen(store: Any, root: Path, tests: Set[str], away: Mapping[int, int],
             path, _, text = line.partition("\0")
             if text and path not in tests and path not in driving:
                 everywhere.setdefault(text, set()).add(path)
-    nearest: Dict[str, int] = {}
+    nearest: Dict[str, Tuple[bool, int]] = {}
     for id in shown:
         shown[id] = {pair for pair in shown[id] if len(everywhere.get(pair[0], ())) <= _SCREENS}
         for cause in causes[id] if any(not full.startswith("-") for _, full in shown[id]) else ():

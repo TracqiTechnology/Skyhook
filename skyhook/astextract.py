@@ -19,6 +19,7 @@ node that must not count as a call even if another pattern captured it.
 
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass, field
 from importlib import resources
@@ -113,7 +114,8 @@ class CallSite:
     qualifier_type: Optional[str] = None
     # "call", or "ref" for a type named in a signature, property or supertype.
     # A type that is only ever injected or annotated has no call site; without
-    # its references, "who uses this?" comes back empty.
+    # its references, "who uses this?" comes back empty. "value" for a name that
+    # is a function's if there is one, passed on without a call: `xs.map(parse)`.
     kind: str = "call"
 
 
@@ -121,6 +123,7 @@ class CallSite:
 class ImportRef:
     target: str
     line: int
+    opens: bool = False  # Elixir's `import` and `use`: what it holds is then called by its bare name
 
 
 @dataclass
@@ -187,22 +190,55 @@ def _is_private(language: str, node) -> bool:
     return True
 
 
+def _extended(node) -> Optional[str]:
+    """The type that the Swift ``extension`` around ``node`` adds to: it is in that type like one declared there."""
+    while node := node.parent:
+        if node.type == "class_declaration":
+            type_node = next((c for c in node.children if c.type == "user_type"), None)
+            return _type_name(type_node) if any(c.type == "extension" for c in node.children) else None
+    return None
+
+
 def _signature(node, source: bytes) -> str:
     text = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
     first = text.splitlines()[0].strip() if text else ""
     return first[:160]
 
 
-def _enclosing(byte_pos: int, defs: List[SymbolDef], exclude: Optional[SymbolDef] = None) -> Optional[SymbolDef]:
-    """Smallest def whose byte range strictly contains ``byte_pos`` (not ``exclude``)."""
-    best: Optional[SymbolDef] = None
-    for d in defs:
-        if d is exclude:
-            continue
-        if d.start_byte <= byte_pos < d.end_byte:
-            if best is None or (d.end_byte - d.start_byte) < (best.end_byte - best.start_byte):
-                best = d
-    return best
+def _where(node) -> int:
+    """The place in the file that ``node`` counts for: a decorator's is the function it is put on."""
+    up = node.parent
+    while up is not None and up.type in ("call", "attribute", "argument_list", "keyword_argument"):
+        up = up.parent
+    if up is not None and up.type == "decorator" and up.parent.type == "decorated_definition":
+        return up.parent.children[-1].start_byte
+    return node.start_byte
+
+
+class _Around:
+    """The definitions around a place in the file, looked up without going through all of them."""
+
+    def __init__(self, defs: List[SymbolDef]):
+        self.defs = sorted(defs, key=lambda d: (d.start_byte, -d.end_byte))
+        self.starts = [d.start_byte for d in self.defs]
+        self.outer: List[int] = []  # for each, the one it is in, or -1
+        for i, d in enumerate(self.defs):
+            outer = i - 1
+            while outer >= 0 and self.defs[outer].end_byte <= d.start_byte:
+                outer = self.outer[outer]
+            self.outer.append(outer)
+
+    def all(self, byte_pos: int) -> List[SymbolDef]:
+        """Innermost first."""
+        found, i = [], bisect.bisect_right(self.starts, byte_pos) - 1
+        while i >= 0:
+            if self.defs[i].end_byte > byte_pos:
+                found.append(self.defs[i])
+            i = self.outer[i]
+        return found
+
+    def innermost(self, byte_pos: int) -> Optional[SymbolDef]:
+        return next(iter(self.all(byte_pos)), None)
 
 
 # Per language: the nodes a declared name is visible inside, and of those, the
@@ -404,6 +440,7 @@ def extract_file(path: str, language: str, source: bytes,
                     start_byte=anchor.start_byte,
                     end_byte=anchor.end_byte,
                     private=_is_private(language, anchor),
+                    scope=_extended(anchor) if language == "Swift" else None,
                 )
             )
             def_by_name_start[name_node.start_byte] = result.defs[-1]
@@ -417,8 +454,11 @@ def extract_file(path: str, language: str, source: bytes,
         result.defs = [d for d in result.defs if d.structural_kind != "constant" or (d.name, d.start_byte) not in functions]
 
     # Second pass: scope + method-vs-function (needs the full def set).
+    around = _Around(result.defs)
     for d in result.defs:
-        parent = _enclosing(d.start_byte, result.defs, exclude=d)
+        parent = next((o for o in around.all(d.start_byte) if o is not d), None)
+        if parent is None and d.scope and d.structural_kind == "function":
+            d.structural_kind = "method"
         if parent is not None:
             d.scope = parent.name
             if d.structural_kind == "function" and parent.structural_kind in (
@@ -453,20 +493,26 @@ def extract_file(path: str, language: str, source: bytes,
                 break
 
     # --- imports ---
+    renamed: Dict[str, str] = {}  # `alias Shop.Orders, as: Bought`
     imports_src = _load_query(lang_dir, "imports")
     if imports_src:
         query = grammars.compile_query(language, imports_src, ext)
-        seen = set()
+        seen: Dict[str, ImportRef] = {}
         for _pat, caps in grammars.run_matches(query, root):
+            opens = language == "Elixir" and any(node.text in (b"import", b"use") for node in caps.get("_kw") or [])
             prefix_nodes = caps.get("prefix") or []
             prefix = prefix_nodes[0].text.decode("utf-8", "replace").strip() if prefix_nodes else ""
             for node in caps.get("name") or []:
                 target = node.text.decode("utf-8", "replace").strip()
                 if target and prefix:
                     target = f"{prefix}.{target}"  # elixir `alias A.{B, C}` -> A.B, A.C
-                if target and target not in seen:
-                    seen.add(target)
-                    result.imports.append(ImportRef(target=target, line=node.start_point[0] + 1))
+                if target and caps.get("as"):
+                    renamed[caps["as"][0].text.decode("utf-8", "replace")] = target
+                if target in seen:
+                    seen[target].opens |= opens
+                elif target:
+                    seen[target] = ImportRef(target=target, line=node.start_point[0] + 1, opens=opens)
+                    result.imports.append(seen[target])
                     if len(result.imports) >= _IMPORTS_CAP:
                         break
             if len(result.imports) >= _IMPORTS_CAP:
@@ -488,7 +534,7 @@ def extract_file(path: str, language: str, source: bytes,
             node = name_nodes[0]
             if node.start_byte in skipped or node.start_byte in def_name_starts:
                 continue
-            enc = _enclosing(node.start_byte, result.defs)
+            enc = around.innermost(_where(node))
             qual_nodes = caps.get("qualifier") or []
             qualifier = (
                 _normalize_qualifier(qual_nodes[0].text.decode("utf-8", "replace"))
@@ -508,6 +554,26 @@ def extract_file(path: str, language: str, source: bytes,
             if len(result.calls) >= _CALLS_CAP:
                 break
 
+    # --- functions passed on without a call ---
+    values_src = _query_source(lang_dir, "values", ext)
+    if values_src:
+        matches = list(grammars.run_matches(grammars.compile_query(language, values_src, ext), root))
+        bound = {(id(around.innermost(node.start_byte)), node.text)
+                 for _pat, caps in matches for node in caps.get("bound") or [] if node.start_byte not in def_name_starts}
+        for _pat, caps in matches:
+            for node in caps.get("name") or []:
+                within = around.all(_where(node))
+                of = caps["qualifier"][0] if caps.get("qualifier") else None
+                qualifier = _normalize_qualifier(of.text.decode("utf-8", "replace")) if of else None
+                if len(result.calls) >= _CALLS_CAP or (of and not qualifier) or not of and any((id(d), node.text) in bound for d in [*within, None]):
+                    continue
+                enc = within[0] if within else None
+                result.calls.append(
+                    CallSite(callee_name=node.text.decode("utf-8", "replace"), line=node.start_point[0] + 1,
+                             enclosing=enc.name if enc else None, enclosing_index=def_index.get(id(enc)) if enc else None,
+                             qualifier=qualifier, qualifier_type=var_types.of(of) if of else None, kind="value")
+                )
+
     # --- type references ---
     refs_src = _query_source(lang_dir, "refs", ext)
     if refs_src:
@@ -518,7 +584,7 @@ def extract_file(path: str, language: str, source: bytes,
             for node in caps.get("name") or []:
                 if node.start_byte in def_name_starts:
                     continue
-                enc = _enclosing(node.start_byte, result.defs)
+                enc = around.innermost(node.start_byte)
                 name = node.text.decode("utf-8", "replace")
                 # One edge per (symbol, type): a reference outside any symbol has
                 # no source to hang an edge on, and a type naming itself is noise.
@@ -532,6 +598,13 @@ def extract_file(path: str, language: str, source: bytes,
                 count += 1
             if count >= _REFS_CAP:
                 break
+
+    if renamed:
+        for c in result.calls:
+            head, dot, rest = ((c.callee_name if c.kind == "ref" else c.qualifier) or "").partition(".")
+            if head in renamed:
+                named = renamed[head] + dot + rest
+                c.callee_name, c.qualifier = (named, c.qualifier) if c.kind == "ref" else (c.callee_name, named)
 
     if parsed_as is not None:
         for d in result.defs:
