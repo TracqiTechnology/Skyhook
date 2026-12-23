@@ -50,6 +50,13 @@ def _line(text: str, needle: str) -> int:
     return next(n for n, line in enumerate(text.splitlines(), 1) if needle in line)
 
 
+def _exclusive(store: GraphStore) -> set:
+    """Each override and whether it is the one implementation a call of its base runs."""
+    return {(r[0], r[1], r[2]) for r in store.conn.execute(
+        "SELECT a.scope || '.' || a.name, b.scope || '.' || b.name, l.exclusive FROM links l "
+        "JOIN symbols a ON a.id=l.src_symbol_id JOIN symbols b ON b.id=l.dst_symbol_id WHERE l.kind='overrides'")}
+
+
 def _links(store: GraphStore, kind: str):
     """``{(source scope.name, target scope.name)}`` of the links of a kind."""
     rows = store.conn.execute(
@@ -581,6 +588,20 @@ class JavaSupertypeTests(unittest.TestCase):
                 {("Job.run", "Base.run"), ("Job.run", "Task.run"), ("Job.name", "Named.name")},
             )
 
+    def test_only_a_member_with_no_body_has_its_one_implementation_for_sure(self):
+        files = {
+            "src/main/java/shop/Base.java": ("package shop;\n\npublic abstract class Base {\n    public abstract void run();\n"
+                                             "    public void stop() {}\n}\n"),
+            "src/main/java/shop/Task.java": "package shop;\n\npublic interface Task {\n    void go();\n    default void rest() {}\n}\n",
+            "src/main/java/shop/Job.java": (
+                "package shop;\n\npublic class Job extends Base implements Task {\n    public void run() {}\n"
+                "    public void stop() {}\n    public void go() {}\n    public void rest() {}\n}\n"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _graph(Path(tmp), files)
+            self.assertEqual(_exclusive(store), {("Job.run", "Base.run", 1), ("Job.stop", "Base.stop", 0),
+                                                 ("Job.go", "Task.go", 1), ("Job.rest", "Task.rest", 0)})
+
 
 @unittest.skipUnless(_has("TypeScript"), "typescript grammar not installed")
 class TypeScriptSupertypeTests(unittest.TestCase):
@@ -628,6 +649,18 @@ class TypeScriptSupertypeTests(unittest.TestCase):
             store = _graph(Path(tmp), files)
             self.assertEqual(_links(store, "inherits"), {("Robot", "Named")})
             self.assertEqual(_links(store, "overrides"), {("Robot.name", "Named.name")})
+
+    def test_only_a_member_with_no_body_has_its_one_implementation_for_sure(self):
+        files = {
+            "src/repo.ts": "export interface Repo {\n  save(): void;\n}\n",
+            "src/base.ts": "export abstract class Base {\n  abstract run(): void;\n  stop(): void {}\n}\n",
+            "src/room.ts": ("import { Base } from './base';\nimport { Repo } from './repo';\n\n"
+                            "export class Room extends Base implements Repo {\n  save(): void {}\n  run(): void {}\n  stop(): void {}\n}\n"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _graph(Path(tmp), files)
+            self.assertEqual(_exclusive(store), {("Room.save", "Repo.save", 1), ("Room.run", "Base.run", 1),
+                                                 ("Room.stop", "Base.stop", 0)})
 
 
 @unittest.skipUnless(_has("Python"), "python grammar not installed")
@@ -727,8 +760,9 @@ class ElixirBehaviourTests(unittest.TestCase):
             root = Path(tmp)
             store = self._runtime(root)
             impact = diff_impact(store, {"lib/crew/runtime/tmux.ex": [_line(self.TMUX, "IO.puts")]}, root)
+            # What `adapter` holds no one says: the facade is a caller, by a guess.
             self.assertEqual([(c["name"], c["path"], c["approximate"]) for c in impact["callers"]],
-                             [("destroy", "lib/crew/runtime.ex", False)])
+                             [("destroy", "lib/crew/runtime.ex", True)])
             # By name, both destroy/1 (the callback, which destroy/2 calls) and destroy/2 (which stop calls).
             self.assertEqual(sorted(c["name"] for c in store.callers_of("Crew.Runtime.destroy")), ["destroy", "stop"])
 
@@ -770,6 +804,57 @@ class ElixirBehaviourTests(unittest.TestCase):
                                                         ("open", "open", "lib/crew/runtime.ex", 4),
                                                         ("piped", "open", "lib/crew/runtime.ex", 3),
                                                         ("run", "create", None, None)])
+
+    def test_a_call_on_a_module_held_in_a_variable_is_of_the_callback_by_a_guess(self):
+        files = {"lib/store.ex": ("defmodule Store do\n  @callback get(term()) :: term()\n\n"
+                                  "  def fetch(jar), do: jar.get(1)\nend\n")}
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _graph(Path(tmp), files)
+            rows = store.conn.execute("SELECT c.resolution, t.start_line FROM calls c JOIN symbols t ON t.id=c.resolved_symbol_id "
+                                      "WHERE c.callee_name='get' AND c.kind='call'").fetchall()
+            self.assertEqual([tuple(r) for r in rows], [("global", 2)])
+
+    def test_defaults_make_a_function_of_each_arity_they_allow_and_a_head_is_one_with_its_clauses(self):
+        files = {
+            "lib/b.ex": ("defmodule Shop.B do\n  @callback open(term()) :: :ok\n  @callback open(term(), term()) :: :ok\n"
+                         "  @callback open(term(), term(), term()) :: :ok\n"
+                         "  @callback go(term(), term()) :: :ok\nend\n"),
+            "lib/i.ex": ("defmodule Shop.I do\n  @behaviour Shop.B\n\n  def open(config, opts \\\\ []), do: {config, opts}\n\n"
+                         "  def go(a, b \\\\ nil)\n  def go(a, nil), do: a\n  def go(a, b), do: {a, b}\nend\n"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _graph(Path(tmp), files)
+            rows = store.conn.execute(
+                "SELECT a.name, a.start_line, b.start_line, l.resolution, l.exclusive FROM links l JOIN symbols a ON a.id=l.src_symbol_id "
+                "JOIN symbols b ON b.id=l.dst_symbol_id WHERE l.kind='overrides' ORDER BY a.start_line, b.start_line").fetchall()
+            # open/1..2 implements open/1 and open/2, not open/3; the head and both clauses of go/2 are one
+            # function, its one implementation.
+            self.assertEqual([tuple(r) for r in rows], [("open", 4, 2, "qualified", 1), ("open", 4, 3, "qualified", 1),
+                                                        ("go", 6, 5, "qualified", 1), ("go", 7, 5, "qualified", 1),
+                                                        ("go", 8, 5, "qualified", 1)])
+
+    def test_each_clause_behind_a_head_with_defaults_implements_the_callback_of_its_fewest(self):
+        files = {"lib/b.ex": "defmodule Shop.B do\n  @callback go(term()) :: :ok\nend\n",
+                 "lib/i.ex": ("defmodule Shop.I do\n  @behaviour Shop.B\n\n  def go(a, b \\\\ nil)\n  def go(a, nil), do: a\n"
+                              "  def go(a, b), do: {a, b}\nend\n")}
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _graph(Path(tmp), files)
+            rows = store.conn.execute(
+                "SELECT a.start_line, b.start_line, l.exclusive FROM links l JOIN symbols a ON a.id=l.src_symbol_id "
+                "JOIN symbols b ON b.id=l.dst_symbol_id WHERE l.kind='overrides' ORDER BY a.start_line").fetchall()
+            self.assertEqual([tuple(r) for r in rows], [(4, 2, 1), (5, 2, 1), (6, 2, 1)])
+
+    def test_a_do_block_is_one_more_argument(self):
+        files = {"lib/b.ex": ("defmodule B do\n  @callback run(term()) :: :ok\n  @callback run(term(), term()) :: :ok\n\n"
+                              "  def go(adapter, x) do\n    adapter.run x do\n      :ok\n    end\n  end\nend\n"),
+                 "lib/m.ex": "defmodule M do\n  @macrocallback build(term()) :: Macro.t()\nend\n"}
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _graph(Path(tmp), files)
+            rows = store.conn.execute("SELECT t.start_line FROM calls c JOIN symbols t ON t.id=c.resolved_symbol_id "
+                                      "WHERE c.callee_name='run' AND c.kind='call'").fetchall()
+            self.assertEqual([r[0] for r in rows], [3])
+            self.assertEqual([tuple(r) for r in store.conn.execute(
+                "SELECT name, abstract, arity FROM symbols WHERE scope='M'")], [("build", 1, 1)])
 
     def test_with_two_implementations_the_reach_is_a_guess(self):
         local = ("defmodule Crew.Runtime.Local do\n  @behaviour Crew.Runtime\n\n  def create(config), do: {:ok, config}\n"

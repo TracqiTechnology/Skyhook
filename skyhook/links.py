@@ -52,13 +52,14 @@ class _Symbols:
         self.types_in: Dict[Tuple[int, str], List[int]] = {}
         self.private: Set[int] = set()  # only its own file uses it (Kotlin, Java, Swift): it overrides nothing
         declared_abstract: Set[int] = set()
-        self.arity: Dict[int, int] = {}  # an Elixir function's: `create/1` is not `create/2`
+        self.arity: Dict[int, Tuple[int, int]] = {}  # an Elixir function's fewest and most: `create/1` is not `create/2`
         for r in conn.execute(
-            "SELECT id, file_id, name, scope, structural_kind, start_line, end_line, pattern, private, abstract, arity "
+            "SELECT id, file_id, name, scope, structural_kind, start_line, end_line, pattern, private, abstract, arity,"
+            " arity_min "
             "FROM symbols"
         ):
             if r["arity"] is not None:
-                self.arity[r["id"]] = r["arity"]
+                self.arity[r["id"]] = (r["arity"] if r["arity_min"] is None else r["arity_min"], r["arity"])
             self.rows[r["id"]] = (r["file_id"], r["name"], r["scope"], r["structural_kind"] or "",
                                   r["start_line"] or 0, r["end_line"] or r["start_line"] or 0, r["pattern"])
             if r["private"]:
@@ -78,16 +79,26 @@ class _Symbols:
             if owner is not None:
                 self.members.setdefault(owner, {}).setdefault(name, []).append(sid)
                 self.owner[sid] = owner
+        # A head with defaults and its clauses are one function: each clause runs for every arity the head takes.
+        fewest: Dict[tuple, int] = {}
+        for sid, (least, _most) in self.arity.items():
+            key = self.function(sid)
+            fewest[key] = min(fewest.get(key, least), least)
+        self.arity = {sid: (fewest[self.function(sid)], most) for sid, (_least, most) in self.arity.items()}
         # Members with no body: what a call of one runs is always an override.
         self.abstract: Set[int] = {sid for sid in self.owner if sid in declared_abstract}
 
     def function(self, sid: int):
         """What names the function ``sid`` is: the clauses of an Elixir function are one."""
-        arity = self.arity.get(sid)
-        return sid if arity is None else (self.owner.get(sid), self.rows[sid][1], arity)
+        arity = self.arity.get(sid)  # a head with defaults is one with its clauses: both take the most
+        return sid if arity is None else (self.owner.get(sid), self.rows[sid][1], arity[1])
 
     def same_arity(self, a: int, b: int) -> bool:
-        return a not in self.arity or b not in self.arity or self.arity[a] == self.arity[b]
+        """Whether ``a`` can be called with as many arguments as ``b``: ``open/1..2`` is ``open/2``."""
+        if a not in self.arity or b not in self.arity:
+            return True
+        (a_min, a_max), (b_min, b_max) = self.arity[a], self.arity[b]
+        return a_min <= b_max and b_min <= a_max
 
     def family(self, sid: int):
         return _family(self.file_lang.get(self.rows[sid][0]))
@@ -218,9 +229,11 @@ def compute(store, covered: Iterable[str] = ()) -> Dict[str, int]:
                 if pairs:
                     for member in {m for m, _b in pairs}:
                         mine = [b for m, b in pairs if m == member]
-                        # Overloads: which of them it overrides is a guess. Clauses of one function are one.
+                        # Overloads: which of them it overrides is a guess. Clauses of one function are one,
+                        # and an Elixir function with defaults implements each arity it takes.
                         alike = {syms.function(m) for m in members if syms.same_arity(m, member)}
-                        one = len({syms.function(b) for b in mine}) == 1 and len(alike) == 1
+                        counted = member in syms.arity and all(b in syms.arity for b in mine)
+                        one = len(alike) == 1 and (counted or len({syms.function(b) for b in mine}) == 1)
                         for base in mine:
                             add("overrides", member, base, grade if one else _weakest(grade, "global"))
                     continue
@@ -351,10 +364,9 @@ def compute(store, covered: Iterable[str] = ()) -> Dict[str, int]:
         if not r["qualifier"][:1].islower():
             continue  # `Crew.Runtime.create(...)` names the module: a `def` of it, not the callback
         found = [sid for sid in callbacks.get((syms.owner.get(r["src_symbol_id"], -1), r["callee_name"]), ())
-                 if r["arity"] is None or syms.arity[sid] == r["arity"]]
-        if len(found) == 1:
-            grade = "same_file" if syms.rows[found[0]][0] == r["src_file_id"] else "qualified"
-            dynamic.append((found[0], grade, r["id"]))
+                 if r["arity"] is None or syms.arity[sid][1] == r["arity"]]
+        if len(found) == 1:  # a guess: what module the variable holds, nothing says
+            dynamic.append((found[0], "global", r["id"]))
     conn.executemany("UPDATE calls SET resolved_symbol_id=?, resolution=? WHERE id=?", dynamic)
 
     # --- reads: what an index says reads a field, where no call row already does ---

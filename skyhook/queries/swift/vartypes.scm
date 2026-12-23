@@ -15,3 +15,8 @@
 (if_statement bound_identifier: (simple_identifier) @var . (simple_identifier) @alias)
 (guard_statement bound_identifier: (simple_identifier) @var)
 (guard_statement bound_identifier: (simple_identifier) @var . (simple_identifier) @alias)
+; `for (i, car) in xs`, `let (i, car) = t`, `case .some(let car)` and `case let .some(car)`
+(for_statement item: (pattern (pattern (simple_identifier) @var)))
+(property_declaration name: (pattern (pattern (simple_identifier) @var)))
+(switch_pattern (pattern (pattern bound_identifier: (simple_identifier) @var)))
+(switch_pattern (pattern (value_binding_pattern) (pattern (simple_identifier) @var)))

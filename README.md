@@ -87,7 +87,7 @@ Some code runs without a call to it, and the graph links it to what runs it:
   implements the one of its name in the nearest supertype that has it (a SCIP
   index can name one of another name; an Elixir function implements the
   `@callback` of its name and arity, and a behaviour's own `adapter.create(x)`
-  calls its callback). A call of `Repository.save` runs an
+  calls its callback, by a guess). A call of `Repository.save` runs an
   implementation, so a change to `RoomRepository.save` reaches the callers of
   `Repository.save`. That reach is a guess (`approximate`) unless the change is
   to the one implementation outside the tests of a member with no body of its
@@ -97,7 +97,8 @@ Some code runs without a call to it, and the graph links it to what runs it:
 - **Fields.** Properties and fields are symbols. A read or write on `this`,
   `self`, a type's name (`Retry.LIMIT`) or a variable whose declaration gives
   its type (`v: Vehicle`, `Vehicle v`, `y = Vehicle()`, `z := &Vehicle{}`,
-  `if let car = car`), or one a SCIP index names, is an edge into the field, so
+  `if let car = car`, `self.car = Car()`, `constructor(private car: Car)`, a Go
+  struct's field), or one a SCIP index names, is an edge into the field, so
   a changed field reaches the code that uses it. Go reads one on a method's
   receiver, and Elixir's `defstruct` declares them.
   `graph.fields: false` leaves them out.
@@ -358,7 +359,7 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.14.0 (graph schema 12) (reads graph schema 12 and later)
+skyhook 0.14.1 (graph schema 13) (reads graph schema 12 and later)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written

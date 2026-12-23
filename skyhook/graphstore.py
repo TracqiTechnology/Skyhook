@@ -25,7 +25,7 @@ from .resolve import STAGES, grade_rank, weakest
 # Bump whenever extraction or the schema changes what a build produces: an
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 # The oldest schema whose graphs this Skyhook reads as they were built (`--no-rebuild`): every schema
 # since added only nullable columns, tables and indexes its queries do without. A bump that changes or
 # drops what an older graph has, or adds a column that cannot be null, moves this up to the new schema.
@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS symbols (
     private INTEGER NOT NULL DEFAULT 0,
     pattern TEXT,  -- an Elixir message handler clause: the tag it takes, or '*'
     abstract INTEGER NOT NULL DEFAULT 0,  -- an interface or protocol, or a member with no body of its own in one
-    arity INTEGER  -- the arguments an Elixir function takes (`create/1`); NULL where not counted
+    arity INTEGER,  -- the arguments an Elixir function takes (`create/1`); NULL where not counted
+    arity_min INTEGER  -- the fewest, when defaults let it take fewer (`open(c, opts \\ [])`: 1)
 );
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY,
@@ -420,10 +421,11 @@ class GraphStore:
             scur = self.conn.execute(
                 "INSERT OR IGNORE INTO symbols"
                 "(symbol_uid, file_id, name, kind, structural_kind, scope, start_line, end_line, signature, receiver,"
-                " private, pattern, abstract, arity) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " private, pattern, abstract, arity, arity_min) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (uid, file_id, d.name, kind, d.structural_kind, d.scope,
                  d.start_line, d.end_line, d.signature, getattr(d, "receiver", None), int(getattr(d, "private", False)),
-                 getattr(d, "pattern", None), int(getattr(d, "abstract", False)), getattr(d, "arity", None)),
+                 getattr(d, "pattern", None), int(getattr(d, "abstract", False)), getattr(d, "arity", None),
+                 getattr(d, "arity_min", None)),
             )
             sid = scur.lastrowid or self.conn.execute(
                 "SELECT id FROM symbols WHERE symbol_uid=?", (uid,)

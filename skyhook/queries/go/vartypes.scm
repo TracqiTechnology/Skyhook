@@ -9,3 +9,5 @@
 ; Names that hide one further out.
 (range_clause left: (expression_list (identifier) @var))
 (type_switch_statement alias: (expression_list (identifier) @var))
+; A struct's fields and their types (@struct, @member, @type), for `g.car.Make`.
+(type_spec name: (type_identifier) @struct type: (struct_type (field_declaration_list (field_declaration name: (field_identifier) @member type: (_) @type))))

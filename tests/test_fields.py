@@ -458,15 +458,157 @@ class FieldDeclarationTests(unittest.TestCase):
         self.assertEqual(self._typed_readers({"web/src/vehicle.ts": "export class Vehicle {\n  make = '';\n}\n",
                                               "web/src/label.ts": ts}, "Vehicle"), {("label", 4)})
 
-    def test_in_typescript_or_python_a_bare_name_is_no_field_of_the_class(self):
-        ts = ("import { Vehicle } from './vehicle';\n\nconst car = { make: '' };\n\nexport class Garage {\n"
+    TWO = {  # Vehicle and Other, each with a `make`, per language
+        "TypeScript": ("web/src/vehicle.ts", "export class Vehicle {\n  make = '';\n}\n\nexport class Other {\n  make = '';\n}\n"),
+        "JavaScript": ("web/src/vehicle.js", "export class Vehicle {\n  make = '';\n}\n\nexport class Other {\n  make = '';\n}\n"),
+        "Python": ("py/shop/vehicle.py", "class Vehicle:\n    make: str = ''\n\n\nclass Other:\n    make: str = ''\n"),
+        "Go": ("go/shop/vehicle.go", "package shop\n\ntype Vehicle struct {\n\tMake string\n}\n\ntype Other struct {\n\tMake string\n}\n"),
+        "Swift": ("App/Vehicle.swift", "struct Vehicle {\n    let make: String\n}\n\nstruct Other {\n    let make: String\n}\n"),
+        "Java": ("src/main/java/shop/Vehicle.java", "package shop;\n\npublic class Vehicle {\n    public String make;\n}\n"),
+    }
+
+    def _reads(self, language: str, path: str, source: str, *more) -> dict:
+        """Each reader's (name, line) of `make`, by the type whose field it reads."""
+        files = {self.TWO[language][0]: self.TWO[language][1], path: source, **dict(more)}
+        if language == "Python":
+            files["py/shop/__init__.py"] = ""
+        if language == "Java":
+            files["src/main/java/shop/Other.java"] = "package shop;\n\npublic class Other {\n    public String make;\n}\n"
+        return {owner: self._typed_readers(files, owner) for owner in ("Vehicle", "Other")}
+
+    def test_in_typescript_javascript_or_python_a_bare_name_is_no_field_of_the_class(self):
+        # The class's car is a Vehicle; the bare car in its method is the module's, an Other.
+        ts = ("import { Other, Vehicle } from './vehicle';\n\nconst car = new Other();\n\nexport class Garage {\n"
               "  private car: Vehicle = new Vehicle();\n\n  bare(): string {\n    return car.make;\n  }\n}\n")
-        self.assertEqual(self._typed_readers({"web/src/vehicle.ts": "export class Vehicle {\n  make = '';\n}\n",
-                                              "web/src/garage.ts": ts}, "Vehicle"), set())
-        python = ("from shop.vehicle import Vehicle\n\n\nclass Garage:\n    car: Vehicle\n\n"
-                  "    def bare(self, other):\n        car = other\n        return car.make\n")
-        self.assertEqual(self._typed_readers({"py/shop/__init__.py": "", "py/shop/vehicle.py": "class Vehicle:\n    make: str = ''\n",
-                                              "py/shop/garage.py": python}, "Vehicle"), set())
+        self.assertEqual(self._reads("TypeScript", "web/src/garage.ts", ts), {"Vehicle": set(), "Other": {("bare", 9)}})
+        js = ("import { Other, Vehicle } from './vehicle';\n\nconst car = new Other();\n\nexport class Garage {\n"
+              "  car = new Vehicle();\n\n  bare() {\n    return car.make;\n  }\n}\n")
+        self.assertEqual(self._reads("JavaScript", "web/src/garage.js", js), {"Vehicle": set(), "Other": {("bare", 9)}})
+        python = ("from shop.vehicle import Other, Vehicle\n\ncar = Other()\n\n\nclass Garage:\n    car: Vehicle\n\n"
+                  "    def bare(self):\n        return car.make\n")
+        self.assertEqual(self._reads("Python", "py/shop/garage.py", python), {"Vehicle": set(), "Other": {("bare", 10)}})
+
+    def test_a_member_typed_where_it_is_assigned_or_declared_in_the_constructor(self):
+        ts = ("import { Vehicle } from './vehicle';\n\nexport class Garage {\n"
+              "  constructor(private car: Vehicle) {\n    this.spare = new Vehicle();\n  }\n\n"
+              "  first(): string {\n    return this.car.make;\n  }\n\n  second(): string {\n    return this.spare.make;\n  }\n}\n")
+        self.assertEqual(self._reads("TypeScript", "web/src/garage.ts", ts)["Vehicle"], {("first", 9), ("second", 13)})
+        js = ("import { Vehicle } from './vehicle';\n\nexport class Garage {\n  car = new Vehicle();\n\n"
+              "  constructor() {\n    this.spare = new Vehicle();\n  }\n\n"
+              "  first() {\n    return this.car.make;\n  }\n\n  second() {\n    return this.spare.make;\n  }\n}\n")
+        self.assertEqual(self._reads("JavaScript", "web/src/garage.js", js)["Vehicle"], {("first", 11), ("second", 15)})
+        python = ("from shop.vehicle import Vehicle\n\n\nclass Garage:\n    def __init__(self, c):\n        self.car = None\n"
+                  "        self.spare: Vehicle = c\n\n    def connect(self):\n        self.car = Vehicle()\n\n"
+                  "    def first(self):\n        return self.car.make\n\n    def second(self):\n        return self.spare.make\n")
+        self.assertEqual(self._reads("Python", "py/shop/garage.py", python)["Vehicle"], {("first", 13), ("second", 16)})
+        go = ("package shop\n\ntype Garage struct {\n\tcar   Vehicle\n\tspare *Other\n}\n\n"
+              "func (g *Garage) First() string {\n\treturn g.car.Make\n}\n\n"
+              "func Second(g Garage) string {\n\treturn g.spare.Make\n}\n")
+        self.assertEqual(self._reads("Go", "go/shop/garage.go", go), {"Vehicle": {("First", 9)}, "Other": {("Second", 13)}})
+
+    def test_a_typescript_annotation_with_type_arguments_is_of_its_type(self):
+        ts = ("import { Vehicle } from './vehicle';\n\nexport function make(car: Vehicle<number>): string {\n"
+              "  return car.make;\n}\n")
+        self.assertEqual(self._reads("TypeScript", "web/src/make.ts", ts)["Vehicle"], {("make", 4)})
+
+    def test_a_later_assignment_in_python_is_what_a_later_read_reads(self):
+        python = ("from shop.vehicle import Other, Vehicle\n\n\ndef pick():\n    x = Vehicle()\n    first = x.make\n"
+                  "    x = Other()\n    return first + x.make\n")
+        self.assertEqual(self._reads("Python", "py/shop/pick.py", python), {"Vehicle": {("pick", 6)}, "Other": {("pick", 8)}})
+
+    def test_a_swift_if_let_binds_only_in_its_then_branch(self):
+        swift = ("struct Garage {\n    let car: Vehicle?\n    let other: Other?\n\n    func pick() -> String {\n"
+                 "        if let car = other {\n            return car.make\n        } else {\n            return car!.make\n        }\n"
+                 "    }\n}\n")
+        self.assertEqual(self._reads("Swift", "App/Garage.swift", swift), {"Vehicle": {("pick", 9)}, "Other": {("pick", 7)}})
+
+    def test_a_rebinding_that_names_no_type_keeps_the_type_it_had(self):
+        python = ("from shop.vehicle import Vehicle\n\n\ndef f(car: Vehicle):\n    if car is None:\n        car = load()\n"
+                  "    return car.make\n")
+        self.assertEqual(self._reads("Python", "py/shop/f.py", python)["Vehicle"], {("f", 7)})
+        go = ("package shop\n\nfunc F() string {\n\tif true {\n\t\tcar := Vehicle{}\n\t\tcar, err := refresh(car)\n"
+              "\t\t_ = err\n\t\treturn car.Make\n\t}\n\treturn \"\"\n}\n")
+        self.assertEqual(self._reads("Go", "go/shop/f.go", go)["Vehicle"], {("F", 8)})
+        ts = ("import { Vehicle } from './vehicle';\n\nexport function f(x: any): string {\n  let car: Vehicle = x;\n"
+              "  if (x) {\n    [car, x] = [x, car];\n    return car.make;\n  }\n  return car.make;\n}\n")
+        # A function reads a field once: the read inside the block is the one to keep its type.
+        self.assertEqual(self._reads("TypeScript", "web/src/f.ts", ts)["Vehicle"], {("f", 7)})
+
+    def test_a_member_is_of_its_declared_type_and_of_none_when_assignments_disagree(self):
+        python = ("from shop.vehicle import Other, Vehicle\n\n\nclass Garage:\n    car: Vehicle\n\n"
+                  "    def stub(self):\n        self.car = Fake()\n        self.spare = Vehicle()\n        self.bus = Vehicle()\n\n"
+                  "    def swap(self):\n        self.spare = Other()\n        self.bus = make()\n\n"
+                  "    def car_make(self):\n        return self.car.make\n\n"
+                  "    def bus_make(self):\n        return self.bus.make\n\n"
+                  "    def spare_make(self):\n        return self.spare.make\n")
+        self.assertEqual(self._reads("Python", "py/shop/garage.py", python),
+                         {"Vehicle": {("car_make", 17), ("bus_make", 20)}, "Other": set()})
+        ts = ("import { Other, Vehicle } from './vehicle';\n\nexport class Garage {\n  private car: Vehicle;\n\n"
+              "  stub(): void {\n    this.car = new Fake();\n    this.spare = new Vehicle();\n    this.spare = new Other();\n  }\n\n"
+              "  carMake(): string {\n    return this.car.make;\n  }\n\n"
+              "  spareMake(): string {\n    return this.spare.make;\n  }\n}\n")
+        self.assertEqual(self._reads("TypeScript", "web/src/garage.ts", ts), {"Vehicle": {("carMake", 13)}, "Other": set()})
+
+    def test_a_loop_variable_is_bound_once_its_iterable_is_read(self):
+        python = ("from shop.vehicle import Vehicle\n\n\ndef f(car: Vehicle):\n    for car in car.make:\n        print(car)\n")
+        self.assertEqual(self._reads("Python", "py/shop/f.py", python)["Vehicle"], {("f", 5)})
+        ts = ("import { Vehicle } from './vehicle';\n\nexport function f(car: Vehicle): void {\n"
+              "  for (const car of car.make) {\n    print(car);\n  }\n}\n")
+        self.assertEqual(self._reads("TypeScript", "web/src/f.ts", ts)["Vehicle"], {("f", 4)})
+        swift = "func f(car: Vehicle) {\n    for car in car.make {\n        print(car)\n    }\n}\n"
+        self.assertEqual(self._reads("Swift", "App/F.swift", swift)["Vehicle"], {("f", 2)})
+        go = "package shop\n\nfunc F(v Vehicle) {\n\tfor _, v := range v.Make {\n\t\tprint(v)\n\t}\n}\n"
+        self.assertEqual(self._reads("Go", "go/shop/f.go", go)["Vehicle"], {("F", 4)})
+
+    def test_a_python_closure_reads_what_its_function_assigns_after_it(self):
+        python = ("from shop.vehicle import Vehicle\n\n\ndef f():\n    def g():\n        return car.make\n"
+                  "    car = Vehicle()\n    return g\n")
+        self.assertEqual(self._reads("Python", "py/shop/f.py", python)["Vehicle"], {("g", 6)})
+
+    def test_a_java_pattern_binds_for_its_whole_if(self):
+        java = ("package shop;\n\npublic class Show {\n    String f(Object o) {\n"
+                "        if (!(o instanceof Vehicle v)) {\n            return null;\n        } else {\n            return v.make;\n"
+                "        }\n    }\n}\n")
+        self.assertEqual(self._reads("Java", "src/main/java/shop/Show.java", java)["Vehicle"], {("f", 8)})
+
+    def test_a_union_or_a_comment_in_an_annotation_names_no_one_type(self):
+        ts = ("import { Other, Vehicle } from './vehicle';\n\nexport function f(car: Vehicle | Other): string {\n  return car.make;\n}\n\n"
+              "export function g(car: /* mapped */ Vehicle): string {\n  return car.make;\n}\n")
+        self.assertEqual(self._reads("TypeScript", "web/src/f.ts", ts), {"Vehicle": {("g", 8)}, "Other": set()})
+
+    def test_readonly_or_override_in_a_constructor_declares_a_member(self):
+        ts = ("import { Vehicle } from './vehicle';\n\nexport class Garage extends Base {\n"
+              "  constructor(readonly car: Vehicle, override bus: Vehicle) {\n    super();\n  }\n\n"
+              "  first(): string {\n    return this.car.make;\n  }\n\n  second(): string {\n    return this.bus.make;\n  }\n}\n")
+        self.assertEqual(self._reads("TypeScript", "web/src/garage.ts", ts)["Vehicle"], {("first", 9), ("second", 13)})
+
+    def test_a_swift_tuple_or_case_binding_hides_the_typed_name(self):
+        swift = ("func f(car: Vehicle, t: (Int, String), o: String?) -> String {\n    if true {\n        let (i, car) = t\n"
+                 "        print(car.make)\n    }\n    switch o {\n    case .some(let car):\n        print(car.make)\n"
+                 "    case let .some(car):\n        print(car.make)\n    default:\n        break\n    }\n    return car.make\n}\n")
+        self.assertEqual(self._reads("Swift", "App/F.swift", swift)["Vehicle"], {("f", 14)})
+
+    def test_a_name_bound_by_destructuring_or_a_closure_hides_the_typed_one(self):
+        ts = ("import { Vehicle } from './vehicle';\n\nexport function each(car: Vehicle, xs: any[]): void {\n"
+              "  xs.map(car => car.make);\n  xs.map(({ car }) => car.make);\n  for (const [car] of xs) {\n    print(car.make);\n  }\n"
+              "  for (const car of xs) {\n    print(car.make);\n  }\n"
+              "  try {\n    print(1);\n  } catch (car) {\n    print(car.make);\n  }\n  print(car.make);\n}\n")
+        self.assertEqual(self._reads("TypeScript", "web/src/each.ts", ts)["Vehicle"], {("each", 17)})
+        js = ("import { Vehicle } from './vehicle';\n\nexport function each(xs) {\n  const car = new Vehicle();\n"
+              "  xs.map(car => car.make);\n  xs.map(({ car }) => car.make);\n"
+              "  for (const car of xs) {\n    print(car.make);\n  }\n"
+              "  try {\n    print(1);\n  } catch (car) {\n    print(car.make);\n  }\n  return car.make;\n}\n")
+        self.assertEqual(self._reads("JavaScript", "web/src/each.js", js)["Vehicle"], {("each", 15)})
+        python = ("from shop.vehicle import Vehicle\n\n\ndef each(car: Vehicle, xs):\n    for i, car in xs:\n        print(car.make)\n\n\n"
+                  "def listed(car: Vehicle, xs):\n    return [car.make for (i, car) in xs]\n\n\n"
+                  "def top(car: Vehicle):\n    return car.make\n")
+        self.assertEqual(self._reads("Python", "py/shop/each.py", python)["Vehicle"], {("top", 14)})
+        swift = ("func each(car: Vehicle, xs: [(Int, String)]) -> String {\n    for (i, car) in xs {\n        print(car.make)\n    }\n"
+                 "    return car.make\n}\n")
+        self.assertEqual(self._reads("Swift", "App/Each.swift", swift)["Vehicle"], {("each", 5)})
+        go = ("package shop\n\nfunc Each(v Vehicle, others []string) string {\n\tfor _, v := range others {\n\t\tprint(v.Make)\n\t}\n"
+              "\tif true {\n\t\tv := other()\n\t\tprint(v.Make)\n\t}\n\treturn v.Make\n}\n")
+        self.assertEqual(self._reads("Go", "go/shop/each.go", go)["Vehicle"], {("Each", 11)})
 
     def test_outside_kotlin_a_variable_type_binds_no_call(self):
         java = ("package shop;\n\npublic class Garage {\n    String drive(Vehicle v) {\n        return v.start();\n    }\n}\n")

@@ -30,7 +30,7 @@ import bisect
 import re
 from dataclasses import dataclass, field
 from importlib import resources
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from . import endpoints as _endpoints
 from . import grammars, kotlin, terms
@@ -115,8 +115,10 @@ class SymbolDef:
     # abstract: a call of such a member always runs an override.
     abstract: bool = False
     # How many arguments an Elixir function takes, which is part of what names it
-    # (`create/1` is not `create/2`); None where it is not counted or has defaults.
+    # (`create/1` is not `create/2`), and the fewest when defaults let it take fewer
+    # (`def open(c, opts \\ [])` is open/1 and open/2); None where it is not counted.
     arity: Optional[int] = None
+    arity_min: Optional[int] = None
 
 
 @dataclass
@@ -346,6 +348,8 @@ def _passes(name_node) -> Optional[int]:
         return None
     args = next((c for c in call.named_children if c.type == "arguments"), None)
     count = len([c for c in args.named_children if c.type != "comment"]) if args is not None else 0
+    if any(c.type == "do_block" for c in call.named_children):
+        count += 1  # `adapter.run x do ... end` passes the block as a last `do:` argument
     up = call.parent
     if up is not None and up.type == "binary_operator" and _operator(up) == b"|>" \
             and up.child_by_field_name("right") is not None and up.child_by_field_name("right").start_byte == call.start_byte:
@@ -353,17 +357,17 @@ def _passes(name_node) -> Optional[int]:
     return count
 
 
-def _arity(name_node) -> Optional[int]:
-    """The arguments an Elixir function, clause or callback takes, from the name it is defined by:
-    ``2`` for ``def create(adapter, config)``, ``0`` for ``def tick, do:``; None for one with defaults."""
+def _arity(name_node) -> Tuple[int, int]:
+    """The fewest and most arguments an Elixir function, clause or callback takes, from the name it
+    is defined by: ``(2, 2)`` for ``def create(adapter, config)``, ``(0, 0)`` for ``def tick, do:``,
+    ``(1, 2)`` for ``def open(config, opts \\ [])``."""
     call = name_node.parent
     if call is None or call.type != "call":
-        return 0  # `def tick, do: ...`
+        return 0, 0  # `def tick, do: ...`
     args = next((c for c in call.named_children if c.type == "arguments"), None)
     params = [c for c in args.named_children if c.type != "comment"] if args is not None else []
-    if any(p.type == "binary_operator" and _operator(p) == b"\\\\" for p in params):
-        return None  # `def f(a, b \\ 1)` is f/1 and f/2
-    return len(params)
+    defaults = sum(1 for p in params if p.type == "binary_operator" and _operator(p) == b"\\\\")
+    return len(params) - defaults, len(params)
 
 
 def _signature(node, source: bytes) -> str:
@@ -433,7 +437,7 @@ _SCOPE_NODES = {
     "Swift": frozenset({
         "source_file", "class_body", "protocol_body", "enum_class_body", "function_declaration", "init_declaration",
         "subscript_declaration", "lambda_literal", "statements", "computed_property", "computed_getter",
-        "computed_setter", "for_statement", "catch_block", "if_statement",
+        "computed_setter", "for_statement", "catch_block", "if_statement", "switch_entry",
     }),
     "Java": frozenset({
         "program", "class_body", "interface_body", "enum_body", "record_declaration", "method_declaration",
@@ -459,10 +463,24 @@ _WHOLE_SCOPES = {
                        "lambda_expression", "catch_clause"}),
     "TypeScript": _JS_WHOLE,
     "JavaScript": _JS_WHOLE,
-    "Python": frozenset({"module", "class_definition", "function_definition", "lambda", "list_comprehension",
-                         "set_comprehension", "dictionary_comprehension", "generator_expression"}),
+    # In a Python function a read is of what the name was last bound to before it (`x = A(); x = B()`);
+    # a comprehension's names are bound before its body is, wherever they are written.
+    "Python": frozenset({"module", "class_definition", "list_comprehension", "set_comprehension",
+                         "dictionary_comprehension", "generator_expression"}),
     "Go": frozenset({"source_file", "function_declaration", "method_declaration", "func_literal"}),
 }
+# Where an `if` binds a name for its first branch only (`if let car = other { } else { }`).
+_THEN_ONLY = frozenset({"Swift"})
+# A loop's name is bound once its collection is read: `for car in car.parts` reads the car further out.
+_ITERABLE_FIELDS = {"for_statement": ("right", "collection"), "for_in_statement": ("right",),
+                    "enhanced_for_statement": ("value",), "range_clause": ("right",)}
+# Per language: the assignment whose names an earlier declaration in the scope already holds (`car = load()`
+# keeps the type car had; Go's `car, err := f()` declares only err). In JavaScript one declares nothing.
+_ASSIGNMENTS = {"Python": "assignment", "Go": "short_var_declaration",
+                "TypeScript": "assignment_expression", "JavaScript": "assignment_expression"}
+_ASSIGNMENT_DECLARES_NOTHING = frozenset({"TypeScript", "JavaScript"})
+# Where a function's body reads its outer function's names when it runs, after they are all bound.
+_DEFERRED = {"Python": frozenset({"function_definition", "lambda"})}
 # Per language: the statements whose names are visible only once they end (`let x = x.y` reads an outer x).
 _DECLARATIONS = {
     "Swift": frozenset({"property_declaration", "guard_statement"}),
@@ -470,6 +488,7 @@ _DECLARATIONS = {
     "TypeScript": frozenset({"lexical_declaration", "variable_declaration"}),
     "JavaScript": frozenset({"lexical_declaration", "variable_declaration"}),
     "Go": frozenset({"var_declaration", "short_var_declaration"}),
+    "Python": frozenset({"expression_statement"}),
 }
 _CLASS_SCOPES = frozenset({"class_declaration", "object_declaration", "class_body", "protocol_body",
                            "enum_class_body", "interface_body", "enum_body", "record_declaration", "class_definition"})
@@ -477,7 +496,11 @@ _CLASS_SCOPES = frozenset({"class_declaration", "object_declaration", "class_bod
 _MEMBERS_THROUGH_SELF = frozenset({"TypeScript", "JavaScript", "Python"})
 # Where a variable's type also binds the calls made on it (elsewhere it is read for fields only).
 _CALLS_TYPED = frozenset({"Kotlin"})
-_WRAPPED_TYPES = frozenset({"nullable_type", "optional_type", "pointer_type"})
+_WRAPPED_TYPES = frozenset({"nullable_type", "optional_type", "pointer_type", "type_annotation"})
+# What an annotation can hold that is no one type: `Vehicle | Other`, `Vehicle[]`.
+_NOT_ONE_TYPE = frozenset({"union_type", "intersection_type", "array_type", "tuple_type", "function_type",
+                           "object_type", "conditional_type", "parenthesized_type", "readonly_type", "lookup_type",
+                           "literal_type", "constructor_type", "type_query", "index_type_query"})
 # The structural kinds that declare a type, whose members and supertypes are tied to it.
 _TYPE_KINDS = frozenset(TYPE_KINDS)
 _NAMES = frozenset({"identifier", "simple_identifier"})  # a bare name, not `a.b` or a call
@@ -486,9 +509,11 @@ _NAMES = frozenset({"identifier", "simple_identifier"})  # a bare name, not `a.b
 def _type_name(node) -> Optional[str]:
     """The simple name of a written type: ``Vehicle`` for ``Vehicle``,
     ``com.x.Vehicle``, ``Vehicle?`` and ``Vehicle<T>``."""
-    while node is not None and node.type in _WRAPPED_TYPES:  # `Vehicle?`, `*Vehicle`
-        node = node.named_children[0] if node.named_children else None
-    if node is None:
+    annotated = False
+    while node is not None and node.type in _WRAPPED_TYPES:  # `Vehicle?`, `*Vehicle`, `: Vehicle`
+        annotated = annotated or node.type == "type_annotation"
+        node = next((c for c in node.named_children if c.type != "comment"), None)
+    if node is None or (annotated and node.type in _NOT_ONE_TYPE):
         return None
     if node.type in ("identifier", "type_identifier", "simple_identifier"):
         names = [node]
@@ -531,14 +556,28 @@ class _VarTypes:
         self.scopes = _SCOPE_NODES.get(language, frozenset())
         self.whole = _WHOLE_SCOPES.get(language, frozenset())
         self.through_self = language in _MEMBERS_THROUGH_SELF
+        self.deferred = _DEFERRED.get(language, frozenset())
         declarations = _DECLARATIONS.get(language, frozenset())
+        assignment = _ASSIGNMENTS.get(language)
         # name -> [[visible_from, scope_start, scope_end, scope_type, type]], in source order
         self.decls: Dict[str, List[list]] = {}
+        self.fields: Dict[str, Dict[str, Optional[str]]] = {}  # a Go struct's fields and their types
         if not query_src or not self.scopes:
             return
         query = grammars.compile_query(language, query_src, ext)
         found: Dict[int, list] = {}  # var node start -> [node, type, the name whose type it takes]
+        members: Dict[int, list] = {}  # `this.car = new Vehicle()`: [member, type, whether it is declared]
         for _pat, caps in grammars.run_matches(query, root):
+            if caps.get("struct") and caps.get("member") and caps.get("type"):
+                self.fields.setdefault(caps["struct"][0].text.decode("utf-8", "replace"), {})[
+                    caps["member"][0].text.decode("utf-8", "replace")] = _type_name(caps["type"][0])
+                continue
+            if caps.get("member"):
+                typed = _type_name(caps["type"][0]) if caps.get("type") else (
+                    caps["ctor"][0].text.decode("utf-8", "replace") if caps.get("ctor") else None)
+                if typed and typed[:1].isupper():  # `self.car = make()` names no type
+                    members.setdefault(caps["member"][0].start_byte, [caps["member"][0], typed, bool(caps.get("type"))])
+                continue
             var_nodes = caps.get("var") or []
             if not var_nodes:
                 continue
@@ -560,7 +599,8 @@ class _VarTypes:
             if caps.get("alias"):
                 entry[2] = caps["alias"][0]
         aliased = []
-        for var, type_name, alias in found.values():
+        bound: Set[Tuple[str, int, int]] = set()  # a name, and the scope it is declared in
+        for var, type_name, alias in sorted(found.values(), key=lambda entry: entry[0].start_byte):
             scope = var.parent
             while scope is not None and scope.type not in self.scopes:
                 scope = scope.parent
@@ -573,6 +613,12 @@ class _VarTypes:
                     scope = scope.parent
             if scope is None:
                 continue
+            name = var.text.decode("utf-8", "replace")
+            if assignment and _assigned(var, scope, assignment) and (
+                    language in _ASSIGNMENT_DECLARES_NOTHING
+                    or (type_name is None and (name, scope.start_byte, scope.end_byte) in bound)):
+                continue
+            bound.add((name, scope.start_byte, scope.end_byte))
             # A local is visible after its whole declaration (`val x = x.y()` uses the
             # outer x); a lambda, loop, catch or setter parameter right after its name.
             holder = var.parent
@@ -588,10 +634,42 @@ class _VarTypes:
                 visible_from = statement.end_byte
             else:
                 visible_from = var.end_byte
-            decl = [visible_from, scope.start_byte, scope.end_byte, scope.type, type_name]
-            self.decls.setdefault(var.text.decode("utf-8", "replace"), []).append(decl)
+            node = var.parent
+            while node is not None:
+                iterable = next((n for n in map(node.child_by_field_name, _ITERABLE_FIELDS.get(node.type, ()))
+                                 if n is not None), None)
+                if iterable is not None and var.end_byte <= iterable.start_byte:
+                    visible_from = max(visible_from, iterable.end_byte)
+                if node is scope:
+                    break
+                node = node.parent
+            end = scope.end_byte
+            if scope.type == "if_statement" and language in _THEN_ONLY:
+                otherwise = next((c for c in scope.children if c.type == "else"), None)
+                end = otherwise.start_byte if otherwise is not None else end
+            decl = [visible_from, scope.start_byte, end, scope.type, type_name]
+            self.decls.setdefault(name, []).append(decl)
             if alias is not None and type_name is None:
                 aliased.append((decl, alias))
+        in_class: Dict[Tuple[int, str], list] = {}  # (class, member) -> [class scope, declared types, assigned types]
+        for member, type_name, declared in members.values():
+            scope = member.parent
+            while scope is not None and not (scope.type in self.scopes and scope.type in _CLASS_SCOPES):
+                scope = scope.parent
+            if scope is not None:
+                slot = in_class.setdefault((scope.start_byte, member.text.decode("utf-8", "replace")),
+                                           [scope, set(), set()])
+                slot[1 if declared else 2].add(type_name)
+        for (_start, name), (scope, declared, assigned) in in_class.items():
+            here = {id(d) for d in self.decls.get(name, ())
+                    if d[3] in _CLASS_SCOPES and d[1] == scope.start_byte and d[2] == scope.end_byte}
+            if any(d[4] is not None for d in self.decls.get(name, ()) if id(d) in here):
+                continue  # the class says what it is: `car: Vehicle`
+            # Visible throughout its class, through `this.`; of no one type when what is put in it differs.
+            types = declared or assigned
+            self.decls[name] = [d for d in self.decls.get(name, []) if id(d) not in here] + [
+                [scope.start_byte, scope.start_byte, scope.end_byte, scope.type,
+                 next(iter(types)) if len(types) == 1 else None]]
         for decl, alias in aliased:  # `if let car = car`: the type of the car it unwraps
             decl[4] = self.of(alias, skip=decl)
 
@@ -607,6 +685,10 @@ class _VarTypes:
             node = node.named_children[0]
         elif node.type == "postfix_expression" and node.text.endswith(b"!") and node.named_children:
             node = node.named_children[0]  # Swift's `car!`
+        elif node.type == "selector_expression" and self.fields:  # Go's `g.car`: a field of g's struct
+            operand, field = node.child_by_field_name("operand"), node.child_by_field_name("field")
+            owner = self.of(operand) if operand is not None and operand.type == "identifier" else None
+            return self.fields.get(owner, {}).get(field.text.decode("utf-8", "replace")) if owner and field else None
         else:
             member = _member_of_self(node)
             if member is not None:
@@ -614,18 +696,37 @@ class _VarTypes:
         if node.type not in _VAR_NAMES:
             return None
         at = qualifier.start_byte
+        runs = qualifier.parent if self.deferred else None  # the function the read is in, run once called
+        while runs is not None and runs.type not in self.deferred:
+            runs = runs.parent
         best = None
         for decl in self.decls.get(node.text.decode("utf-8", "replace"), ()):
             visible_from, start, end, scope_type, type_name = decl
-            if decl is skip or not (start <= at < end and visible_from <= at):
+            if decl is skip or not start <= at < end:
+                continue
+            later = runs is not None and start <= runs.start_byte and runs.end_byte <= end \
+                and runs.end_byte - runs.start_byte < end - start  # in a function inside the scope
+            if visible_from > at and not later:
                 continue
             in_class = scope_type in _CLASS_SCOPES
             if (members_only and not in_class) or (in_class and self.through_self and not members_only):
                 continue  # `this.car` is a member; in TypeScript or Python a bare `car` is not
-            # The innermost scope declaring it wins; in a tie, the first declared.
-            if best is None or end - start < best[0]:
-                best = (end - start, type_name)
+            # The innermost scope declaring it wins; in a tie, the one bound last before the read,
+            # then the first declared.
+            if best is None or (end - start, -visible_from) < best[0]:
+                best = ((end - start, -visible_from), type_name)
         return best[1] if best else None
+
+
+def _assigned(var, scope, kind: str) -> bool:
+    """Whether ``var`` is assigned to, on the left of a ``kind`` inside ``scope``."""
+    node = var
+    while node.parent is not None and node.parent is not scope:
+        node = node.parent
+        if node.type == kind:
+            left = node.child_by_field_name("left")
+            return left is not None and left.start_byte <= var.start_byte and var.end_byte <= left.end_byte
+    return False
 
 
 def _joined(found: FileAST, first: FileAST) -> FileAST:
@@ -713,7 +814,8 @@ def extract_file(path: str, language: str, source: bytes,
                     added=bool(added_to),
                     pattern=_clause_pattern(name_node) if language == "Elixir" and name_node.text in _HANDLER_NAMES else None,
                     abstract=_abstract(anchor),
-                    arity=_arity(name_node) if language == "Elixir" and structural == "function" else None,
+                    arity=_arity(name_node)[1] if language == "Elixir" and structural == "function" else None,
+                    arity_min=_arity(name_node)[0] if language == "Elixir" and structural == "function" else None,
                 )
             )
             def_by_name_start[name_node.start_byte] = result.defs[-1]
