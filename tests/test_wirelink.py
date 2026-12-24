@@ -410,8 +410,8 @@ class WireImpactTests(unittest.TestCase):
         impact = self._impact(self.server, "--peer", f"web={peer}")
         self.assertEqual(impact["wire"], [])
         self.assertEqual(impact["wireNotes"], [
-            f"web: its map is from another Skyhook (graph schema 5, this one reads {SCHEMA_VERSION}); rebuild it"])
-        self.assertEqual(SCHEMA_VERSION, 12)  # endpoints arrived with 6; 7 scoped the name-only rungs; 8 topics; 9 receiver types; 10 private; 11 functions as values; 12 links and fields
+            f"web: its map is from another Skyhook (graph schema 5, this one reads 12 to {SCHEMA_VERSION}); rebuild it"])
+        self.assertEqual(SCHEMA_VERSION, 13)  # endpoints arrived with 6; 7 scoped the name-only rungs; 8 topics; 9 receiver types; 10 private; 11 functions as values; 12 links and fields; 13 arity ranges
 
     def test_a_peer_map_of_an_older_schema_this_skyhook_reads_is_read_as_built_and_left_as_it_is(self):
         import sqlite3

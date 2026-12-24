@@ -124,8 +124,8 @@ def exclude_output_dir(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> No
 
 
 def graph_is_current(db_path: Path, cfg: SkyhookConfig, older: bool = False) -> bool:
-    """Whether ``db_path`` holds a graph this Skyhook reads, its topics extracted
-    under ``cfg``'s ``wire.topics``: one a refresh can keep up to date.
+    """Whether ``db_path`` holds a graph this Skyhook reads, built under ``cfg``'s
+    ``wire.topics`` and ``graph.fields``: one a refresh can keep up to date.
     ``older`` counts one of an older schema it reads as it is."""
     if not db_path.exists():
         return False
@@ -140,8 +140,8 @@ def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path, no_rebuild:
     ``no_rebuild`` (``--no-rebuild``) never builds one: a graph of an older schema this
     Skyhook reads is refreshed as it is, and anything else raises ``ValueError``.
 
-    A missing or outdated-schema database, or one whose topics were read under
-    another ``wire.topics``, is built from a full scan. This is
+    A missing or outdated-schema database, or one built under another
+    ``wire.topics`` or ``graph.fields``, is built from a full scan. This is
     transient: db only (no graph.json commit-artifact), and if we create the output
     directory ourselves we gitignore the whole thing so the tree stays clean. An
     existing database is brought up to date with :func:`refresh_graph`.
@@ -152,7 +152,7 @@ def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path, no_rebuild:
     if no_rebuild:
         version = graph_db_version(db_path) if db_path.exists() else None
         found = ("there is none" if not db_path.exists() else f"it is in graph schema {version}"
-                 if not reads_schema(version) else "its topics were read under another wire.topics")
+                 if not reads_schema(version) else "it was built under another wire.topics or graph.fields")
         raise ValueError(f"--no-rebuild: {db_path} holds no graph this Skyhook reads as it is ({found}; "
                          f"it reads graph schema {READS_FROM} to {SCHEMA_VERSION})")
     fresh = not out_dir.exists()

@@ -14,3 +14,9 @@
 (as_pattern_target (identifier) @var)
 (list_splat_pattern (identifier) @var)
 (dictionary_splat_pattern (identifier) @var)
+; Destructured names hide one further out too: `for i, car in xs`.
+(pattern_list (identifier) @var)
+(tuple_pattern (identifier) @var)
+; An attribute assigned in a method, `self.car = Vehicle()` or `self.car: Vehicle = c` (@member, read through `self.`).
+((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @member) type: (type) @type) (#eq? @_self "self"))
+((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @member) right: (call function: (identifier) @ctor)) (#eq? @_self "self"))

@@ -214,6 +214,29 @@ class OlderGraphTests(unittest.TestCase):
             self.assertEqual((meta["schemaVersion"], meta.get("builtBy")), (str(SCHEMA_VERSION), None))
 
     @unittest.skipUnless(_has_python(), "tree-sitter-python not installed")
+    @unittest.skipUnless(_has_python(), "tree-sitter-python not installed")
+    def test_a_graph_built_in_schema_12_is_read_as_built(self):
+        # Schema 13 added symbols.arity_min, nullable: a graph built in 12 is read without a rebuild.
+        import sqlite3
+
+        from skyhook.graphstore import READS_FROM, SCHEMA_VERSION
+
+        self.assertEqual((READS_FROM, SCHEMA_VERSION), (12, 13))
+        with tempfile.TemporaryDirectory() as tmp:
+            tree, out = self._map(Path(tmp))
+            self._age(out / "graph.db", 12, without="arity_min")
+            rc, printed, err = self._run("graph", "query", "defs", "InvoiceService", "--repo", str(tree),
+                                         "--output-dir", str(out), "--json", "--no-rebuild")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("invoice_service.py", printed)
+            meta = self._meta(out / "graph.db")
+            self.assertEqual((meta["schemaVersion"], meta.get("builtBy")), ("12", "an older Skyhook"))
+            conn = sqlite3.connect(str(out / "graph.db"))
+            try:
+                self.assertIn("arity_min", {row[1] for row in conn.execute("PRAGMA table_info(symbols)")})
+            finally:
+                conn.close()
+
     def test_two_readers_bring_an_older_graph_up_to_date_at_once_and_neither_fails(self):
         import sqlite3
         import threading

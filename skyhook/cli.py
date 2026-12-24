@@ -58,7 +58,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def _version() -> str:
-    """``skyhook 0.14.0 (graph schema 12) (reads graph schema 12 and later)``: a tool that keeps
+    """``skyhook 0.14.1 (graph schema 13) (reads graph schema 12 and later)``: a tool that keeps
     maps built by Skyhook reads the schema here to rebuild a map written in another one, and
     keeps reading one in a schema from the second number on with ``--no-rebuild`` meanwhile."""
     from importlib import metadata
