@@ -367,7 +367,7 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.16.0 (graph schema 13) (reads graph schema 12 and later)
+skyhook 0.16.1 (graph schema 13) (reads graph schema 12 and later)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
@@ -538,7 +538,9 @@ skyhook graph stats
 Add `--json` for a harness. Every call edge carries a `resolution` grade
 (`scip`, `same_file`, `qualified`, `imported` and `same_package` are precise;
 `global`, `named` and `candidate` are heuristic and keep the `approximate` flag).
-`skyhook graph stats` breaks resolution down by stage.
+`skyhook graph stats` breaks resolution down by stage. A call outside every named
+function (in a test's callback, a property's initializer, a script's own code) has
+the caller `(top level)`: `callers` lists each such file once, after the named ones.
 
 #### Exact references from a SCIP index
 

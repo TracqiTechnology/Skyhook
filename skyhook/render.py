@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from .graphstore import TOP_LEVEL
+
 
 def render_map_markdown(data: Mapping[str, Any]) -> str:
     repo = data.get("repo", {})
@@ -347,7 +349,8 @@ def _render_call_graph(lines: list, route: Mapping[str, Any]) -> None:
     )
     lines.extend(["## Call Graph", "", note, ""])
     for cc in chains:
-        callers = ", ".join(f"`{c['name']}`" for c in cc.get("callers", [])) or "—"
+        callers = ", ".join(f"`{c['name']}`" + (f" in `{c['path']}`" if c["name"] == TOP_LEVEL and c.get("path") else "")
+                            for c in cc.get("callers", [])) or "—"
         callees = ", ".join(f"`{c['name']}`" for c in cc.get("callees", [])) or "—"
         lines.append(f"- `{cc['symbol']}` — called by: {callers}; calls: {callees}")
     if blast and blast.get("impactedFiles"):

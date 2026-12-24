@@ -547,6 +547,37 @@ class ShapeTests(ScopeCase):
         types = "abstract class Timed {\n    val at: String = \"\"\n    val zone: String = \"\"\n}\n\nclass EventDto(\n    val name: String,\n) : Timed()\n"
         self.assertEqual(self.verdict(self.GET, types, ("EventDtos", "    val zone: String = \"\"\n", "")), [("breaks", ["EventDto.zone is gone"])])
 
+    def test_a_field_moved_to_a_generic_base_keeps_the_response(self):
+        base = "open class Paged<T>(\n    val items: List<T>,\n)\n\n"
+        self.assertEqual(self.verdict(self.GET, base + "class EventDto(\n    val items: List<String>,\n)\n",
+                                      ("EventDtos", "class EventDto(\n    val items: List<String>,\n)", "class EventDto(rows: List<String>) : Paged<String>(rows)")),
+                         [("none", [])])
+
+    def test_a_generic_base_of_another_type_breaks_its_clients(self):
+        types = ("open class Listed<R>(\n    val items: List<R>,\n)\n\nopen class Paged<K, T>(rows: List<T>, val next: K) : Listed<T>(rows)\n\n"
+                 "class EventDto(rows: List<Int>) : Paged<String, Int>(rows, \"\")\n")
+        self.assertEqual(self.verdict(self.GET, types, ("EventDtos", "class EventDto(rows: List<Int>) : Paged<String, Int>", "class EventDto(rows: List<Boolean>) : Paged<String, Boolean>")),
+                         [("breaks", ["EventDto.items: Int is now Boolean"])])
+
+    def test_a_field_gone_from_a_base_that_shares_its_name_breaks_the_clients(self):
+        types = ("object Votes {\n    open class Base(\n        val yeas: Int,\n        val nays: Int,\n    )\n}\n\n"
+                 "object Notes {\n    open class Base(\n        val text: String,\n    )\n}\n\nclass EventDto : Votes.Base(1, 2)\n")
+        self.assertEqual(self.verdict(self.GET, types, ("EventDtos", "        val nays: Int,\n", "")), [("breaks", ["EventDto.nays is gone"])])
+
+    def test_a_request_field_a_generic_base_is_given_as_nullable_may_be_left_out(self):
+        handler = self.GET.replace("id: Long", "id: Long, @RequestBody change: EventChange")
+        base = "data class EventDto(\n    val at: String,\n)\n\nopen class Noted<T>(\n    val note: T,\n)\n\n"
+        own = ("EventDtos", "class EventChange(\n    val note: String?,\n)")
+        for given, expected in (("String?", ("none", [])), ("String", ("breaks", ["EventChange now needs note"]))):
+            with self.subTest(given=given):
+                self.assertEqual(self.verdict(handler, base + own[1] + "\n", (*own, f"class EventChange(text: {given}) : Noted<{given}>(text)")), [expected])
+
+    def test_a_java_field_of_a_generic_base_takes_the_type_it_is_given(self):
+        handler = "    @GetMapping(\"/{id}\")\n    public EventDto event(@PathVariable Long id) { return null; }\n"
+        types = "class Paged<T> {\n    public T first;\n}\n\nclass EventDto extends Paged<Integer> {\n    public String at;\n}\n"
+        self.assertEqual(self.verdict(handler, types, ("EventDtos", "Paged<Integer>", "Paged<Boolean>"), language="java"),
+                         [("breaks", ["EventDto.first: Integer is now Boolean"])])
+
     def test_a_field_that_is_now_left_out_breaks_its_clients(self):
         types = "data class EventDto(\n    val at: String,\n    val by: String,\n)\n"
         self.assertEqual(self.verdict(self.GET, types, ("EventDtos", "    val by: String,\n", "    @JsonIgnore\n    val by: String,\n")), [("breaks", ["EventDto.by is gone"])])

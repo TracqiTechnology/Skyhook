@@ -89,7 +89,8 @@ class Shape:
     path: str
     members: Dict[str, Member] = field(default_factory=dict)
     values: Optional[Dict[str, str]] = None  # an enum's: name -> how it is declared
-    parents: Tuple[str, ...] = ()
+    parents: Tuple[TypeRef, ...] = ()
+    parameters: Tuple[str, ...] = ()  # the `T` of `Page<T>`
     rules: frozenset = frozenset()
     package: str = ""
     within: str = ""  # the type it is declared in
@@ -253,6 +254,8 @@ class _Reader:
                       rules=frozenset(text for a, _, text in annotations if _RULES.match(a) or a.startswith("Json") or a in _NAMES))
         shape.closed = (any(a in ("JsonTypeInfo", "JsonSubTypes") for a, _, _ in annotations)
                         or any("sealed" in re.sub(r"@\S+", "", _text(m, source)).split() for m in _children(node, "modifiers")))
+        shape.parameters = tuple(_text(next(iter(_children(p, "identifier", "type_identifier"))), source)
+                                 for ps in _children(node, "type_parameters") for p in _children(ps, "type_parameter") if _children(p, "identifier", "type_identifier"))
         shape.parents = tuple(self._parents(_children(node, "delegation_specifiers", "superclass", "super_interfaces", "extends_interfaces")))
         body = [c for c in node.children if c.type.endswith("body")]
         entries = [e for b in body for e in _children(b, "enum_entry", "enum_constant")]
@@ -270,12 +273,12 @@ class _Reader:
             self.file.types.setdefault(name, []).append(shape)
         return name
 
-    def _parents(self, nodes: Sequence[Any]) -> Iterable[str]:
+    def _parents(self, nodes: Sequence[Any]) -> Iterable[TypeRef]:
         for node in nodes:
             if node.type in ("user_type", "generic_type", "type_identifier", "scoped_type_identifier"):
                 ref = parse_type(_text(node, self.source))
                 if ref is not None:
-                    yield ref.name
+                    yield ref
             elif node.type != "value_arguments":
                 yield from self._parents(node.children)
 
@@ -434,6 +437,16 @@ def _unwrapped(ref: Optional[TypeRef]) -> Optional[TypeRef]:
     return ref
 
 
+def _given(ref: Optional[TypeRef], given: Mapping[str, TypeRef]) -> Optional[TypeRef]:
+    """``ref`` with a base's type parameters as the type that extends it gives them: the ``List<T>`` of a ``Page<Int>``."""
+    if ref is None or not given:
+        return ref
+    if ref.name in given and not ref.args:
+        found = given[ref.name]
+        return replace(found, nullable=True) if ref.nullable else found
+    return replace(ref, args=tuple(_given(arg, given) or arg for arg in ref.args))
+
+
 def untyped(ref: Optional[TypeRef]) -> bool:
     """Whether a declared type says nothing of the fields it holds."""
     ref = _unwrapped(ref)
@@ -518,7 +531,7 @@ class Contracts:
             now = self._file(path).types
             for name in {*before.types, *now}:
                 if before.types.get(name) != now.get(name):
-                    out |= {(name, path)} if name in now else {(parent, "") for shape in before.types[name] for parent in shape.parents}
+                    out |= {(name, path)} if name in now else {(parent.name, "") for shape in before.types[name] for parent in shape.parents}
         return out
 
     def route(self, endpoint: Mapping[str, Any], handler_changed: bool) -> List[Finding]:
@@ -647,7 +660,7 @@ class Contracts:
     def kinds(self, shape: Shape, before: bool) -> Dict[str, Shape]:
         """The types that extend ``shape``."""
         return {kind.name: kind for file in self._files("kind", shape.name, before) for kinds in file.types.values() for kind in kinds
-                if shape.name in kind.parents and shape in self.declared(TypeRef(shape.name), file, before)}
+                for parent in kind.parents if parent.name == shape.name and shape in self.declared(parent, file, before)}
 
     def near(self, shape: Shape, before: bool) -> _File:
         return self._before[shape.path] if before and shape.path in self._before else self._file(shape.path)
@@ -656,10 +669,12 @@ class Contracts:
         """A type's members and those it inherits."""
         out = dict(shape.members)
         for parent in shape.parents if depth else ():
-            above = self.declared(TypeRef(parent), self.near(shape, before), before)
+            above = self.declared(parent, self.near(shape, before), before)
             if len(above) == 1 and above[0] is not shape:
+                given = dict(zip(above[0].parameters, parent.args))
                 for name, member in self.members(above[0], before, depth - 1).items():
-                    out.setdefault(name, member)
+                    type_ = _given(member.type, given)
+                    out.setdefault(name, replace(member, type=type_, optional=member.optional or bool(type_ and type_.nullable)))
         return out
 
 
