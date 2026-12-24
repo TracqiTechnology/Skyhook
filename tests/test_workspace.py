@@ -151,6 +151,167 @@ class GraphFreshnessTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_has_python(), "python grammar not installed")
+class OlderGraphTests(unittest.TestCase):
+    """`--no-rebuild`: a graph of an older schema this Skyhook reads is used as it was built."""
+
+    def _map(self, tmp: Path):
+        """A checkout and a map of it kept outside it, as a tool that keeps maps builds one."""
+        tree, out = tmp / "tree", tmp / "map"
+        _repo(tree, adopt=False)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["init", "--repo", str(tree), "--output-dir", str(out), "--provider", "static"]), 0)
+        return tree, out
+
+    def _age(self, db: Path, version: int, without: str = "") -> None:
+        """Make ``db`` look built by an older Skyhook: its schema, and ``symbols`` ``without`` a column added since."""
+        import sqlite3
+
+        conn = sqlite3.connect(str(db))
+        conn.execute("UPDATE meta SET value=? WHERE key='schemaVersion'", (str(version),))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('builtBy', 'an older Skyhook')")
+        if without:
+            conn.execute(f"ALTER TABLE symbols DROP COLUMN {without}")
+        conn.commit()
+        conn.close()
+
+    def _meta(self, db: Path) -> dict:
+        import sqlite3
+
+        conn = sqlite3.connect(str(db))
+        try:
+            return dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            conn.close()
+
+    def _run(self, *argv: str):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    @unittest.skipUnless(_has_python(), "tree-sitter-python not installed")
+    def test_queries_read_a_graph_of_an_older_schema_it_reads_as_it_is(self):
+        from skyhook.graphstore import SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as tmp, patch("skyhook.graphstore.READS_FROM", SCHEMA_VERSION - 1):
+            tree, out = self._map(Path(tmp))
+            db = out / "graph.db"
+            self._age(db, SCHEMA_VERSION - 1)
+            rc, printed, _ = self._run("graph", "query", "defs", "InvoiceService", "--repo", str(tree),
+                                       "--output-dir", str(out), "--json", "--no-rebuild")
+            self.assertEqual(rc, 0)
+            self.assertIn("invoice_service.py", printed)
+            rc, printed, _ = self._run("route", "--repo", str(tree), "--output-dir", str(out), "--format", "json",
+                                       "--task", "change the invoice total", "--no-rebuild")
+            self.assertEqual(rc, 0)
+            self.assertIn("invoice_service.py", printed)
+            meta = self._meta(db)
+            self.assertEqual((meta["schemaVersion"], meta.get("builtBy")), (str(SCHEMA_VERSION - 1), "an older Skyhook"))
+            # Without it, the graph is rebuilt in this Skyhook's schema, as before.
+            rc, _, _ = self._run("graph", "query", "defs", "InvoiceService", "--repo", str(tree), "--output-dir", str(out))
+            self.assertEqual(rc, 0)
+            meta = self._meta(db)
+            self.assertEqual((meta["schemaVersion"], meta.get("builtBy")), (str(SCHEMA_VERSION), None))
+
+    @unittest.skipUnless(_has_python(), "tree-sitter-python not installed")
+    def test_two_readers_bring_an_older_graph_up_to_date_at_once_and_neither_fails(self):
+        import sqlite3
+        import threading
+
+        from skyhook.graphstore import SCHEMA_VERSION, GraphStore
+
+        with tempfile.TemporaryDirectory() as tmp, patch("skyhook.graphstore.READS_FROM", SCHEMA_VERSION - 1):
+            _tree, out = self._map(Path(tmp))
+            db = out / "graph.db"
+            self._age(db, SCHEMA_VERSION - 1, without="receiver")
+            # One reader is adding what the graph lacks while the other opens it.
+            first = sqlite3.connect(str(db), isolation_level=None, check_same_thread=False)
+            first.execute("BEGIN IMMEDIATE")
+            first.execute("ALTER TABLE symbols ADD COLUMN receiver TEXT")
+            done = threading.Timer(0.5, lambda: first.execute("COMMIT"))
+            done.start()
+            try:
+                store = GraphStore(str(db), older=True)
+                columns = [row[1] for row in store.conn.execute("PRAGMA table_info(symbols)")]
+                store.close()
+            finally:
+                done.join()
+                first.close()
+            self.assertEqual(columns.count("receiver"), 1)
+            self.assertEqual(self._meta(db)["schemaVersion"], str(SCHEMA_VERSION - 1))
+
+    def test_impact_brings_a_copy_of_an_older_graph_up_to_date_with_what_changed_and_keeps_its_schema(self):
+        import shutil
+        import sqlite3
+
+        from skyhook.graphstore import SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as tmp, patch("skyhook.graphstore.READS_FROM", SCHEMA_VERSION - 1):
+            tree, out = self._map(Path(tmp))
+            self._age(out / "graph.db", SCHEMA_VERSION - 1, without="receiver")
+            copy = Path(tmp) / "copy"
+            copy.mkdir()
+            shutil.copy(out / "graph.db", copy / "graph.db")
+            (tree / "src" / "billing" / "invoice_service.py").write_text(
+                "class InvoiceService:\n    def total(self, amount):\n        return amount + 1\n", encoding="utf-8")
+            rc, printed, err = self._run("impact", "--repo", str(tree), "--output-dir", str(copy), "--json",
+                                         "--no-rebuild")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("total", {c["name"] for c in json.loads(printed)["changed"]})
+            meta = self._meta(copy / "graph.db")
+            self.assertEqual((meta["schemaVersion"], meta.get("builtBy")), (str(SCHEMA_VERSION - 1), "an older Skyhook"))
+            conn = sqlite3.connect(str(copy / "graph.db"))
+            try:  # the column it lacked is there now, for what the refresh wrote
+                self.assertIn("receiver", {row[1] for row in conn.execute("PRAGMA table_info(symbols)")})
+            finally:
+                conn.close()
+
+    @unittest.skipUnless(_has_python(), "tree-sitter-python not installed")
+    def test_route_keeps_an_older_graph_it_generates_the_missing_map_for(self):
+        import sqlite3
+
+        from skyhook.graphstore import SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as tmp, patch("skyhook.graphstore.READS_FROM", SCHEMA_VERSION - 1):
+            tree, out = self._map(Path(tmp))
+            db = out / "graph.db"
+            self._age(db, SCHEMA_VERSION - 1)
+            (out / "map.json").unlink()
+            conn = sqlite3.connect(str(db))
+            conn.execute("DELETE FROM meta WHERE key='staticMap'")  # built by `graph build`: no map kept with it
+            conn.commit()
+            conn.close()
+            rc, printed, _ = self._run("route", "--repo", str(tree), "--output-dir", str(out), "--format", "json",
+                                       "--task", "change the invoice total", "--no-rebuild")
+            self.assertEqual(rc, 0)
+            self.assertIn("invoice_service.py", printed)
+            meta = self._meta(db)
+            self.assertEqual((meta["schemaVersion"], meta.get("builtBy")), (str(SCHEMA_VERSION - 1), "an older Skyhook"))
+            self.assertIn("staticMap", meta)
+
+    def test_a_graph_of_a_schema_it_does_not_read_is_an_error_and_left_as_it_is(self):
+        from skyhook.graphstore import READS_FROM, SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tree, out = self._map(Path(tmp))
+            db = out / "graph.db"
+            self._age(db, READS_FROM - 1)
+            rc, _, err = self._run("graph", "query", "defs", "InvoiceService", "--repo", str(tree),
+                                   "--output-dir", str(out), "--no-rebuild")
+            self.assertEqual(rc, 2)
+            self.assertIn(f"graph schema {READS_FROM - 1}", err)
+            self.assertEqual(self._meta(db).get("builtBy"), "an older Skyhook")
+            self._age(db, SCHEMA_VERSION + 1)  # written by a newer Skyhook
+            rc, _, err = self._run("graph", "query", "defs", "InvoiceService", "--repo", str(tree),
+                                   "--output-dir", str(out), "--no-rebuild")
+            self.assertEqual(rc, 2)
+            self.assertIn(f"graph schema {SCHEMA_VERSION + 1}", err)
+            rc, _, err = self._run("graph", "query", "defs", "InvoiceService", "--repo", str(tree),
+                                   "--output-dir", str(Path(tmp) / "none"), "--no-rebuild")
+            self.assertEqual(rc, 2)  # no graph at all: nothing is built either
+            self.assertFalse((Path(tmp) / "none" / "graph.db").exists())
+
+
 class MapFallbackTests(unittest.TestCase):
     """A repo may keep map.json out of git. Route must still work from the graph."""
 

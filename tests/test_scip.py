@@ -438,6 +438,42 @@ class DuplicateDefinitionTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_has_python(), "python grammar not installed")
+class MovedIndexTests(unittest.TestCase):
+    """An index copied from another checkout of the same commit, whose indexer ran in a
+    package of that checkout: its root names the other checkout."""
+    F = "scip-python python shop 1.0.0 `a`/f()."
+    FILES = {
+        "web/a.py": "def f():\n    return 1\n",
+        "web/b.py": "def g():\n    return f()\n",
+        "a.py": "def f():\n    return 2\n",
+    }
+
+    def test_the_package_it_ran_in_is_found_from_the_end_of_its_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            documents = {"index.scip": [
+                _document("a.py", [_occurrence(self.F, 0, definition=True)]),
+                _document("b.py", [_occurrence(self.F, 1)]),
+            ]}
+            root = _repo_with_index(tmp, self.FILES, documents,
+                                    project_root="file:///maps/shop/1a2b3c4d5e6f/tree/web")
+            store = _resolved(root)
+            self.assertEqual(_edge(store, "f", "web/b.py"), ("scip", "web/a.py"))
+            store.close()
+
+    def test_an_end_that_names_no_more_files_than_the_index_place_does_not_win(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = dict(self.FILES, **{"b.py": "def g():\n    return f()\n"})
+            documents = {"index.scip": [
+                _document("a.py", [_occurrence(self.F, 0, definition=True)]),
+                _document("b.py", [_occurrence(self.F, 1)]),
+            ]}
+            root = _repo_with_index(tmp, files, documents, project_root="file:///maps/shop/tree/web")
+            store = _resolved(root)
+            self.assertEqual(_edge(store, "f", "b.py"), ("scip", "a.py"))
+            store.close()
+
+
+@unittest.skipUnless(_has_python(), "python grammar not installed")
 class BadIndexTests(unittest.TestCase):
     FILES = {
         "money.py": "def cents(value):\n    return int(value * 100)\n",

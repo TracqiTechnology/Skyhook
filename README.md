@@ -358,13 +358,24 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.13.0 (graph schema 12)
+skyhook 0.14.0 (graph schema 12) (reads graph schema 12 and later)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
 in another schema from a full scan when it reads it, so a tool that keeps maps
 (Skeleton Crew's server does) compares this number with its maps' and rebuilds
 them ahead of time.
+
+The second number is the oldest schema whose graphs this Skyhook still reads
+as they were built. With `--no-rebuild`, `route`, `impact` and `graph query`
+or `graph stats` use such a graph as it is: they bring it up to date with the
+files that changed and add the columns a newer schema has, but they keep its
+other rows and the schema it records, so it is still rebuilt later. A tool that
+keeps maps can go on serving a map in such a schema while it rebuilds it.
+With `--no-rebuild` and any other graph, or none, they build nothing: `route`
+works from the map alone and the others fail.
+A peer's map (`--peer`) in such a schema is read the same way, with or without
+the flag, and left on disk as it is.
 
 ### `skyhook init`
 
@@ -833,7 +844,7 @@ a literal route segment. When a call fits several routes, a literal route wins
 over a parameter one beside it, a route whose extra prefix holds a parameter the
 call never fills loses, and a route the call spells in full wins over one with
 an extra prefix; routes left tied (`/admin/x` and `/api/x` for a call to `/x`)
-are all listed. A peer with no map, or a map from another Skyhook version, is a note in
+are all listed. A peer with no map, or a map in a graph schema this Skyhook does not read, is a note in
 `wireNotes`, never an error. Without peers, the output has no `wire` keys.
 
 `route` takes the same `--peer` and `peers`, before there is a change to

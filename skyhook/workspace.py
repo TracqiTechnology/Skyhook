@@ -25,7 +25,8 @@ from typing import Any, Dict, Optional, Tuple
 
 from .artifacts import load_existing_map, output_dir as resolve_output_dir
 from .config import SkyhookConfig, load_config
-from .graphstore import SCHEMA_VERSION, GraphStore, build_graph, graph_db_meta, graph_db_version
+from .graphstore import (READS_FROM, SCHEMA_VERSION, GraphStore, build_graph, graph_db_meta, graph_db_version,
+                         reads_schema)
 from .resolve import resolve_calls
 from .scanner import scan_file, scan_repo, source_file_stats, source_hash, topics_key
 from .schema import validate_map
@@ -122,15 +123,22 @@ def exclude_output_dir(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> No
         cfg.scan.exclude.append(rel)
 
 
-def graph_is_current(db_path: Path, cfg: SkyhookConfig) -> bool:
+def graph_is_current(db_path: Path, cfg: SkyhookConfig, older: bool = False) -> bool:
     """Whether ``db_path`` holds a graph this Skyhook reads, its topics extracted
-    under ``cfg``'s ``wire.topics``: one a refresh can keep up to date."""
-    return (db_path.exists() and graph_db_version(db_path) == str(SCHEMA_VERSION)
+    under ``cfg``'s ``wire.topics``: one a refresh can keep up to date.
+    ``older`` counts one of an older schema it reads as it is."""
+    if not db_path.exists():
+        return False
+    version = graph_db_version(db_path)
+    return ((version == str(SCHEMA_VERSION) or (older and reads_schema(version)))
             and graph_db_meta(db_path, "topicsConfig") in (None, topics_key(cfg)))
 
 
-def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> Tuple[Path, bool]:
+def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path, no_rebuild: bool = False) -> Tuple[Path, bool]:
     """Return ``(graph.db path, whether its content changed)``.
+
+    ``no_rebuild`` (``--no-rebuild``) never builds one: a graph of an older schema this
+    Skyhook reads is refreshed as it is, and anything else raises ``ValueError``.
 
     A missing or outdated-schema database, or one whose topics were read under
     another ``wire.topics``, is built from a full scan. This is
@@ -139,8 +147,14 @@ def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path) -> Tuple[Pa
     existing database is brought up to date with :func:`refresh_graph`.
     """
     db_path = out_dir / "graph.db"
-    if graph_is_current(db_path, cfg):
-        return db_path, refresh_graph(repo_root, cfg, db_path)
+    if graph_is_current(db_path, cfg, older=no_rebuild):
+        return db_path, refresh_graph(repo_root, cfg, db_path, older=no_rebuild)
+    if no_rebuild:
+        version = graph_db_version(db_path) if db_path.exists() else None
+        found = ("there is none" if not db_path.exists() else f"it is in graph schema {version}"
+                 if not reads_schema(version) else "its topics were read under another wire.topics")
+        raise ValueError(f"--no-rebuild: {db_path} holds no graph this Skyhook reads as it is ({found}; "
+                         f"it reads graph schema {READS_FROM} to {SCHEMA_VERSION})")
     fresh = not out_dir.exists()
     out_dir.mkdir(parents=True, exist_ok=True)
     ensure_graph_gitignore(out_dir, ignore_all=fresh)
@@ -194,8 +208,9 @@ def seed_graph(repo_root: Path, out_dir: Path) -> bool:
     return True
 
 
-def refresh_graph(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> bool:
+def refresh_graph(repo_root: Path, cfg: SkyhookConfig, db_path: Path, older: bool = False) -> bool:
     """Bring an existing graph up to date with the files on disk. True if it changed.
+    ``older``: one of an older schema it reads keeps the rest of its rows and that schema.
 
     Files are compared by size and mtime, which parses nothing. A file that differs
     is hashed, and re-parsed only if its content changed; files that are gone are
@@ -234,7 +249,7 @@ def refresh_graph(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> bool:
         return False
 
     _exclude_side_files(root, db_path.parent)
-    store = GraphStore(str(db_path))
+    store = GraphStore(str(db_path), older=older)
     try:
         store.set_file_stats(seen, removed_paths=removed)
         if changed or removed or index_changed:
@@ -247,7 +262,7 @@ def refresh_graph(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> bool:
     return bool(changed or removed or index_changed)
 
 
-def generated_map(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> Dict[str, Any]:
+def generated_map(repo_root: Path, cfg: SkyhookConfig, db_path: Path, older: bool = False) -> Dict[str, Any]:
     """The static map kept in ``graph.db``, generating it once if the database
     predates it (built by ``skyhook graph build`` or an older Skyhook)."""
     reader = GraphStore(str(db_path), read_only=True)
@@ -258,7 +273,7 @@ def generated_map(repo_root: Path, cfg: SkyhookConfig, db_path: Path) -> Dict[st
     if cached is not None:
         return cached
     data = _static_map(scan_repo(Path(repo_root).resolve(), cfg))
-    store = GraphStore(str(db_path))
+    store = GraphStore(str(db_path), older=older)
     try:
         store.set_static_map(data)
     finally:
