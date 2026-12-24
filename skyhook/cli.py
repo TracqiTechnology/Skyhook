@@ -56,7 +56,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def _version() -> str:
-    """``skyhook 0.15.1 (graph schema 13) (reads graph schema 12 and later)``: a tool that keeps
+    """``skyhook 0.16.0 (graph schema 13) (reads graph schema 12 and later)``: a tool that keeps
     maps built by Skyhook reads the schema here to rebuild a map written in another one, and
     keeps reading one in a schema from the second number on with ``--no-rebuild`` meanwhile."""
     from importlib import metadata
@@ -135,7 +135,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="symbol name, file path, route path, topic:TOPIC, or search text "
                              "(for unmatched: text the topics must contain, optional)")
     gquery.add_argument("--peer", action="append", metavar="NAME=PATH",
-                        help="a sibling repository's map, for consumers/producers/unmatched (repeatable; config: peers)")
+                        help="a sibling repository's map, for consumers/producers/unmatched and --in (repeatable; config: peers)")
+    gquery.add_argument("--in", dest="sibling", default=None, metavar="NAME",
+                        help="ask the map of the sibling repository NAME (a --peer or the config's peers; a part of "
+                             "its name will do) instead of this one's")
     gquery.add_argument("--json", action="store_true", help="emit JSON")
     _add_no_rebuild(gquery)
     _add_no_refresh(gquery)
@@ -398,6 +401,8 @@ def cmd_graph(args: argparse.Namespace) -> int:
         store.close()
         return 0
 
+    if sub == "query" and args.sibling is not None:
+        return _query_sibling(args, cfg, repo_root)
     db_path = _ensure_graph(repo_root, cfg, out_dir, no_rebuild=getattr(args, "no_rebuild", False),
                             no_refresh=getattr(args, "no_refresh", False))
     store = GraphStore(str(db_path), read_only=True)
@@ -436,6 +441,26 @@ def cmd_graph(args: argparse.Namespace) -> int:
     finally:
         store.close()
     raise ValueError("skyhook graph requires a subcommand: build, query, or stats")
+
+
+def _query_sibling(args: argparse.Namespace, cfg, repo_root: Path) -> int:
+    """``graph query KIND ARG --in NAME``: the question asked of a peer's map, read as it is."""
+    from .wirelink import close_peers, named_peer
+
+    if args.kind in ("consumers", "producers", "unmatched"):
+        raise ValueError(f"graph query {args.kind} joins this repository to its peers; it takes no --in")
+    if args.arg is None:
+        raise ValueError(f"graph query {args.kind} needs a symbol, path or text")
+    peers = _open_peers(args, cfg, repo_root) or []
+    try:
+        peer = named_peer(peers, args.sibling)
+        result = _run_graph_query(peer.store, args)
+    finally:
+        close_peers(peers)
+    if not args.json:
+        print(f"in {peer.name}:")
+    _emit_graph(result, args)
+    return 0
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
@@ -628,7 +653,7 @@ def cmd_impact(args: argparse.Namespace) -> int:
     peers = _open_peers(args, cfg, repo_root)
     try:
         hunks = diff_hunks(root, args.base)
-        impact = diff_impact(store, hunks, root, peers=peers)
+        impact = diff_impact(store, hunks, root, peers=peers, base=args.base)
         impact["alsoChange"] = next_files(store, root, list(hunks), args.next) if args.next > 0 else []
     finally:
         store.close()

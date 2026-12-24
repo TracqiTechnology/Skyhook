@@ -65,7 +65,7 @@ def diff_hunks(repo_root: Path, base: str = "HEAD") -> Dict[str, List[int]]:
 
 
 def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[Path] = None,
-                peers: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
+                peers: Optional[Sequence[Any]] = None, base: Optional[str] = None) -> Dict[str, Any]:
     """Changed symbols, the other files' code that reaches them, and the tests.
 
     With ``root``, a changed constant or module attribute (``BLOCKING = ...``,
@@ -74,7 +74,9 @@ def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[P
 
     With ``peers`` (:func:`skyhook.wirelink.open_peers`), the result also has
     ``wire``: the other side of each changed HTTP route or call in the peers'
-    maps (see :mod:`skyhook.wirelink`)."""
+    maps (see :mod:`skyhook.wirelink`). With ``base`` too, the ref that ``hunks``
+    are from, ``wireScope`` says for each repository whether the change breaks
+    it, only adds to it or leaves the request and response as they were."""
     from .route import _CONTAINERS, _rrf, _subject
 
     changed: List[Dict[str, Any]] = []
@@ -99,7 +101,7 @@ def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[P
     if not changed:
         empty: Dict[str, Any] = {"changed": [], "callers": [], "tests": [], "naming": []}
         if peers is not None:
-            empty.update(_wire(store, peers, [], [], defined, hunks, root))
+            empty.update(_wire(store, peers, [], [], defined, hunks, root, base))
         return empty
     # A line between functions (a comment, a module attribute) lands on the
     # module or class. Every user of the module is not the change's reach: when
@@ -175,16 +177,16 @@ def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[P
         "naming": [test for test in naming if test in tests],  # listed tests that name what changed
     }
     if peers is not None:
-        result.update(_wire(store, peers, touched, surface, defined, hunks, root))
+        result.update(_wire(store, peers, touched, surface, defined, hunks, root, base))
     return result
 
 
 def _wire(store: Any, peers: Sequence[Any], changed: Sequence[Mapping[str, Any]], surface: Sequence[int],
-          defined: Sequence[str], hunks: Mapping[str, Sequence[int]], root: Optional[Path]) -> Dict[str, Any]:
+          defined: Sequence[str], hunks: Mapping[str, Sequence[int]], root: Optional[Path], base: Optional[str]) -> Dict[str, Any]:
     from .wirelink import wire
 
     try:
-        return wire(store, peers, changed, surface, defined, hunks, root)
+        return wire(store, peers, changed, surface, defined, hunks, root, base=base)
     except sqlite3.Error as exc:
         return {"wire": [], "wireNotes": [f"wire edges unavailable: {exc}"]}
 
@@ -363,19 +365,14 @@ def render_wire(impact: Mapping[str, Any]) -> str:
     lines: List[str] = []
     for entry in impact.get("wire") or ():
         local = entry["local"]
+        if entry.get("removed"):
+            lines.append(f"{wire_who(entry)} {entry['endpoint']}, which is gone from {local['path']}:")
+            lines.extend(_site_lines(entry))
+            continue
         via = f" (via {', '.join(local['via'][:3])})" if local.get("via") else ""
         more = f" and {entry['localMore']} more here" if entry.get("localMore") else ""
         lines.append(f"{wire_who(entry)} {entry['endpoint']}, {local['name']} {local['path']}:{local['line']}{more}{via}:")
-        for site in entry["sites"]:
-            mark = " ~" if site.get("approximate") else ""
-            types = site.get("types") or []
-            shown = ", ".join(f"{t['name']} {t['path']}:{t['line']}" if t.get("path") else t["name"] for t in types[:3])
-            lines.append(f"  - {site['peer']}:{site['path']}:{site['line']} {site['name']} {site['endpoint']}{mark}"
-                         + (f" [{shown}]" if shown else ""))
-            for test in site.get("tests") or ():
-                lines.append(f"      test {site['peer']}:{test}")
-        if entry.get("moreSites"):
-            lines.append(f"  - and {entry['moreSites']} more")
+        lines.extend(_site_lines(entry))
     wide = impact.get("wireWide")
     if wide:
         reach = ", ".join(f"{p['peer']} ({p['calls']} calls in {p['files']} files)" for p in wide["peers"]) or "no peer calls them"
@@ -386,7 +383,36 @@ def render_wire(impact: Mapping[str, Any]) -> str:
         lines.append(f"(wire: {note})")
     if lines and (impact.get("wire") or wide):
         lines.insert(0, "Other side of the wire (confirm against the serializer's real output):")
-    return "\n".join(lines)
+    return "\n".join(scope_lines(impact) + lines)
+
+
+#: What a verdict (:mod:`skyhook.contracts`) says of the repository on the other side.
+VERDICTS = {"breaks": "can break it", "check": "check it", "adds": "only adds to it", "none": "what it sends and reads keeps its shape"}
+
+
+def scope_lines(impact: Mapping[str, Any]) -> List[str]:
+    """What the change does to each repository that calls what it reaches."""
+    rows = impact.get("wireScope") or ()
+    lines = ["Other repositories this change reaches:"] if rows else []
+    for row in rows:
+        why = "; ".join(row["why"]) + (f"; and {row['moreWhy']} more" if row.get("moreWhy") else "")
+        lines.append(f"  - {row['peer']}: {VERDICTS[row['verdict']]}" + (f". {why}" if why else ""))
+    return lines
+
+
+def _site_lines(entry: Mapping[str, Any]) -> List[str]:
+    lines = []
+    for site in entry["sites"]:
+        mark = " ~" if site.get("approximate") else ""
+        types = site.get("types") or []
+        shown = ", ".join(f"{t['name']} {t['path']}:{t['line']}" if t.get("path") else t["name"] for t in types[:3])
+        lines.append(f"  - {site['peer']}:{site['path']}:{site['line']} {site['name']} {site['endpoint']}{mark}"
+                     + (f" [{shown}]" if shown else ""))
+        for test in site.get("tests") or ():
+            lines.append(f"      test {site['peer']}:{test}")
+    if entry.get("moreSites"):
+        lines.append(f"  - and {entry['moreSites']} more")
+    return lines
 
 
 _NEXT_SHOWN = 20

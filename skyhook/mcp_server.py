@@ -625,7 +625,8 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
         """What your uncommitted change reaches: the functions it touches, code in
         other files that calls them, the tests that exercise them, and the files
         that usually change with the ones you changed (alsoChange). With peers in
-        the config, also the other side of each changed HTTP route or call (wire)."""
+        the config, also the other side of each changed HTTP route or call (wire),
+        first whether the change can break each repository there."""
         if repo_root is None:
             return _dumps({"error": "impact needs the repository root; start the server with --repo."})
         from .config import load_config
@@ -638,7 +639,7 @@ def build_server(store, map_data=None, repo_root=None, tools: str = "core"):
         peers = open_peers(specs, base=root) if specs else None
         try:
             hunks = diff_hunks(root)
-            result = diff_impact(store, hunks, root, peers=peers)
+            result = diff_impact(store, hunks, root, peers=peers, base="HEAD")
         finally:
             close_peers(peers or ())
         out = {

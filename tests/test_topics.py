@@ -673,6 +673,20 @@ class TopicWireTests(unittest.TestCase):
         self.assertEqual(entry["local"]["via"], ["VehicleJson"])
         self.assertEqual([s["name"] for s in entry["sites"]], ["provideVehicleEventService"])
 
+    def test_what_a_changed_message_does_to_its_subscribers(self):
+        def scope():
+            return [(r["peer"], r["verdict"], r["why"]) for r in self._impact(self.server, self.android)["wireScope"]]
+
+        rel = "src/main/kotlin/demo/vehicle/VehicleJson.kt"
+        self._edit(self.server, rel, "    val nickname: String?,\n", "    val nickname: String?,\n    val colour: String?,\n")
+        self.assertEqual(scope(), [("android", "adds", ["VehicleJson gains colour"])])
+        self._edit(self.server, rel, "    val nickname: String?,\n", "    val nickname: Int?,\n")
+        self.assertEqual(scope(), [("android", "breaks", ["VehicleJson.nickname: String? is now Int?", "VehicleJson gains colour"])])
+        _git(self.server, "checkout", "--", ".")
+        self._edit(self.server, "src/main/kotlin/demo/vehicle/VehicleMapper.kt",
+                   "VehicleJson(uuid, userUid, nickname)", "VehicleJson(uuid, userUid, nickname?.trim())")
+        self.assertEqual(scope(), [("android", "check", ["toJson changed, which builds the message"])])
+
     def test_a_changed_payload_type_is_found_among_many_mappers_of_the_same_name(self):
         # A second toJson() in the package makes the call ambiguous by name;
         # the parameter's type says which one onPostInsert calls.
