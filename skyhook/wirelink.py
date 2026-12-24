@@ -118,9 +118,9 @@ def peer_db(path: Path) -> Optional[Path]:
 
 
 def open_peers(specs: Mapping[str, str], base: Optional[Path] = None) -> List[Peer]:
-    """Open each ``name -> path`` peer read-only. A missing or old map becomes a
-    note, never an error."""
-    from .graphstore import SCHEMA_VERSION, GraphStore, graph_db_version
+    """Open each ``name -> path`` peer read-only, one of an older schema this Skyhook
+    reads as built (left as it is). A missing or other map becomes a note, never an error."""
+    from .graphstore import READS_FROM, SCHEMA_VERSION, GraphStore, graph_db_version, reads_schema
 
     peers: List[Peer] = []
     for name, raw in specs.items():
@@ -136,12 +136,14 @@ def open_peers(specs: Mapping[str, str], base: Optional[Path] = None) -> List[Pe
         except sqlite3.Error as exc:  # not a database, or locked
             peers.append(Peer(name, note=f"{name}: could not open its map ({exc.__class__.__name__})"))
             continue
-        if version != str(SCHEMA_VERSION):
+        if version != str(SCHEMA_VERSION) and not reads_schema(version):
+            reads = str(SCHEMA_VERSION) if READS_FROM == SCHEMA_VERSION else f"{READS_FROM} to {SCHEMA_VERSION}"
             peers.append(Peer(name, note=f"{name}: its map is from another Skyhook (graph schema {version}, "
-                                         f"this one reads {SCHEMA_VERSION}); rebuild it"))
+                                         f"this one reads {reads}); rebuild it"))
             continue
         try:
-            peers.append(Peer(name, store=GraphStore(str(db), read_only=True)))
+            peers.append(Peer(name, store=GraphStore(str(db), read_only=True) if version == str(SCHEMA_VERSION)
+                              else GraphStore.read_as_built(str(db))))
         except Exception as exc:  # a locked or corrupt file
             peers.append(Peer(name, note=f"{name}: could not open its map ({exc.__class__.__name__})"))
     return peers

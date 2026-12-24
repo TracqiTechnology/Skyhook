@@ -58,18 +58,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def _version() -> str:
-    """``skyhook 0.4.0 (graph schema 6)``: a tool that keeps maps built by
-    Skyhook reads the schema here to rebuild a map written in another one."""
+    """``skyhook 0.14.0 (graph schema 12) (reads graph schema 12 and later)``: a tool that keeps
+    maps built by Skyhook reads the schema here to rebuild a map written in another one, and
+    keeps reading one in a schema from the second number on with ``--no-rebuild`` meanwhile."""
     from importlib import metadata
 
     from . import __version__
-    from .graphstore import SCHEMA_VERSION
+    from .graphstore import READS_FROM, SCHEMA_VERSION
 
     try:
         version = metadata.version("skyhook-graph")
     except metadata.PackageNotFoundError:
         version = __version__
-    return f"skyhook {version} (graph schema {SCHEMA_VERSION})"
+    return f"skyhook {version} (graph schema {SCHEMA_VERSION}) (reads graph schema {READS_FROM} and later)"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -90,6 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     route = sub.add_parser("route", help="create a task-specific route pack from an existing Skyhook map")
     add_common_args(route, provider=False)
+    _add_no_rebuild(route)
     route.add_argument("--task", default=None, help="task or issue text to route")
     route.add_argument("--task-file", default=None, help="file containing task or issue text")
     route.add_argument("--profile", default=DEFAULT_PROFILE, help="route profile: " + ", ".join(profile_names()))
@@ -124,12 +126,14 @@ def build_parser() -> argparse.ArgumentParser:
     gquery.add_argument("--peer", action="append", metavar="NAME=PATH",
                         help="a sibling repository's map, for consumers/producers/unmatched (repeatable; config: peers)")
     gquery.add_argument("--json", action="store_true", help="emit JSON")
+    _add_no_rebuild(gquery)
     gquery.add_argument("--depth", type=int, default=3, help="blast-radius depth")
     gquery.add_argument("--strict", action="store_true", help="resolved-only (no candidate matches)")
 
     gstats = gsub.add_parser("stats", help="graph coverage stats")
     add_common_args(gstats, provider=False)
     gstats.add_argument("--json", action="store_true", help="emit JSON")
+    _add_no_rebuild(gstats)
 
     mcp = sub.add_parser("mcp", help="run the read-only MCP server over the graph")
     add_common_args(mcp, provider=False, repo_default=None)
@@ -142,6 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     impact = sub.add_parser("impact", help="what your uncommitted change reaches: callers in other files and tests")
     add_common_args(impact, provider=False)
     impact.add_argument("--base", default="HEAD", help="compare the working tree against this ref (default HEAD)")
+    _add_no_rebuild(impact)
     impact.add_argument("--json", action="store_true", help="emit JSON")
     impact.add_argument("--next", type=int, default=NEXT_FILES, metavar="N",
                         help=f"list up to N files that usually change with the changed ones (default {NEXT_FILES}, 0 to skip)")
@@ -325,13 +330,19 @@ def _ensure_graph_gitignore(out_dir: Path, ignore_all: bool = False) -> None:
     ensure_graph_gitignore(out_dir, ignore_all=ignore_all)
 
 
-def _ensure_graph(repo_root: Path, cfg, out_dir: Path) -> Path:
+def _ensure_graph(repo_root: Path, cfg, out_dir: Path, no_rebuild: bool = False) -> Path:
     """Return a queryable, up-to-date graph.db: built if absent, refreshed if files
     changed. Used by ``route``/``mcp``/``graph query``/``graph stats`` so they work
     in a fresh worktree and keep following it. See :mod:`skyhook.workspace`."""
     from .workspace import ensure_graph
 
-    return ensure_graph(repo_root, cfg, out_dir)[0]
+    return ensure_graph(repo_root, cfg, out_dir, no_rebuild=no_rebuild)[0]
+
+
+def _add_no_rebuild(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--no-rebuild", action="store_true",
+                        help="never build the graph from a full scan: use one of an older schema this Skyhook reads "
+                             "as it was built (see --version), and fail when there is none")
 
 
 def _ensure_served_graph(repo_root: Path, cfg, out_dir: Path) -> Path:
@@ -365,7 +376,7 @@ def cmd_graph(args: argparse.Namespace) -> int:
         store.close()
         return 0
 
-    db_path = _ensure_graph(repo_root, cfg, out_dir)
+    db_path = _ensure_graph(repo_root, cfg, out_dir, no_rebuild=getattr(args, "no_rebuild", False))
     store = GraphStore(str(db_path), read_only=True)
     try:
         if sub == "stats":
@@ -587,7 +598,7 @@ def cmd_impact(args: argparse.Namespace) -> int:
 
     repo_root, cfg, out_dir = load_runtime(args)
     root = _git_toplevel(repo_root) or repo_root
-    db_path = _ensure_graph(root, cfg, out_dir)
+    db_path = _ensure_graph(root, cfg, out_dir, no_rebuild=args.no_rebuild)
     store = GraphStore(str(db_path), read_only=True)
     peers = _open_peers(args, cfg, repo_root)
     try:
@@ -819,7 +830,7 @@ def cmd_route(args: argparse.Namespace) -> int:
     # route ranks edit targets over the graph.
     db_path = None
     try:
-        db_path = _ensure_graph(repo_root, cfg, out_dir)
+        db_path = _ensure_graph(repo_root, cfg, out_dir, no_rebuild=args.no_rebuild)
     except Exception as exc:
         print(f"skyhook route: graph unavailable ({exc}); using the map only", file=sys.stderr)
     from .workspace import generated_map, load_map
@@ -827,7 +838,7 @@ def cmd_route(args: argparse.Namespace) -> int:
     data = load_map(repo_root, out_dir)
     if data is None and db_path is not None:
         # The repo keeps map.json out of git: use the map generated with the graph.
-        data = generated_map(repo_root, cfg, db_path)
+        data = generated_map(repo_root, cfg, db_path, older=args.no_rebuild)
     if data is None:
         raise ModelError(f"missing map artifact: {out_dir / 'map.json'}. Run `skyhook init` first.")
     errors = validate_map(data)

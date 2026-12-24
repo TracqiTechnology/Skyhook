@@ -426,9 +426,12 @@ def _prefix(root: Path, index_rel: str, project_root: str, doc_paths: Sequence[s
     Documents are relative to ``metadata.project_root``: the indexer's working
     directory, usually the package it ran in, which is also where it wrote the
     index. Built on another machine (CI), the root names that machine's path, so
-    the prefix that makes the most documents files Skyhook knows wins.
+    the prefix that makes the most documents files Skyhook knows wins. So may the
+    end of that root (``web`` of ``/ci/build/web``): an index copied from another
+    checkout of the commit, made in a package of it, names that checkout.
     """
     candidates: List[str] = []
+    ends: List[str] = []
     real_root = os.path.realpath(root)
     if project_root:
         parsed = urlparse(project_root)
@@ -437,8 +440,13 @@ def _prefix(root: Path, index_rel: str, project_root: str, doc_paths: Sequence[s
             real = os.path.realpath(local)
             if real == real_root or real.startswith(real_root + os.sep):
                 candidates.append(os.path.relpath(real, real_root))
+            else:
+                parts = [part for part in local.split("/") if part]
+                ends = ["/".join(parts[-n:]) for n in range(1, len(parts))]
     candidates.append(os.path.dirname(str(index_rel)))
     candidates.append("")
+    # After those, so that an end wins only by naming more files.
+    candidates.extend(ends)
     best, best_hits = "", -1
     for candidate in candidates:
         prefix = "" if candidate in ("", ".") else candidate.rstrip("/") + "/"

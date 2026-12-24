@@ -24,8 +24,20 @@ class CliTests(unittest.TestCase):
             main(["--version"])
         self.assertEqual(exit_.exception.code, 0)
         line = out.getvalue().strip()
-        self.assertRegex(line, r"^skyhook \S+ \(graph schema \d+\)$")
-        self.assertEqual(int(re.search(r"graph schema (\d+)", line).group(1)), SCHEMA_VERSION)
+        self.assertRegex(line, r"^skyhook \S+ \(graph schema \d+\) \(reads graph schema \d+ and later\)$")
+        self.assertEqual(int(re.search(r"\(graph schema (\d+)\)", line).group(1)), SCHEMA_VERSION)
+
+    def test_version_names_the_oldest_schema_it_reads_as_built(self):
+        import re
+
+        from skyhook.graphstore import READS_FROM, SCHEMA_VERSION
+
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            main(["--version"])
+        reads = int(re.search(r"\(reads graph schema (\d+) and later\)", out.getvalue()).group(1))
+        self.assertEqual(reads, READS_FROM)
+        self.assertLessEqual(reads, SCHEMA_VERSION)
 
     def test_generated_area_outputs_are_reconciled_safely(self):
         with tempfile.TemporaryDirectory() as tmp:

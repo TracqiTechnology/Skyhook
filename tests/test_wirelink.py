@@ -413,6 +413,44 @@ class WireImpactTests(unittest.TestCase):
             f"web: its map is from another Skyhook (graph schema 5, this one reads {SCHEMA_VERSION}); rebuild it"])
         self.assertEqual(SCHEMA_VERSION, 12)  # endpoints arrived with 6; 7 scoped the name-only rungs; 8 topics; 9 receiver types; 10 private; 11 functions as values; 12 links and fields
 
+    def test_a_peer_map_of_an_older_schema_this_skyhook_reads_is_read_as_built_and_left_as_it_is(self):
+        import sqlite3
+        from unittest.mock import patch
+
+        from skyhook.graphstore import SCHEMA_VERSION, graph_db_version
+        from skyhook.wirelink import close_peers, open_peers
+
+        self._edit(self.server, "src/main/kotlin/demo/api/BillDtos.kt", "val party: String?,", "val party: String? = null,")
+        current = self._impact(self.server, "--peer", f"web={self._peer_copy('current-map')}")
+        self.assertTrue(current["wire"])
+        older = self._peer_copy("older-map")
+        conn = sqlite3.connect(str(older / "graph.db"))
+        conn.execute("UPDATE meta SET value=? WHERE key='schemaVersion'", (str(SCHEMA_VERSION - 1),))
+        conn.commit()
+        conn.close()
+        with patch("skyhook.graphstore.READS_FROM", SCHEMA_VERSION - 1):
+            impact = self._impact(self.server, "--peer", f"web={older}")
+            self.assertEqual((impact["wire"], impact["wireNotes"]), (current["wire"], current["wireNotes"]))
+            # A column it lacks (one its schema had not added) reads as empty, not an error.
+            conn = sqlite3.connect(str(older / "graph.db"))
+            conn.execute("ALTER TABLE endpoints DROP COLUMN types")
+            conn.commit()
+            conn.close()
+            [peer] = open_peers({"web": str(older)})
+            try:
+                self.assertIsNone(peer.note)
+                called = peer.store.endpoints("called")
+            finally:
+                close_peers([peer])
+            self.assertTrue(called)
+            self.assertEqual([e["types"] for e in called], [[] for _ in called])
+        conn = sqlite3.connect(str(older / "graph.db"))
+        try:
+            self.assertNotIn("types", {row[1] for row in conn.execute("PRAGMA table_info(endpoints)")})
+        finally:
+            conn.close()
+        self.assertEqual(graph_db_version(older / "graph.db"), str(SCHEMA_VERSION - 1))
+
     def test_serializer_words_in_tests_and_docs_change_no_route(self):
         _write(self.server, {
             "README.md": "Responses go through ObjectMapper with PropertyNamingStrategy.\n",

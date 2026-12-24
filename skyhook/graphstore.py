@@ -26,6 +26,15 @@ from .resolve import STAGES, grade_rank, weakest
 # existing graph.db only re-parses files whose content changed, so without a
 # bump old worktrees would keep the old edges.
 SCHEMA_VERSION = 12
+# The oldest schema whose graphs this Skyhook reads as they were built (`--no-rebuild`): every schema
+# since added only nullable columns, tables and indexes its queries do without. A bump that changes or
+# drops what an older graph has, or adds a column that cannot be null, moves this up to the new schema.
+READS_FROM = 12
+
+
+def reads_schema(version: Optional[str]) -> bool:
+    """Whether a graph recorded as built in schema ``version`` is one this Skyhook reads as it is."""
+    return version is not None and version.isdigit() and READS_FROM <= int(version) <= SCHEMA_VERSION
 
 # Structural kinds a type reference can bind to.
 TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "module", "type", "record")
@@ -204,7 +213,9 @@ def _derive_package(path: str, language: Optional[str]) -> Optional[str]:
 class GraphStore:
     """Owns a connection to a graph database (file or ``:memory:``)."""
 
-    def __init__(self, db_path: str = ":memory:", read_only: bool = False):
+    def __init__(self, db_path: str = ":memory:", read_only: bool = False, older: bool = False):
+        """``older``: a graph of an older schema this Skyhook reads keeps its rows and the schema it
+        records, its tables given what this schema added, instead of being emptied for a rebuild."""
         self.db_path = db_path
         self.read_only = read_only
         if read_only and db_path != ":memory:":
@@ -220,11 +231,35 @@ class GraphStore:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
         if not read_only:
-            self._invalidate_on_schema_mismatch()
+            self._invalidate_on_schema_mismatch(older)
             self.conn.executescript(_SCHEMA)
             self.conn.commit()
 
-    def _invalidate_on_schema_mismatch(self) -> None:
+    @classmethod
+    def read_as_built(cls, db_path: str) -> "GraphStore":
+        """A graph of an older schema this Skyhook reads (:func:`reads_schema`), left as it is
+        on disk: read into memory and given what this schema added there, as a read-only
+        open cannot give it."""
+        store = cls.__new__(cls)
+        store.db_path = db_path
+        store.read_only = True
+        source = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+        store.conn = sqlite3.connect(":memory:")
+        try:
+            source.backup(store.conn)
+        except BaseException:
+            store.conn.close()
+            raise
+        finally:
+            source.close()
+        store.conn.row_factory = sqlite3.Row
+        store.conn.execute("PRAGMA foreign_keys=ON")
+        store._add_columns()
+        store.conn.executescript(_SCHEMA)
+        store.conn.commit()
+        return store
+
+    def _invalidate_on_schema_mismatch(self, older: bool = False) -> None:
         """Drop everything when the on-disk schema version differs.
 
         ``CREATE TABLE IF NOT EXISTS`` cannot alter existing tables, so a db
@@ -242,11 +277,35 @@ class GraphStore:
             return  # fresh db: no meta table yet
         if row is not None and row["value"] == str(SCHEMA_VERSION):
             return
+        if older and row is not None and reads_schema(row["value"]):
+            self._add_columns()
+            return
         self.conn.execute("PRAGMA foreign_keys=OFF")
         for table in _TABLES:
             self.conn.execute(f"DROP TABLE IF EXISTS {table}")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.commit()
+
+    def _add_columns(self) -> None:
+        """Give an older graph's tables the columns this schema added since (each one nullable);
+        the tables and indexes it lacks are made with the rest of the schema. What it lacks is
+        read under the write lock: another reader may be adding the same columns."""
+        wanted = sqlite3.connect(":memory:")
+        try:
+            wanted.executescript(_SCHEMA)
+            self.conn.commit()
+            self.conn.execute("BEGIN IMMEDIATE")
+            for (table,) in wanted.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                have = {row[1] for row in self.conn.execute(f'PRAGMA table_info("{table}")')}
+                if not have:
+                    continue
+                for _cid, column, kind, _notnull, default, _pk in wanted.execute(f'PRAGMA table_info("{table}")'):
+                    if column not in have:
+                        self.conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {kind}'
+                                          + ("" if default is None else f" DEFAULT {default}"))
+            self.conn.commit()
+        finally:
+            wanted.close()
 
     # ------------------------------------------------------------------ build
 
