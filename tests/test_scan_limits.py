@@ -60,8 +60,9 @@ def _mixed_repo(root: Path) -> None:
     _init(root)
     for n in range(24):
         body = "".join(f"    def step_{k}(self, value):\n        return helper_{n}(value) + {k}\n" for k in range(n * 3))
+        body = body or "    pass\n"
         _write(root, f"app/mod_{n:02d}.py",
-               f"from app.util import helper_{n}\n\nclass Service{n}:\n    \"\"\"Billing service {n}.\"\"\"\n{body or '    pass\n'}")
+               f"from app.util import helper_{n}\n\nclass Service{n}:\n    \"\"\"Billing service {n}.\"\"\"\n{body}")
     _write(root, "app/util.py", "".join(f"def helper_{n}(value):\n    return value * {n}\n\n" for n in range(24)))
     for n in range(6):
         _write(root, f"tests/test_mod_{n}.py", f"from app.mod_{n:02d} import Service{n}\n\ndef test_it():\n    assert Service{n}\n")
