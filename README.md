@@ -367,7 +367,7 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.15.1 (graph schema 13) (reads graph schema 12 and later)
+skyhook 0.16.0 (graph schema 13) (reads graph schema 12 and later)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
@@ -531,6 +531,7 @@ skyhook graph query consumers BillDetailDto --peer web=../web   # clients that c
 skyhook graph query producers /bills/prioritized --peer api=../api  # the route that answers
 skyhook graph query consumers topic:{uid}/vehicle/upsert --peer android=../android  # its subscribers
 skyhook graph query unmatched --peer android=../android   # topics with no other side
+skyhook graph query callers fetchBill --in web           # ask a sibling repository's map (--peer or config)
 skyhook graph stats
 ```
 
@@ -851,9 +852,11 @@ name, segment lists such as `listOf("admiral", "plans", id)`, in TypeScript,
 JavaScript, Kotlin, Swift and Java). Security matchers, navigation and string
 tests are not calls. `impact` opens each peer's map read-only and joins them by path:
 
-- A changed handler, or a changed type its response holds (up to three levels
-  down), lists the peer's calls to that route, with the schema each parses with
-  and the peer's tests that reach the call.
+- A changed handler, or a changed type its response or its request holds (up to
+  three levels down), lists the peer's calls to that route, with the schema each
+  parses with and the peer's tests that reach the call. So does a route that is
+  gone since the base (`removed`). At most six calls are listed for a route, the
+  first of every repository before the second of any, and `moreSites` counts the rest.
 - A changed calling function, or a changed schema it parses with (and the
   schemas in its file built from it), lists the route that answers, with its
   response type and the types that type holds.
@@ -866,6 +869,34 @@ tests are not calls. `impact` opens each peer's map read-only and joins them by 
   class's private mapper, a mapper built for an HTTP client the app calls, and
   XML, CSV or YAML mappers never are.
 
+`impact` says first what the change does to each repository that calls a route it
+reaches (`wireScope` in the JSON, `verdict` and `why` on each route):
+
+```
+Other repositories this change reaches:
+  - web: can break it. BillDto.stage is gone; BillDto gains status
+  - ios: only adds to it. NoteDto gains author
+  - android: what it sends and reads keeps its shape
+```
+
+It compares each changed file with the base's, and what every reached route takes
+and returns, down through the types it names:
+
+| Verdict | The change |
+|---|---|
+| `breaks` | a route, a field, a parameter or a request's enum value is gone; one has another type; a response's field can now be null; a response's enum has a new value, or a sealed response a new kind; a request needs something new, or no longer takes null |
+| `check` | the declarations do not say: a changed handler whose response names no type (`Map<String, Any>`, no declared type), a changed validation or JSON annotation, default or serializer, a kind of an open type, one of several types of the same name, a Phoenix action |
+| `adds` | only new response fields, optional parameters or request fields, or routes |
+| `none` | the same request and response: the handler's body changed |
+
+A field's name is the one on the wire (`@JsonProperty`, `@SerializedName`, `@SerialName`),
+and `Int` and `Long` are alike. Only Kotlin and Java declare a route's types, and a
+`String` does not declare what it accepts: a new sort order is `none`, and a `String`
+parameter that becomes a `UUID` is a `check`. `breaks`
+says what a client could trip over, not that it reads the field: the sites below say
+where to look. The verdict is about what this repository serves or publishes, so a
+changed call has none, and neither has a query or a `route`, which compare nothing.
+
 Paths match from the end, segment by segment, so a client's own prefix
 (`/api` added by its HTTP helper, `/api/billfold` behind a proxy) does not
 stop a match; such a match, or one through a route parameter, is marked
@@ -874,7 +905,9 @@ a literal route segment. When a call fits several routes, a literal route wins
 over a parameter one beside it, a route whose extra prefix holds a parameter the
 call never fills loses, and a route the call spells in full wins over one with
 an extra prefix; routes left tied (`/admin/x` and `/api/x` for a call to `/x`)
-are all listed. A peer with no map, or a map in a graph schema this Skyhook does not read, is a note in
+are all listed. A call of one segment (`/bills`), or one that two routes answer
+(`/bills` and `/api/bills`), is read as the other calls in its file are, or in its
+repository: with the prefix they need, as it is spelled, or both when they do both. A peer with no map, or a map in a graph schema this Skyhook does not read, is a note in
 `wireNotes`, never an error. Without peers, the output has no `wire` keys.
 
 `route` takes the same `--peer` and `peers`, before there is a change to

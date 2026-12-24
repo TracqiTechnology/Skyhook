@@ -14,7 +14,9 @@ does not stop a match. A match through a ``{param}`` or across a prefix is
 marked ``approximate``. A route parameter accepts a literal segment, but a
 client's interpolated segment never matches a literal route segment, and a
 literal route beats a parameter one (``/bills/prioritized`` over
-``/bills/{id}``).
+``/bills/{id}``). Where a call could be a route it spells in full or one behind a
+prefix (``/bills`` of a backend that serves ``/bills`` and ``/api/bills``), the
+client's other calls say which (:class:`_Calls`).
 
 Topics a repository publishes meet the topics another subscribes to
 (:func:`topic_match`): segment by segment, case-sensitive, ``+`` one segment and
@@ -28,16 +30,20 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .contracts import EFFECTS, Contracts, Finding, verdict
 from .endpoints import PARAM, TOPIC_ROLES
 
 _ENDPOINT_LIMIT = 8  # changed endpoints listed
 _SITE_LIMIT = 6  # other-side sites per endpoint
 _TEST_LIMIT = 3  # other-side tests per site
+_WHY_LIMIT = 6  # reasons per verdict
 _TYPE_DEPTH = 3  # response type -> the types it holds
+_RARE_PREFIX = 10  # a client's prefix is one that at least a tenth as many calls need as its commonest
 # Lines that change how every response is serialized, not one type's shape.
 # The JSON library itself, not a library that uses it (`jjwt-jackson`).
 _SERIALIZER_DEPENDENCY = re.compile(
@@ -156,6 +162,19 @@ def close_peers(peers: Iterable[Peer]) -> None:
                 peer.store.close()
             except Exception:
                 pass
+
+
+def named_peer(peers: Sequence[Peer], name: str) -> Peer:
+    """The open peer called ``name``, or the only one whose name holds it (``web`` for
+    ``billing-web``), in any case. ``ValueError`` when there is none, or several."""
+    wanted = name.strip().lower()
+    found = [p for p in peers if p.name.lower() == wanted] or [p for p in peers if wanted and wanted in p.name.lower()]
+    if len(found) != 1:
+        known = ", ".join(p.name for p in peers) or "none: pass --peer NAME=PATH or set peers in the config"
+        raise ValueError(f"{name!r} is {'more than one' if found else 'not one'} of the sibling repositories ({known})")
+    if found[0].store is None:
+        raise ValueError(found[0].note or f"{found[0].name}: no map")
+    return found[0]
 
 
 def parse_peer_args(values: Optional[Sequence[str]]) -> Dict[str, str]:
@@ -307,6 +326,133 @@ def _wins_for(called: Mapping[str, Any], served_all: Sequence[Mapping[str, Any]]
     return any(other is served for other, _ in best_matches(called, served_all, True))
 
 
+class _Calls:
+    """Which of one repository's ``served`` routes each of another's ``called``
+    paths reaches.
+
+    A client's HTTP helper may add a prefix that no call spells (``/api``). A call
+    that is served as it is spelled and behind a prefix too, or that is too short to
+    say (one segment), is read as the other calls of its file are, or of its
+    repository when they do not say: behind the prefix when they are only served
+    there, as it is spelled when they are only served so, and as both,
+    approximately, when some are each."""
+
+    def __init__(self, called: Sequence[Mapping[str, Any]], served: Sequence[Mapping[str, Any]]) -> None:
+        self.called = called
+        # A match lines the paths up from the end, so a call only reaches routes
+        # that end in its own last segment or in a parameter.
+        self._ending: Dict[str, List[Mapping[str, Any]]] = {}
+        for route in served:
+            self._ending.setdefault(self._end(route["path"]), []).append(route)
+        self._said: Optional[Dict[Optional[str], Tuple[Counter, List[str]]]] = None
+        self._routes: Dict[int, List[Tuple[Mapping[str, Any], bool]]] = {}
+
+    @staticmethod
+    def _end(path: str) -> str:
+        return path.rstrip("/").rsplit("/", 1)[-1].lower()
+
+    def _near(self, path: str) -> List[Mapping[str, Any]]:
+        end = self._end(path)
+        return self._ending.get(end, []) + (self._ending.get(PARAM, []) if end != PARAM else [])
+
+    def _spelled(self, call: Mapping[str, Any]) -> Tuple[List[Tuple[Mapping[str, Any], bool]], bool]:
+        """The routes ``call`` reaches by its own path, and whether it spells them in full."""
+        found = best_matches(call, self._near(call["path"]), True)
+        return found, bool(found) and len(_segments(found[0][0]["path"])) == len(_segments(call["path"]))
+
+    def _behind(self, call: Mapping[str, Any]) -> Dict[str, List[Mapping[str, Any]]]:
+        """The routes that ``call`` spells in full but for a literal prefix, by that
+        prefix: those with the most of its own words, and no fewer than a route
+        it spells in full has."""
+        size = len(_segments(call["path"]))
+        scored = []
+        for route in self._near(call["path"]):
+            segments = _segments(route["path"])
+            if len(segments) < size or PARAM in segments[:-size] or not _methods_agree(call.get("method"), route.get("method")):
+                continue
+            result = match(call["path"], "/" + "/".join(segments[-size:]))
+            if result is not None:
+                scored.append((result[0][0], "/" + "/".join(segments[:-size]), route))
+        most = max((words for words, _, _ in scored), default=0)
+        out: Dict[str, List[Mapping[str, Any]]] = {}
+        for words, prefix, route in scored:
+            if words == most and prefix != "/":
+                out.setdefault(prefix, []).append(route)
+        return out
+
+    def _evidence(self) -> Dict[Optional[str], Tuple[Counter, List[str]]]:
+        """For each file of calls, and None for them all: how many calls are served
+        only behind each prefix, and the calls served only as they are spelled."""
+        said: Dict[Optional[str], Tuple[Counter, List[str]]] = {None: (Counter(), [])}
+        for call in self.called:
+            found, in_full = self._spelled(call)
+            behind = self._behind(call) if found else {}
+            if len(behind) + in_full != 1:
+                continue  # served in neither way, or in more than one: it says nothing
+            for place in (call.get("file"), None):
+                prefixes, spelled = said.setdefault(place, (Counter(), []))
+                prefixes.update(list(behind))
+                spelled += [call["path"]] * in_full
+        return said
+
+    def routes(self, call: Mapping[str, Any]) -> List[Tuple[Mapping[str, Any], bool]]:
+        """The routes ``call`` most likely means, best first, and whether each is approximate."""
+        if id(call) not in self._routes:
+            self._routes[id(call)] = self._read(call)
+        return self._routes[id(call)]
+
+    def _read(self, call: Mapping[str, Any]) -> List[Tuple[Mapping[str, Any], bool]]:
+        found, in_full = self._spelled(call)
+        if found and not in_full:
+            return found
+        behind = self._behind(call)
+        if not behind:
+            return found
+        if self._said is None:
+            self._said = self._evidence()
+        prefixes, spelled = self._said.get(call.get("file"), (Counter(), []))
+        its_own = bool(prefixes)
+        if not its_own:
+            prefixes = self._said[None][0]
+        # A prefix that hardly any call needs is a chance match, and no helper's.
+        added = [prefix for prefix, calls in prefixes.items() if calls * _RARE_PREFIX >= max(prefixes.values())]
+
+        def bare(paths: Sequence[str]) -> bool:
+            """Whether one of these is sent without the prefix (`/api/bills` spells it out)."""
+            return any(not path.startswith(tuple(prefix + "/" for prefix in added)) for path in paths)
+
+        answers = [(route, True) for prefix in sorted(added) for route in behind.get(prefix, ())]
+        if not answers or (not its_own and bare(spelled)):
+            return found
+        if bare(spelled if its_own else self._said[None][1]):
+            return answers + [(route, True) for route, _ in found]
+        return answers
+
+    def clients(self, route: Mapping[str, Any]) -> List[Tuple[Mapping[str, Any], bool]]:
+        """The calls that reach ``route``, best first."""
+        found = [(call, approximate) for call in self.called for other, approximate in self.routes(call) if other is route]
+        scored = []
+        for call, approximate in found:
+            score = (match(call["path"], route["path"]) or ((0, 0, 0, 0), True))[0]
+            scored.append((approximate, -score[0], -score[1], call.get("file") or "", call.get("line") or 0, call))
+        scored.sort(key=lambda entry: entry[:5])
+        return [(entry[5], entry[0]) for entry in scored]
+
+
+def _cut(sites: List[Dict[str, Any]], limit: int = _SITE_LIMIT) -> Tuple[List[Dict[str, Any]], int]:
+    """The sites to list, and how many are left out: the best of every repository
+    first, so that one with many calls hides no other, then the next best of each."""
+    turns: Dict[str, int] = {}
+    order = []
+    for index, site in enumerate(sites):
+        turn = turns.get(site["peer"], 0)
+        turns[site["peer"]] = turn + 1
+        order.append((turn, index, site))
+    order.sort(key=lambda entry: entry[:2])
+    shown = [site for _, _, site in order[:max(limit, len(turns))]]
+    return shown, len(sites) - len(shown)
+
+
 # --- the local side ---------------------------------------------------------------
 
 
@@ -347,36 +493,88 @@ def _type_ids(store: Any, names: Iterable[str]) -> Dict[str, List[int]]:
 def _holders(store: Any, changed: Iterable[int], depth: int = _TYPE_DEPTH) -> Dict[int, Set[int]]:
     """Each changed symbol, and each type that holds one a few levels up
     (``val rows: List<RowDto>`` holds ``RowDto``), with the changed symbols it
-    reaches. One walk up from the change, however many routes there are."""
+    reaches. One walk up from the change, however many routes there are.
+
+    A type also stands for those it extends: what holds the sealed ``EventDto`` may
+    hold a changed ``VoteDto``. The other types that extend it did not change."""
     from .graphstore import TYPE_KINDS
 
     reached: Dict[int, Set[int]] = {i: {i} for i in changed}
+    above: Set[int] = set()  # reached only as what a changed type extends
     frontier = list(reached)
     kinds = ",".join("?" * len(TYPE_KINDS))
     for _ in range(depth):
         if not frontier:
             break
+        wave = frontier
+        while wave:
+            extended: List[int] = []
+            for start in range(0, len(wave), 500):
+                chunk = wave[start:start + 500]
+                for kind, parent in store.conn.execute(
+                    "SELECT DISTINCT src_symbol_id, resolved_symbol_id FROM calls WHERE kind='ref' AND role='super' "
+                    f"AND resolved_symbol_id IS NOT NULL AND src_symbol_id IN ({','.join('?' * len(chunk))})", chunk):
+                    if parent not in reached:
+                        reached[parent] = set()
+                        above.add(parent)
+                        extended.append(parent)
+                    reached[parent] |= reached[kind]
+            frontier = frontier + extended
+            wave = extended
         nxt: List[int] = []
         for start in range(0, len(frontier), 500):
             chunk = frontier[start:start + 500]
             marks = ",".join("?" * len(chunk))
-            for holder, target in store.conn.execute(
-                f"SELECT DISTINCT c.src_symbol_id, c.resolved_symbol_id FROM calls c JOIN symbols s ON c.src_symbol_id=s.id "
-                f"WHERE c.kind='ref' AND c.resolved_symbol_id IN ({marks}) AND s.structural_kind IN ({kinds})",
-                (*chunk, *TYPE_KINDS),
+            # A name that two types of one file share is tied to neither. (CROSS JOIN: SQLite keeps the order.)
+            for holder, target, role in store.conn.execute(
+                f"SELECT DISTINCT c.src_symbol_id, c.resolved_symbol_id, c.role FROM calls c JOIN symbols s ON c.src_symbol_id=s.id "
+                f"WHERE c.kind='ref' AND c.resolved_symbol_id IN ({marks}) AND s.structural_kind IN ({kinds}) "
+                f"UNION SELECT c.src_symbol_id, t.id, c.role FROM symbols t CROSS JOIN calls c ON c.callee_name=t.name AND c.src_file_id=t.file_id "
+                f"CROSS JOIN symbols s ON c.src_symbol_id=s.id WHERE t.id IN ({marks}) AND t.structural_kind IN ({kinds}) "
+                f"AND c.kind='ref' AND c.resolved_symbol_id IS NULL AND s.structural_kind IN ({kinds})",
+                (*chunk, *TYPE_KINDS, *chunk, *TYPE_KINDS, *TYPE_KINDS),
             ):
+                if role == "super" and target in above:
+                    continue
                 if holder not in reached:
                     reached[holder] = set()
+                    nxt.append(holder)
+                elif holder in above:
+                    above.discard(holder)
                     nxt.append(holder)
                 reached[holder] |= reached[target]
         frontier = nxt
     return reached
 
 
+def _reshaped(store: Any, contracts: Contracts) -> Set[int]:
+    """The symbols of the types whose shape changed."""
+    changed = contracts.reshaped()
+    by_name = _type_ids(store, sorted({name for name, _ in changed}))
+    rows = store.symbol_rows({id for ids in by_name.values() for id in ids})
+    return {id for id, row in rows.items() if (row["name"], row["path"]) in changed or (row["name"], "") in changed}
+
+
+def _named_by(store: Any, handlers: Set[int], types: Mapping[int, Any]) -> Dict[int, List[Tuple[str, int]]]:
+    """The ``types`` that each of ``handlers`` names, as a parameter's type say: ``{handler: [(name, id)]}``."""
+    out: Dict[int, List[Tuple[str, int]]] = {}
+    wanted = list(types)
+    for start in range(0, len(wanted), 500):
+        chunk = wanted[start:start + 500]
+        for handler, type_id, name in store.conn.execute(
+            "SELECT DISTINCT c.src_symbol_id, c.resolved_symbol_id, s.name FROM calls c JOIN symbols s ON c.resolved_symbol_id=s.id "
+            f"WHERE c.kind='ref' AND c.resolved_symbol_id IN ({','.join('?' * len(chunk))}) ORDER BY s.name, s.id", chunk):
+            if handler in handlers:
+                out.setdefault(handler, []).append((name, type_id))
+    return out
+
+
 def _annotated_defs(store: Any, root: Optional[Path], hunks: Mapping[str, Sequence[int]]) -> List[int]:
     """Types whose annotations changed but sit outside their symbol's lines:
     the Kotlin grammar reads ``@JsonInclude(...)`` above a class with no other
     modifier as a separate expression."""
+    from .graphstore import CONTAINER_KINDS
+
     if root is None:
         return []
     out: List[int] = []
@@ -388,6 +586,8 @@ def _annotated_defs(store: Any, root: Optional[Path], hunks: Mapping[str, Sequen
         for number in lines:
             if not 1 <= number <= len(text) or not text[number - 1].lstrip().startswith("@"):
                 continue
+            if any((s["structuralKind"] or "") not in CONTAINER_KINDS for s in store.symbols_at(path, [number], callable_first=True)):
+                continue  # already part of the function it is on: the next one is another
             row = store.conn.execute(
                 "SELECT s.id FROM symbols s JOIN files f ON s.file_id=f.id WHERE f.path=? AND s.start_line > ? "
                 "AND s.start_line <= ? AND s.structural_kind IS NOT 'field' ORDER BY s.start_line LIMIT 1",
@@ -569,14 +769,19 @@ def _label(endpoint: Mapping[str, Any]) -> str:
 
 def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]], reach_ids: Iterable[int],
          names: Iterable[str], hunks: Mapping[str, Sequence[int]], root: Optional[Path],
-         rank: Optional[Callable[[Mapping[str, Any]], int]] = None) -> Dict[str, Any]:
+         rank: Optional[Callable[[Mapping[str, Any]], int]] = None, base: Optional[str] = None) -> Dict[str, Any]:
     """The ``wire`` part of an impact: for each changed route or call, the other
     side in the peers' maps.
 
     ``changed`` are the changed symbols (with ``id``), ``reach_ids`` the symbols
     inside the changed files that reach them, ``names`` the changed constants'
     and values' names (a zod schema passed as ``schema:``). ``rank`` orders the
-    entries (lowest first) before they are cut, ahead of side, path and line."""
+    entries (lowest first) before they are cut, ahead of side, path and line.
+
+    With ``base``, the ref the change is from, the routes that are gone since are
+    there too (``removed``), and each route's entry says what the change does to its
+    clients (``verdict`` and ``why``, see :mod:`skyhook.contracts`). ``wireScope`` is the
+    same for each repository that calls one, the worst of its routes'."""
     notes = [peer.note for peer in peers if peer.note]
     live = [peer for peer in peers if peer.store is not None]
     out: Dict[str, Any] = {"wire": [], "wireNotes": notes}
@@ -590,10 +795,12 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
     called = [e for e in store.endpoints("called") if not e["isTest"]]
     _resolve_handlers(store, served)
 
-    # A route changes when its handler or a type its response holds changed.
+    contracts = Contracts.open(store, root, base) if base is not None and root is not None else None
+    # A route changes when its handler changed, or a type that its response or its request holds.
     touched: List[Tuple[Dict[str, Any], List[str]]] = []
     by_name = _type_ids(store, {name for e in served for name in e["types"]})
-    holders = _holders(store, ids)
+    holders = _holders(store, ids | _reshaped(store, contracts) if contracts is not None else ids)
+    takes = _named_by(store, {e["symbolId"] for e in served if e.get("symbolId")}, holders) if contracts is not None else {}
     for endpoint in served:
         via: List[str] = []
         if endpoint.get("symbolId") in ids:
@@ -602,6 +809,9 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
         for name in endpoint["types"]:
             for type_id in by_name.get(name, ()):
                 hit |= holders.get(type_id, set())
+        for name, type_id in takes.get(endpoint.get("symbolId"), ()):
+            if contracts is not None and contracts.takes(endpoint, name):
+                hit |= holders[type_id]
         if hit:
             via.extend(sorted(_symbol_names(store, hit)))
         if via:
@@ -632,6 +842,11 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
         if via:
             touched_topics.append((endpoint, list(dict.fromkeys(v for v in via if v))))
 
+    removed = contracts.removed(served) if contracts is not None else []
+    before = [e for e in served if not contracts.is_new(e)] + removed if contracts is not None and removed else []
+    touched.extend((endpoint, [endpoint["name"]] if endpoint["name"] else []) for endpoint in removed)
+    scope: Dict[str, List[Finding]] = {}
+
     peer_sides = {}
     peer_topics: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for peer in live:
@@ -647,23 +862,25 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
             [e for e in peer_called_all if e["isTest"]],
         )
 
+    clients = {peer.name: _Calls(peer_sides[peer.name][1], served) for peer in live}
+    clients_before = {peer.name: _Calls(peer_sides[peer.name][1], before) for peer in live} if removed else {}
+    answers = {peer.name: _Calls(called, peer_sides[peer.name][0]) for peer in live}
     entries = []
     for endpoint, via in touched:
         is_route = endpoint["role"] == "served"
+        gone = any(endpoint is route for route in removed)
         sites = []
         for peer in live:
-            peer_served, peer_called, peer_called_tests = peer_sides[peer.name]
+            peer_called_tests = peer_sides[peer.name][2]
             if is_route:
-                for other, approximate in best_matches(endpoint, peer_called, False):
-                    if not _wins_for(other, served, endpoint):
-                        continue
+                for other, approximate in (clients_before if gone else clients)[peer.name].clients(endpoint):
                     site = _site(other)
                     site.update(peer=peer.name, endpoint=_label(other), approximate=approximate,
                                 types=_named_sites(peer.store, other["types"]),
                                 tests=_peer_tests(peer, other.get("symbolId"), endpoint, peer_called_tests))
                     sites.append(site)
             else:
-                for other, approximate in best_matches(endpoint, peer_served, True):
+                for other, approximate in answers[peer.name].routes(endpoint):
                     site = _site(other)
                     site.update(peer=peer.name, endpoint=_label(other), approximate=approximate,
                                 types=_type_sites(peer.store, other["types"], changed_names)[:4],
@@ -673,14 +890,20 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
             continue
         local = _site(endpoint)
         local["via"] = via
+        shown, more = _cut(sites)
         entries.append({
             "kind": "http",
             "endpoint": _label(endpoint),
             "side": "consumers" if is_route else "producers",
             "local": local,
-            "sites": sites[:_SITE_LIMIT],
-            "moreSites": max(0, len(sites) - _SITE_LIMIT),
+            "sites": shown,
+            "moreSites": more,
         })
+        if gone:
+            entries[-1]["removed"] = True
+        if contracts is not None and is_route:
+            _judge(entries[-1], sites, [("breaks", f"{_label(endpoint)} is gone")] if gone
+                   else contracts.route(endpoint, endpoint.get("symbolId") in ids), scope)
     for endpoint, via in touched_topics:
         published = endpoint["role"] == "publishes"
         sites = []
@@ -696,16 +919,19 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
             continue
         local = _site(endpoint)
         local["via"] = via
+        shown, more = _cut(sites)
         entries.append({
             "kind": "topic",
             "endpoint": _label(endpoint),
             "side": "consumers" if published else "producers",
             "local": local,
-            "sites": sites[:_SITE_LIMIT],
-            "moreSites": max(0, len(sites) - _SITE_LIMIT),
+            "sites": shown,
+            "moreSites": more,
         })
-    entries.sort(key=lambda e: (rank(e["local"]) if rank else 0, e["side"], e["local"]["path"],
-                                e["local"]["line"] or 0))
+        if contracts is not None and published:
+            _judge(entries[-1], sites, _message(store, contracts, endpoint, ids, reach.get(endpoint.get("symbolId"), ())), scope)
+    entries.sort(key=lambda e: (rank(e["local"]) if rank else 0, EFFECTS.index(e.get("verdict", "none")), e["side"],
+                                e["local"]["path"], e["local"]["line"] or 0))
     entries = _merge_topics(entries)
     out["wire"] = entries[:_ENDPOINT_LIMIT]
     if len(entries) > _ENDPOINT_LIMIT:
@@ -715,12 +941,41 @@ def wire(store: Any, peers: Sequence[Peer], changed: Sequence[Mapping[str, Any]]
     if reason and served:
         reach = []
         for peer in live:
-            _, peer_called, _ = peer_sides[peer.name]
-            calls = [c for c in peer_called if best_matches(c, served, True)]
+            calls = [c for c in peer_sides[peer.name][1] if clients[peer.name].routes(c)]
             if calls:
                 reach.append({"peer": peer.name, "calls": len(calls),
                               "files": len({c["file"] for c in calls})})
         out["wireWide"] = {"at": reason, "routes": len(served), "peers": reach}
+        for peer_reach in reach if contracts is not None else ():
+            scope.setdefault(peer_reach["peer"], []).append(("check", f"{reason} changes how every response is serialized"))
+    if scope:
+        order = [peer.name for peer in live]
+        rows = [(name, *verdict(scope[name])) for name in sorted(scope, key=order.index)]
+        out["wireScope"] = [{"peer": name, "verdict": effect, "why": why[:_WHY_LIMIT], **({"moreWhy": len(why) - _WHY_LIMIT} if len(why) > _WHY_LIMIT else {})}
+                            for name, effect, why in sorted(rows, key=lambda row: EFFECTS.index(row[1]))]
+    return out
+
+
+def _judge(entry: Dict[str, Any], sites: Sequence[Mapping[str, Any]], findings: Sequence[Finding], scope: Dict[str, List[Finding]]) -> None:
+    """Say in ``entry`` what the change does to the other side, and in ``scope`` for each repository there."""
+    entry["verdict"], why = verdict(findings)
+    entry["why"] = why[:_WHY_LIMIT]
+    for name in dict.fromkeys(site["peer"] for site in sites):
+        scope.setdefault(name, []).extend(findings)
+
+
+def _message(store: Any, contracts: Contracts, topic: Mapping[str, Any], ids: Set[int], built_from: Iterable[int]) -> List[Finding]:
+    """What the change does to the message ``topic`` sends: what changed of the types it is built
+    from, and a function that builds it is to be checked."""
+    from .graphstore import TYPE_KINDS
+
+    out: List[Finding] = []
+    rows = store.symbol_rows({*built_from, *({topic["symbolId"]} if topic.get("symbolId") in ids else ())})
+    for row in rows.values():
+        if row["structuralKind"] in TYPE_KINDS:
+            out += contracts.sent(row["name"], row["path"])
+        else:
+            out.append(("check", f"{row['name']} changed, which builds the message"))
     return out
 
 
