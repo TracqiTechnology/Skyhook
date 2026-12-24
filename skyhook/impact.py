@@ -22,6 +22,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .graphstore import TOP_LEVEL
+
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _CALLER_LIMIT = 6
 _TEST_LIMIT = 4
@@ -146,7 +148,7 @@ def diff_impact(store: Any, hunks: Mapping[str, Sequence[int]], root: Optional[P
             callers[key] = {
                 "path": edge["path"],
                 "line": edge.get("line"),
-                "name": edge.get("name") or "(top level)",
+                "name": edge.get("name") or TOP_LEVEL,
                 "reaches": reaches,
                 "approximate": edge["approximate"],
             }

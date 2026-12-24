@@ -191,6 +191,43 @@ class SearchTests(unittest.TestCase):
         self.assertEqual({r["name"] for r in store.search("retry")}, {"retry_policy", "no_retry_mode"})
 
 
+@unittest.skipUnless(_has("TypeScript", ".ts") and _has("Python"), "typescript and python grammars not installed")
+class TopLevelCallerTests(unittest.TestCase):
+    """A call outside every named function: a test's callback, a module's own code."""
+
+    FILES = {
+        "src/client.ts": "export function getJson(path: string) {\n  return fetch(path);\n}\n",
+        "src/bills.ts": "import { getJson } from \"./client\";\n\nexport function fetchBills() {\n  return getJson(\"/bills\");\n}\n",
+        "src/boot.ts": "import { getJson } from \"./client\";\n\ngetJson(\"/session\");\n",
+        "src/client.test.ts": (
+            "import { getJson } from \"./client\";\n\n"
+            "describe(\"getJson\", () => {\n"
+            "  it(\"reads\", async () => {\n    await getJson(\"/a\");\n  });\n"
+            "  it(\"fails\", async () => {\n    await getJson(\"/b\");\n  });\n"
+            "});\n"
+        ),
+    }
+
+    def test_each_file_that_calls_it_there_is_listed_once_after_the_named_callers(self):
+        rows = [(e["name"], e["path"], e["line"]) for e in _graph(self.FILES).callers_of("getJson")]
+        self.assertEqual(rows[0], ("fetchBills", "src/bills.ts", 4))
+        self.assertEqual(sorted(rows[1:]), [("(top level)", "src/boot.ts", 3), ("(top level)", "src/client.test.ts", 5)])
+
+    def test_a_rendered_route_says_which_file_calls_it_there(self):
+        from skyhook.render import _render_call_graph
+
+        lines = []
+        callers = [{key: edge[key] for key in ("name", "path", "resolution")} for edge in _graph(self.FILES).callers_of("getJson")]
+        _render_call_graph(lines, {"callChains": [{"symbol": "getJson", "callers": sorted(callers, key=lambda c: c["path"]), "callees": [], "approximate": False}]})
+        self.assertIn("- `getJson` — called by: `fetchBills`, `(top level)` in `src/boot.ts`, `(top level)` in `src/client.test.ts`; calls: —", lines)
+
+    def test_a_guess_is_listed_unless_strict(self):
+        store = _graph({"a/one.py": "def load_rows():\n    return 1\n", "b/two.py": "def load_rows():\n    return 2\n",
+                        "c/run.py": "load_rows()\n"})
+        self.assertEqual([(e["name"], e["path"], e["approximate"]) for e in store.callers_of("load_rows")], [("(top level)", "c/run.py", True)])
+        self.assertEqual(store.callers_of("load_rows", strict=True), [])
+
+
 class TestLabelTests(unittest.TestCase):
     """`test` and `spec` inside a longer word do not make a symbol a test."""
 

@@ -10,7 +10,9 @@ from pathlib import Path
 
 from skyhook import grammars
 from skyhook.cli import _hook_store, main
+from skyhook.config import load_config
 from skyhook.footprint import co_changed, next_files, reaching_files
+from skyhook.workspace import generated_map
 
 
 try:
@@ -179,8 +181,8 @@ class FootprintTests(unittest.TestCase):
 
         from skyhook.mcp_server import build_server
 
+        data = generated_map(self.root, load_config(self.root, None), self.root / ".skyhook" / "graph.db")  # as `skyhook mcp` does
         store = self._store()
-        data = store.static_map()
         server = build_server(store, map_data=data, repo_root=str(self.root))
 
         async def run():

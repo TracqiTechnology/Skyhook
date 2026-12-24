@@ -42,6 +42,7 @@ TYPE_KINDS = ("class", "struct", "protocol", "interface", "enum", "object", "mod
 # Kinds that hold other symbols rather than run: a change inside one of them is
 # attributed to the callable around it.
 CONTAINER_KINDS = frozenset(TYPE_KINDS) | {"impl", "trait"}
+TOP_LEVEL = "(top level)"  # the caller of a call outside every named function
 
 # Links a caller walk follows into a symbol as it does a call (see skyhook.links).
 CALLER_LINKS = ("event", "message", "reads")
@@ -732,6 +733,9 @@ class GraphStore:
         Resolved edges carry their resolution stage (precise stages clear the
         ``approximate`` flag); candidate-derived edges (skipped when ``strict``)
         carry ``resolution: "candidate"``.
+
+        Calls outside every named function (in a test's callback, a property's
+        initializer) come last, one edge for each file, named ``TOP_LEVEL``.
         """
         target_ids = self._symbol_ids_named(name)
         if not target_ids:
@@ -739,11 +743,11 @@ class GraphStore:
         ph = ",".join("?" * len(target_ids))
         out: Dict[tuple, Dict] = {}
         for r in self.conn.execute(
-            f"SELECT DISTINCT s.name AS name, f.path AS path, c.line AS line, c.resolution AS resolution, "
+            f"SELECT DISTINCT COALESCE(s.name, ?) AS name, f.path AS path, c.line AS line, c.resolution AS resolution, "
             f"c.kind AS kind "
-            f"FROM calls c JOIN symbols s ON c.src_symbol_id=s.id JOIN files f ON s.file_id=f.id "
+            f"FROM calls c JOIN files f ON c.src_file_id=f.id LEFT JOIN symbols s ON c.src_symbol_id=s.id "
             f"WHERE c.resolved_symbol_id IN ({ph})",
-            target_ids,
+            (TOP_LEVEL, *target_ids),
         ):
             key = (r["name"], r["path"])
             edge = self._edge(r["name"], r["path"], r["line"], r["resolution"], r["kind"])
@@ -758,25 +762,25 @@ class GraphStore:
                 out[key] = edge
         if not strict:
             for r in self.conn.execute(
-                f"SELECT DISTINCT s.name AS name, f.path AS path, c.line AS line "
+                f"SELECT DISTINCT COALESCE(s.name, ?) AS name, f.path AS path, c.line AS line "
                 f"FROM call_candidates cc JOIN calls c ON cc.call_id=c.id "
-                f"JOIN symbols s ON c.src_symbol_id=s.id JOIN files f ON s.file_id=f.id "
+                f"JOIN files f ON c.src_file_id=f.id LEFT JOIN symbols s ON c.src_symbol_id=s.id "
                 f"WHERE cc.symbol_id IN ({ph})",
-                target_ids,
+                (TOP_LEVEL, *target_ids),
             ):
                 out.setdefault((r["name"], r["path"]), self._edge(r["name"], r["path"], r["line"], "candidate"))
         # What a framework or a field ties to it, and calls of the methods it overrides.
         for edge in self.callers_of_ids(target_ids):
-            if edge["kind"] not in CALLER_LINKS and not edge.get("via") or not edge["name"]:
+            if edge["kind"] not in CALLER_LINKS and not edge.get("via"):
                 continue
-            key = (edge["name"], edge["path"])
+            key = (edge["name"] or TOP_LEVEL, edge["path"])
             if key not in out or (out[key]["approximate"] and not edge["approximate"]):
-                found = self._edge(edge["name"], edge["path"], edge["line"], edge["resolution"], edge["kind"])
+                found = self._edge(key[0], edge["path"], edge["line"], edge["resolution"], edge["kind"])
                 found["approximate"] = edge["approximate"]
                 if edge.get("via"):
                     found["via"] = edge["viaName"]
                 out[key] = found
-        return list(out.values())
+        return sorted(out.values(), key=lambda edge: edge["name"] == TOP_LEVEL)
 
     def callees_of(self, name: str) -> List[Dict]:
         """Symbols/names that `name` calls (resolved targets + unresolved names)."""
