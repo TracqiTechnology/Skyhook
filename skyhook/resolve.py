@@ -335,6 +335,20 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
         exact, library, covered = _scip.bindings(store, repo_root)
     idx = _Indexes(conn)
 
+    # Every call is resolved again, so the indexes over what resolving writes are made again
+    # after it rather than kept up to date row by row, which takes twice as long. In the
+    # transaction the resolution commits in, so that one that fails leaves them as they were,
+    # with the write lock taken before this transaction reads which indexes to drop (see
+    # GraphStore.build).
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    rebuilt: List[str] = []
+    for name, sql in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND (tbl_name='call_candidates'"
+        " OR (tbl_name='calls' AND (sql LIKE '%resolved_symbol_id%' OR sql LIKE '%resolution%'))) ORDER BY name"
+    ).fetchall():
+        conn.execute(f'DROP INDEX "{name}"')
+        rebuilt.append(sql)
     conn.execute("DELETE FROM call_candidates")
     conn.execute("UPDATE calls SET resolved_symbol_id=NULL, resolution=NULL")
 
@@ -510,6 +524,8 @@ def resolve_calls(store, repo_root=None, scip: Optional[Sequence[str]] = None) -
     conn.executemany(
         "INSERT INTO call_candidates(call_id, symbol_id, rank) VALUES(?,?,?)", candidate_rows
     )
+    for sql in rebuilt:
+        conn.execute(sql)
     from . import links as _links
 
     linked = _links.compute(store, covered)

@@ -284,6 +284,7 @@ scan:
     - coverage
   maxFiles: 20000
   maxFileBytes: 2000000
+  workers: 8  # the most processes a full scan parses files in (see below)
 graph:
   exportJson: false
   scip:  # SCIP indexes whose references bind calls exactly (see skyhook graph)
@@ -336,6 +337,13 @@ first, and the scan says how many files it left out. Source files are parsed
 whole. One over `maxFileBytes`, or a minified one-line bundle, is indexed as a
 file without symbols.
 
+A full scan parses its files in up to `workers` processes, never more than the
+machine has CPUs, and only when there are a few hundred files or more to share
+out; `1` parses them all in Skyhook's own process. `SKYHOOK_SCAN_WORKERS`
+overrides the setting, for a machine shared with other work. Each worker is a
+fresh interpreter that loads the grammars, about 100 MB, for the seconds the
+scan takes.
+
 ## No Model Provider
 
 Earlier versions could ask an OpenAI-compatible endpoint to write the map's
@@ -359,7 +367,7 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.14.1 (graph schema 13) (reads graph schema 12 and later)
+skyhook 0.15.0 (graph schema 13) (reads graph schema 12 and later)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
@@ -391,6 +399,24 @@ Preview whether output would change:
 ```sh
 skyhook init --dry-run
 ```
+
+Keep the parsed source files between builds, and parse again only those that
+changed:
+
+```sh
+skyhook init --parse-cache ~/.cache/skyhook
+```
+
+A file is reused when its path, size and bytes, the settings extraction reads
+(`wire.topics`, `graph.fields`, `scan.maxFileBytes`), Skyhook's own code and
+the grammar that parsed it are all the same, so a graph built from the cache is
+the one a full parse builds. Any checkout can share the directory: a map for
+each commit of a branch parses only what the commit changed.
+`SKYHOOK_PARSE_CACHE` names the directory for every full scan that is not given
+one. There is none by default, and a config file cannot name one. Records are
+Python pickles, which can run code when read, so Skyhook does not read a cache
+that another user could have written. A record no scan has used for 30 days is
+dropped.
 
 ### `skyhook route`
 
@@ -462,7 +488,10 @@ is not outvoted by the rarer words of the incident around it. `graph.db` is giti
 After that the graph follows the working tree. Each `route`, `graph query`
 and MCP call compares file sizes and mtimes, which parses nothing, and
 re-parses only the files that changed. A running MCP server checks at most
-every `mcp.refreshSeconds` (ten by default).
+every `mcp.refreshSeconds` (ten by default). Listing the files is most of what
+a query takes; `--no-refresh` skips it, for a checkout that nothing edits, such
+as a map kept at a commit: `route`, `graph query` and `graph stats` then
+answer from the graph as it was built (one that is missing is still built).
 
 `route` does not need a committed `map.json`. A repo can keep it out of git,
 and Skyhook then uses a static map it generates when it builds the graph and

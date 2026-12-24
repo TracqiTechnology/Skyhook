@@ -54,10 +54,10 @@ def _route(root: Path, task: str) -> dict:
     return json.loads(out.getvalue())
 
 
-def _query(root: Path, kind: str, arg: str):
+def _query(root: Path, kind: str, arg: str, *flags: str):
     out = io.StringIO()
     with redirect_stdout(out), redirect_stderr(io.StringIO()):
-        assert main(["graph", "query", "--repo", str(root), kind, arg, "--json"]) == 0
+        assert main(["graph", "query", "--repo", str(root), kind, arg, "--json", *flags]) == 0
     return json.loads(out.getvalue())
 
 
@@ -135,6 +135,87 @@ class GraphFreshnessTests(unittest.TestCase):
                 _query(root, "defs", "vat")
 
             self.assertEqual(parsed, ["src/billing/tax.py"])
+
+    def test_no_refresh_answers_from_the_graph_as_built_without_looking_at_the_files(self):
+        from skyhook import scanner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            service = root / "src" / "billing" / "invoice_service.py"
+            service.write_text(service.read_text() + "\n    def void_invoice(self):\n        return 0\n", encoding="utf-8")
+            with patch.object(scanner, "_git_paths", side_effect=AssertionError("listed the files")):
+                self.assertEqual(_query(root, "defs", "void_invoice", "--no-refresh"), [])
+                self.assertEqual([d["path"] for d in _query(root, "defs", "InvoiceService", "--no-refresh")],
+                                 ["src/billing/invoice_service.py"])
+            # Without it the edit is seen.
+            self.assertEqual([d["path"] for d in _query(root, "defs", "void_invoice")], ["src/billing/invoice_service.py"])
+
+    def test_no_refresh_routes_and_counts_from_the_graph_as_built(self):
+        from skyhook import scanner
+
+        def stats(*flags):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["graph", "stats", "--repo", str(root), "--json", *flags]), 0)
+            return json.loads(out.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            built = stats()
+            service = root / "src" / "billing" / "invoice_service.py"
+            service.write_text(service.read_text() + "\n    def void_invoice(self):\n        return 0\n", encoding="utf-8")
+            err, out = io.StringIO(), io.StringIO()
+            with patch.object(scanner, "_git_paths", side_effect=AssertionError("listed the files")):
+                self.assertEqual(stats("--no-refresh"), built)
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = main(["route", "--repo", str(root), "--task", "Void an invoice in InvoiceService",
+                               "--format", "json", "--no-refresh"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("graph unavailable", err.getvalue())
+            self.assertIn("src/billing/invoice_service.py", json.loads(out.getvalue())["likelyEditTargets"])
+            self.assertEqual(stats()["symbols"], built["symbols"] + 1)
+
+    def test_route_reports_the_share_of_resolved_calls_that_are_precise(self):
+        from skyhook.graphstore import GraphStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            (root / "src" / "billing" / "runner.py").write_text(
+                "from src.billing.invoice_service import InvoiceService\n\n"
+                "def helper():\n    return 1\n\n"
+                "def run():\n    helper()\n    mystery()\n    return InvoiceService().total(helper())\n",
+                encoding="utf-8")
+            coverage = _route(root, "Fix InvoiceService totals")["graphCoverage"]
+            store = GraphStore(str(root / ".skyhook" / "graph.db"), read_only=True)
+            try:
+                rows = store.conn.execute("SELECT resolution, resolved_symbol_id FROM calls WHERE kind='call'").fetchall()
+            finally:
+                store.close()
+            resolved = sum(1 for _res, target in rows if target is not None)
+            precise = sum(1 for res, _target in rows if res in {"scip", "same_file", "qualified", "imported", "same_package"})
+            self.assertGreater(resolved, 0)
+            self.assertEqual(coverage["precisionOfResolvedPct"], round(100 * precise / resolved, 1))
+
+    def test_no_refresh_still_builds_a_graph_that_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root, adopt=False)
+            self.assertEqual([d["path"] for d in _query(root, "defs", "InvoiceService", "--no-refresh")],
+                             ["src/billing/invoice_service.py"])
+
+    def test_an_exclude_added_after_the_graph_was_built_drops_what_it_excludes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _repo(root)
+            self.assertTrue(_query(root, "defs", "InvoiceService"))
+            config = root / ".skyhook" / "config.yaml"
+            before = config.read_text(encoding="utf-8") if config.exists() else ""
+            self.assertNotIn("scan:", before)
+            config.write_text(before + "\nscan:\n  exclude:\n    - src/billing\n", encoding="utf-8")
+            self.assertEqual(_query(root, "defs", "InvoiceService"), [])
 
     def test_sqlite_side_files_never_show_as_untracked(self):
         # While sqlite writes graph.db it keeps graph.db-journal beside it. An adopted

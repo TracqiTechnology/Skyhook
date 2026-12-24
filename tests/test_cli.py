@@ -39,6 +39,35 @@ class CliTests(unittest.TestCase):
         self.assertEqual(reads, READS_FROM)
         self.assertLessEqual(reads, SCHEMA_VERSION)
 
+    def test_the_version_is_worked_out_only_when_asked_for(self):
+        from skyhook import cli
+
+        with patch.object(cli, "_version", side_effect=AssertionError("worked out the version")):
+            cli.build_parser().parse_args(["graph", "stats"])
+
+    def test_a_query_of_an_unchanged_graph_loads_no_parser_and_no_route_or_runner_code(self):
+        # What a query imports is most of its time: a query must not load the code that parses
+        # source, ranks routes or runs tests.
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "app.py").write_text("def total(x):\n    return x\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["init", "--repo", str(root), "--provider", "static"]), 0)
+            probe = (
+                "import sys, io, contextlib\n"
+                "from skyhook.cli import main\n"
+                "with contextlib.redirect_stdout(io.StringIO()):\n"
+                f"    rc = main(['graph', 'query', 'defs', 'total', '--repo', {str(root)!r}])\n"
+                "heavy = ('skyhook.astextract', 'skyhook.route', 'skyhook.runners', 'skyhook.analysis', 'tree_sitter')\n"
+                "print(rc, sorted(m for m in heavy if m in sys.modules))\n"
+            )
+            env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+            done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, cwd=tmp)
+            self.assertEqual(done.stdout.strip(), "0 []", done.stderr)
+
     def test_generated_area_outputs_are_reconciled_safely(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / ".skyhook"

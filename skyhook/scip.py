@@ -28,7 +28,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 _ROLE_DEFINITION = 1
@@ -57,32 +57,28 @@ def _varint(buf: bytes, i: int) -> Tuple[int, int]:
             raise ValueError("varint longer than 10 bytes")
 
 
-def _fields(buf: bytes, start: int, end: int) -> Iterator[Tuple[int, int, object]]:
-    """``(field number, wire type, value)`` for each field in ``buf[start:end]``. A
-    varint is its int; a length-delimited value is its ``(start, end)``."""
-    i = start
-    while i < end:
-        key, i = _varint(buf, i)
-        field, wire = key >> 3, key & 7
-        if wire == 0:
-            value, i = _varint(buf, i)
-        elif wire == 2:
-            length, i = _varint(buf, i)
-            value = (i, i + length)
-            i += length
-        elif wire == 1:
-            value, i = None, i + 8
-        elif wire == 5:
-            value, i = None, i + 4
-        else:
-            raise ValueError(f"unsupported wire type {wire}")
-        if i > end:
-            raise ValueError("field runs past its message")
-        yield field, wire, value
+def _skip(buf: bytes, i: int, wire: int) -> int:
+    """Past the value of wire type ``wire`` that starts at ``i``."""
+    if wire == 0:
+        while buf[i] >= 0x80:
+            i += 1
+        return i + 1
+    if wire == 2:
+        length, i = _varint(buf, i)
+        return i + length
+    if wire == 1:
+        return i + 8
+    if wire == 5:
+        return i + 4
+    raise ValueError(f"unsupported wire type {wire}")
 
 
-def _text(buf: bytes, span) -> str:
-    return buf[span[0]:span[1]].decode("utf-8", "replace")
+# The readers below walk a message's fields in a loop of their own, with a fast path for the
+# one-byte keys and lengths most fields have: an index holds millions of occurrences, and a
+# generator of (field, wire, value) per field took most of the time a read took.
+
+def _text(buf: bytes, start: int, end: int) -> str:
+    return buf[start:end].decode("utf-8", "replace")
 
 
 def _int32(value: int) -> int:
@@ -91,37 +87,74 @@ def _int32(value: int) -> int:
     return value - (1 << 32) if value >= 1 << 31 else value
 
 
-def _first_varint(buf: bytes, span, field_number: int) -> int:
-    """Field ``field_number`` of the message at ``span`` (proto3: absent is 0)."""
-    for field, wire, value in _fields(buf, span[0], span[1]):
-        if field == field_number and wire == 0:
-            return value  # type: ignore[return-value]
+def _first_varint(buf: bytes, i: int, end: int, number: int) -> int:
+    """Field ``number`` of the message in ``buf[i:end]`` (proto3: absent is 0)."""
+    while i < end:
+        key, i = _varint(buf, i)
+        wire = key & 7
+        if wire == 0:
+            value, i = _varint(buf, i)
+            if i > end:
+                raise ValueError("field runs past its message")
+            if key >> 3 == number:
+                return value
+            continue
+        i = _skip(buf, i, wire)
+        if i > end:
+            raise ValueError("field runs past its message")
     return 0
 
 
-def _occurrence(buf: bytes, start: int, end: int) -> Optional[Tuple[str, int, bool]]:
-    """``(symbol, 0-based start line, is a definition)``, or None for a local."""
-    symbol = ""
+def _occurrence(buf: bytes, i: int, end: int, texts: Dict[bytes, str]) -> Optional[Tuple[str, int, bool]]:
+    """``(symbol, 0-based start line, is a definition)`` of the ``Occurrence`` in
+    ``buf[i:end]``, or None for a local. ``texts`` shares one string per symbol."""
+    symbol_start = symbol_end = -1
     roles = 0
     line: Optional[int] = None
     typed: Optional[int] = None
-    for field, wire, value in _fields(buf, start, end):
-        if field == 2 and wire == 2:
-            symbol = _text(buf, value)
-        elif field == 3 and wire == 0:
-            roles = value  # type: ignore[assignment]
-        elif field == 1 and line is None:
-            # The deprecated `repeated int32 range`, packed or not: its first
-            # element is the start line.
-            if wire == 2:
-                span = value
-                line = _varint(buf, span[0])[0] if span[0] < span[1] else 0  # type: ignore[index]
-            elif wire == 0:
-                line = value  # type: ignore[assignment]
-        elif field in (8, 9) and wire == 2:
-            # single_line_range.line / multi_line_range.start_line: field 1 in both.
-            typed = _first_varint(buf, value, 1)
-    if not symbol or symbol.startswith("local "):
+    while i < end:
+        key = buf[i]
+        if key < 0x80:
+            i += 1
+        else:
+            key, i = _varint(buf, i)
+        field, wire = key >> 3, key & 7
+        if wire == 2:
+            length = buf[i]
+            if length < 0x80:
+                i += 1
+            else:
+                length, i = _varint(buf, i)
+            start = i
+            i += length
+            if i > end:
+                raise ValueError("field runs past its message")
+            if field == 2:
+                symbol_start, symbol_end = start, i
+            elif field == 1:
+                # The deprecated `repeated int32 range`, packed: its first element is the start line.
+                if line is None:
+                    line = _varint(buf, start)[0] if start < i else 0
+            elif field == 8 or field == 9:
+                # single_line_range.line / multi_line_range.start_line: field 1 in both.
+                typed = _first_varint(buf, start, i, 1)
+        elif wire == 0:
+            value = buf[i]
+            if value < 0x80:
+                i += 1
+            else:
+                value, i = _varint(buf, i)
+            if i > end:
+                raise ValueError("field runs past its message")
+            if field == 3:
+                roles = value
+            elif field == 1 and line is None:  # `range` unpacked
+                line = value
+        else:
+            i = _skip(buf, i, wire)
+            if i > end:
+                raise ValueError("field runs past its message")
+    if symbol_start == symbol_end or buf.startswith(b"local ", symbol_start, symbol_end):
         return None
     start_line = typed if typed is not None else line
     if start_line is None:
@@ -129,6 +162,10 @@ def _occurrence(buf: bytes, start: int, end: int) -> Optional[Tuple[str, int, bo
     start_line = _int32(start_line)
     if start_line < 0:
         return None
+    raw = buf[symbol_start:symbol_end]
+    symbol = texts.get(raw)
+    if symbol is None:
+        symbol = texts[raw] = raw.decode("utf-8", "replace")
     return symbol, start_line, bool(roles & _ROLE_DEFINITION)
 
 
@@ -137,42 +174,93 @@ def _occurrence(buf: bytes, start: int, end: int) -> Optional[Tuple[str, int, bo
 Relationship = Tuple[str, str, bool, str]  # symbol, the one it implements, is_reference, the document saying so
 
 
-def _implements(buf: bytes, start: int, end: int, out: List[Relationship]) -> None:
-    """The implementation relationships of the ``SymbolInformation`` in ``buf[start:end]``."""
-    symbol = ""
+def _implements(buf: bytes, i: int, end: int, out: List[Relationship]) -> None:
+    """The implementation relationships of the ``SymbolInformation`` in ``buf[i:end]``."""
+    symbol_start = symbol_end = -1
     found: List[Tuple[str, bool]] = []
-    for field, wire, value in _fields(buf, start, end):
-        if field == 1 and wire == 2:
-            symbol = _text(buf, value)
-        elif field == 4 and wire == 2:
-            parent, reference, implementation = "", False, False
-            for sub, sub_wire, sub_value in _fields(buf, value[0], value[1]):  # type: ignore[index]
-                if sub == 1 and sub_wire == 2:
-                    parent = _text(buf, sub_value)
-                elif sub == 2 and sub_wire == 0:
-                    reference = bool(sub_value)
-                elif sub == 3 and sub_wire == 0:
-                    implementation = bool(sub_value)
-            if parent and implementation and not parent.startswith("local "):
-                found.append((parent, reference))
-    if symbol and not symbol.startswith("local "):
+    while i < end:
+        key = buf[i]
+        if key < 0x80:
+            i += 1
+        else:
+            key, i = _varint(buf, i)
+        field, wire = key >> 3, key & 7
+        if wire != 2:
+            i = _skip(buf, i, wire)
+            if i > end:
+                raise ValueError("field runs past its message")
+            continue
+        length, i = _varint(buf, i)
+        start = i
+        i += length
+        if i > end:
+            raise ValueError("field runs past its message")
+        if field == 1:
+            symbol_start, symbol_end = start, i
+        elif field == 4:
+            parent_start = parent_end = -1
+            reference = implementation = False
+            j = start
+            while j < i:
+                sub, j = _varint(buf, j)
+                sub_field, sub_wire = sub >> 3, sub & 7
+                if sub_wire == 2:
+                    sub_length, j = _varint(buf, j)
+                    if sub_field == 1:
+                        parent_start, parent_end = j, j + sub_length
+                    j += sub_length
+                elif sub_wire == 0:
+                    value, j = _varint(buf, j)
+                    if sub_field == 2:
+                        reference = bool(value)
+                    elif sub_field == 3:
+                        implementation = bool(value)
+                else:
+                    j = _skip(buf, j, sub_wire)
+                if j > i:
+                    raise ValueError("field runs past its message")
+            if implementation and parent_start < parent_end and not buf.startswith(b"local ", parent_start, parent_end):
+                found.append((_text(buf, parent_start, parent_end), reference))
+    if found and symbol_start < symbol_end and not buf.startswith(b"local ", symbol_start, symbol_end):
+        symbol = _text(buf, symbol_start, symbol_end)
         out.extend((symbol, parent, reference, "") for parent, reference in found)
 
 
-def _document(buf: bytes, start: int, end: int, relationships: Optional[List[Relationship]] = None) -> Document:
+def _document(buf: bytes, i: int, end: int, relationships: Optional[List[Relationship]],
+              texts: Dict[bytes, str]) -> Document:
     path = ""
     defs: List[Tuple[str, int]] = []
     refs: List[Tuple[str, int]] = []
     said: List[Relationship] = []  # this document's, until its path is known
-    for field, wire, value in _fields(buf, start, end):
-        if field == 1 and wire == 2:
-            path = _text(buf, value)
-        elif field == 2 and wire == 2:
-            occurrence = _occurrence(buf, value[0], value[1])  # type: ignore[index]
+    while i < end:
+        key = buf[i]
+        if key < 0x80:
+            i += 1
+        else:
+            key, i = _varint(buf, i)
+        field, wire = key >> 3, key & 7
+        if wire != 2:
+            i = _skip(buf, i, wire)
+            if i > end:
+                raise ValueError("field runs past its message")
+            continue
+        length = buf[i]
+        if length < 0x80:
+            i += 1
+        else:
+            length, i = _varint(buf, i)
+        start = i
+        i += length
+        if i > end:
+            raise ValueError("field runs past its message")
+        if field == 2:
+            occurrence = _occurrence(buf, start, i, texts)
             if occurrence is not None:
                 (defs if occurrence[2] else refs).append((occurrence[0], occurrence[1]))
-        elif field == 3 and wire == 2 and relationships is not None:
-            _implements(buf, value[0], value[1], said)  # type: ignore[index]
+        elif field == 1:
+            path = _text(buf, start, i)
+        elif field == 3 and relationships is not None:
+            _implements(buf, start, i, said)
     if relationships is not None:
         relationships.extend((symbol, parent, reference, path) for symbol, parent, reference, _doc in said)
     return path, defs, refs
@@ -184,15 +272,42 @@ def read_index(data: bytes, relationships: Optional[List[Relationship]] = None) 
     ``relationships``, each symbol's implementation relationships are added to it,
     from whichever document holds them (scip-swift writes one for an extension in
     the extension's document)."""
+    texts: Dict[bytes, str] = {}
     project_root = ""
     documents: List[Document] = []
-    for field, wire, value in _fields(data, 0, len(data)):
-        if field == 1 and wire == 2:
-            for sub, sub_wire, sub_value in _fields(data, value[0], value[1]):  # type: ignore[index]
-                if sub == 3 and sub_wire == 2:
-                    project_root = _text(data, sub_value)
-        elif field == 2 and wire == 2:
-            documents.append(_document(data, value[0], value[1], relationships))  # type: ignore[index]
+    i, end = 0, len(data)
+    try:
+        while i < end:
+            key, i = _varint(data, i)
+            field, wire = key >> 3, key & 7
+            if wire != 2:
+                i = _skip(data, i, wire)
+                if i > end:
+                    raise ValueError("field runs past its message")
+                continue
+            length, i = _varint(data, i)
+            start = i
+            i += length
+            if i > end:
+                raise ValueError("field runs past its message")
+            if field == 1:  # metadata
+                j = start
+                while j < i:
+                    sub, j = _varint(data, j)
+                    sub_wire = sub & 7
+                    if sub_wire == 2:
+                        sub_length, j = _varint(data, j)
+                        if sub >> 3 == 3:
+                            project_root = _text(data, j, j + sub_length)
+                        j += sub_length
+                    else:
+                        j = _skip(data, j, sub_wire)
+                    if j > i:
+                        raise ValueError("field runs past its message")
+            elif field == 2:
+                documents.append(_document(data, start, i, relationships, texts))
+    except IndexError:  # a key, length or number cut off where the data ends
+        raise ValueError("the index ends inside a value") from None
     return project_root, documents
 
 

@@ -8,14 +8,12 @@ import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .analysis import enrich_map
 from .artifacts import check_outputs, load_existing_map, output_dir, outputs_would_change, write_outputs, write_route
 from .config import load_config
 from .footprint import NEXT_FILES, WIDE_FILES
-from .model import ModelError, orientation_map
-from .render import render_route_markdown
-from .route import DEFAULT_PROFILE, build_route, profile_names
-from .runners import TOOLS
+from .buildtools import TOOLS
+from .model import ModelError
+from .profiles import DEFAULT_PROFILE, profile_names
 from .scanner import scan_repo
 from .schema import canonical_json, validate_map
 
@@ -58,7 +56,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def _version() -> str:
-    """``skyhook 0.14.1 (graph schema 13) (reads graph schema 12 and later)``: a tool that keeps
+    """``skyhook 0.15.0 (graph schema 13) (reads graph schema 12 and later)``: a tool that keeps
     maps built by Skyhook reads the schema here to rebuild a map written in another one, and
     keeps reading one in a schema from the second number on with ``--no-rebuild`` meanwhile."""
     from importlib import metadata
@@ -73,10 +71,19 @@ def _version() -> str:
     return f"skyhook {version} (graph schema {SCHEMA_VERSION}) (reads graph schema {READS_FROM} and later)"
 
 
+class _Version(argparse.Action):
+    """``--version``, worked out when it is asked for: the package metadata takes longer to read
+    than a query takes to answer."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(_version())
+        parser.exit()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="skyhook", description="Generate lightweight code and documentation maps for agents.")
     parser.add_argument(
-        "--version", action="version", version=_version(),
+        "--version", action=_Version, nargs=0,
         help="print the version and the graph schema its maps are written in (a map in another schema is rebuilt)",
     )
     sub = parser.add_subparsers(dest="command")
@@ -85,6 +92,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_args(init)
     init.add_argument("--dry-run", action="store_true", help="scan and synthesize without writing files")
     init.add_argument("--export-json", action="store_true", help="also write graph.json, a diffable export of the graph (config: graph.exportJson)")
+    init.add_argument("--parse-cache", metavar="DIR",
+                      help="keep the parsed source files in DIR and reuse those that have not changed, here or in "
+                           "another checkout (default: SKYHOOK_PARSE_CACHE, else none)")
 
     check = sub.add_parser("check", help="validate Skyhook map artifacts for CI")
     add_common_args(check, provider=False)
@@ -92,6 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     route = sub.add_parser("route", help="create a task-specific route pack from an existing Skyhook map")
     add_common_args(route, provider=False)
     _add_no_rebuild(route)
+    _add_no_refresh(route)
     route.add_argument("--task", default=None, help="task or issue text to route")
     route.add_argument("--task-file", default=None, help="file containing task or issue text")
     route.add_argument("--profile", default=DEFAULT_PROFILE, help="route profile: " + ", ".join(profile_names()))
@@ -127,6 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="a sibling repository's map, for consumers/producers/unmatched (repeatable; config: peers)")
     gquery.add_argument("--json", action="store_true", help="emit JSON")
     _add_no_rebuild(gquery)
+    _add_no_refresh(gquery)
     gquery.add_argument("--depth", type=int, default=3, help="blast-radius depth")
     gquery.add_argument("--strict", action="store_true", help="resolved-only (no candidate matches)")
 
@@ -134,6 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_args(gstats, provider=False)
     gstats.add_argument("--json", action="store_true", help="emit JSON")
     _add_no_rebuild(gstats)
+    _add_no_refresh(gstats)
 
     mcp = sub.add_parser("mcp", help="run the read-only MCP server over the graph")
     add_common_args(mcp, provider=False, repo_default=None)
@@ -216,6 +229,8 @@ def add_common_args(
 
 def cmd_init(args: argparse.Namespace) -> int:
     repo_root, cfg, out_dir = load_runtime(args)
+    if args.parse_cache:
+        cfg.scan.parse_cache = args.parse_cache
     data, scan = build_map(
         repo_root,
         cfg,
@@ -330,19 +345,26 @@ def _ensure_graph_gitignore(out_dir: Path, ignore_all: bool = False) -> None:
     ensure_graph_gitignore(out_dir, ignore_all=ignore_all)
 
 
-def _ensure_graph(repo_root: Path, cfg, out_dir: Path, no_rebuild: bool = False) -> Path:
+def _ensure_graph(repo_root: Path, cfg, out_dir: Path, no_rebuild: bool = False, no_refresh: bool = False) -> Path:
     """Return a queryable, up-to-date graph.db: built if absent, refreshed if files
     changed. Used by ``route``/``mcp``/``graph query``/``graph stats`` so they work
     in a fresh worktree and keep following it. See :mod:`skyhook.workspace`."""
     from .workspace import ensure_graph
 
-    return ensure_graph(repo_root, cfg, out_dir, no_rebuild=no_rebuild)[0]
+    return ensure_graph(repo_root, cfg, out_dir, no_rebuild=no_rebuild, no_refresh=no_refresh)[0]
 
 
 def _add_no_rebuild(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-rebuild", action="store_true",
                         help="never build the graph from a full scan: use one of an older schema this Skyhook reads "
                              "as it was built (see --version), and fail when there is none")
+
+
+def _add_no_refresh(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--no-refresh", action="store_true",
+                        help="answer from the graph as it stands, without checking the files for changes since it "
+                             "was built: for a checkout nothing edits, such as a map pinned to a commit "
+                             "(a missing graph is still built)")
 
 
 def _ensure_served_graph(repo_root: Path, cfg, out_dir: Path) -> Path:
@@ -376,7 +398,8 @@ def cmd_graph(args: argparse.Namespace) -> int:
         store.close()
         return 0
 
-    db_path = _ensure_graph(repo_root, cfg, out_dir, no_rebuild=getattr(args, "no_rebuild", False))
+    db_path = _ensure_graph(repo_root, cfg, out_dir, no_rebuild=getattr(args, "no_rebuild", False),
+                            no_refresh=getattr(args, "no_refresh", False))
     store = GraphStore(str(db_path), read_only=True)
     try:
         if sub == "stats":
@@ -417,6 +440,8 @@ def cmd_graph(args: argparse.Namespace) -> int:
 
 def cmd_bench(args: argparse.Namespace) -> int:
     """Compare a graph-enriched route pack against reading the relevant files."""
+    from .route import build_route
+
     repo_root, _cfg, out_dir = load_runtime(args)
     data = load_existing_map(out_dir)
     if data is None:
@@ -824,13 +849,16 @@ def _check_graph(scan, out_dir: Path, scip: Optional[Sequence[str]] = None) -> l
 
 
 def cmd_route(args: argparse.Namespace) -> int:
+    from .render import render_route_markdown
+    from .route import build_route
+
     repo_root, cfg, out_dir = load_runtime(args)
     # graph.db is gitignored, so a fresh clone or worktree has no graph, and one
     # built earlier describes the tree as it was. Build or refresh it on demand:
     # route ranks edit targets over the graph.
     db_path = None
     try:
-        db_path = _ensure_graph(repo_root, cfg, out_dir, no_rebuild=args.no_rebuild)
+        db_path = _ensure_graph(repo_root, cfg, out_dir, no_rebuild=args.no_rebuild, no_refresh=args.no_refresh)
     except Exception as exc:
         print(f"skyhook route: graph unavailable ({exc}); using the map only", file=sys.stderr)
     from .workspace import generated_map, load_map
@@ -887,6 +915,9 @@ def build_map(
         raise ModelError(f"Skyhook no longer calls a model, so it has no provider {provider!r}. Leave out --provider.")
     if max_files:
         cfg.scan.max_files = max_files
+    from .analysis import enrich_map
+    from .model import orientation_map
+
     scan = scan_repo(repo_root, cfg)
     data = enrich_map(orientation_map(scan), scan)
     errors = validate_map(data)

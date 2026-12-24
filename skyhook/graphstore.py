@@ -336,6 +336,21 @@ class GraphStore:
             for row in self.conn.execute("SELECT path, content_hash FROM files"):
                 existing[row["path"]] = row["content_hash"]
 
+        # Into an empty graph, the rows go in first and the indexes are made over them after,
+        # which takes half the time of keeping each one up to date row by row. In one
+        # transaction, so that a build that fails leaves the indexes where they were. It takes
+        # the write lock before it reads: SQLite fails a transaction that has read and then
+        # writes at once if another writer holds the lock, rather than waiting for it.
+        deferred: List[str] = []
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+        if self.conn.execute("SELECT 1 FROM files LIMIT 1").fetchone() is None:
+            for name, sql in self.conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name"
+            ).fetchall():
+                self.conn.execute(f'DROP INDEX "{name}"')
+                deferred.append(sql)
+
         seen_paths = set()
         for record in scan.sources:
             seen_paths.add(record.path)
@@ -351,6 +366,8 @@ class GraphStore:
         self.conn.execute(
             f"DELETE FROM files WHERE path NOT IN ({placeholders})", tuple(seen_paths)
         )
+        for sql in deferred:
+            self.conn.execute(sql)
 
         self._prune_unbound_refs()
         self._meta_set("schemaVersion", str(SCHEMA_VERSION))
@@ -437,6 +454,9 @@ class GraphStore:
 
         # Ranking units: each symbol's own lines with the comment above it, and
         # runs of a container's (or the file's) own lines (see terms.unit_terms).
+        # The rows of each table go in one statement per file, in the order they are made,
+        # so that each row has the id it would have had inserted alone.
+        terms: List[tuple] = []
         for index, counts, length, first, last in getattr(fa, "units", None) or ():
             symbol_id = def_ids[index] if index is not None and index < len(def_ids) else None
             ucur = self.conn.execute(
@@ -444,42 +464,40 @@ class GraphStore:
                 (file_id, symbol_id, length, first, last),
             )
             unit_id = ucur.lastrowid
-            self.conn.executemany(
-                "INSERT INTO terms(unit_id, term, tf) VALUES(?,?,?)",
-                [(unit_id, term, tf) for term, tf in counts.items()],
-            )
+            terms.extend((unit_id, term, tf) for term, tf in counts.items())
+        self.conn.executemany("INSERT INTO terms(unit_id, term, tf) VALUES(?,?,?)", terms)
 
         # Imports.
-        for imp in fa.imports:
-            self.conn.execute(
-                "INSERT INTO imports(file_id, target, line, opens) VALUES(?,?,?,?)",
-                (file_id, imp.target, imp.line, int(imp.opens)),
-            )
-            summary["imports"] += 1
+        self.conn.executemany(
+            "INSERT INTO imports(file_id, target, line, opens) VALUES(?,?,?,?)",
+            [(file_id, imp.target, imp.line, int(imp.opens)) for imp in fa.imports],
+        )
+        summary["imports"] += len(fa.imports)
 
         # Endpoints the file serves or calls (wire edges join them across repos).
-        for e in getattr(fa, "endpoints", None) or ():
-            self.conn.execute(
-                "INSERT INTO endpoints(file_id, symbol_id, role, method, path, line, handler, types)"
-                " VALUES(?,?,?,?,?,?,?,?)",
-                (file_id, name_to_id.get(e.enclosing) if e.enclosing else None, e.role, e.method, e.path,
-                 e.line, e.handler, ",".join(e.types) if e.types else None),
-            )
+        self.conn.executemany(
+            "INSERT INTO endpoints(file_id, symbol_id, role, method, path, line, handler, types)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            [(file_id, name_to_id.get(e.enclosing) if e.enclosing else None, e.role, e.method, e.path,
+              e.line, e.handler, ",".join(e.types) if e.types else None)
+             for e in getattr(fa, "endpoints", None) or ()],
+        )
 
         # Calls (unresolved; resolve_calls fills resolved_symbol_id later).
+        calls: List[tuple] = []
         for c in fa.calls:
             index = getattr(c, "enclosing_index", None)
             if index is not None and 0 <= index < len(def_ids):
                 src_id = def_ids[index]
             else:
                 src_id = name_to_id.get(c.enclosing) if c.enclosing else None
-            self.conn.execute(
-                "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, qualifier_type, line, kind, role,"
-                " arity) VALUES(?,?,?,?,?,?,?,?,?)",
-                (src_id, file_id, c.callee_name, getattr(c, "qualifier", None), getattr(c, "qualifier_type", None),
-                 c.line, getattr(c, "kind", "call"), getattr(c, "role", None), getattr(c, "arity", None)),
-            )
-            summary["calls"] += 1
+            calls.append((src_id, file_id, c.callee_name, getattr(c, "qualifier", None), getattr(c, "qualifier_type", None),
+                          c.line, getattr(c, "kind", "call"), getattr(c, "role", None), getattr(c, "arity", None)))
+        self.conn.executemany(
+            "INSERT INTO calls(src_symbol_id, src_file_id, callee_name, qualifier, qualifier_type, line, kind, role,"
+            " arity) VALUES(?,?,?,?,?,?,?,?,?)", calls,
+        )
+        summary["calls"] += len(calls)
 
     def apply_changes(self, records, removed_paths) -> None:
         """Replace the rows of re-scanned source files and drop removed ones.
@@ -632,6 +650,15 @@ class GraphStore:
             (*patterns, limit),
         ).fetchall()
         return [self._symbol_row(r) for r in rows]
+
+    def call_precision(self) -> Tuple[int, int]:
+        """``(resolved, precise)`` call sites, as :meth:`stats` counts them, in one pass."""
+        marks = ",".join("?" * len(PRECISE_STAGES))
+        row = self.conn.execute(
+            f"SELECT COALESCE(SUM(resolved_symbol_id IS NOT NULL), 0), COALESCE(SUM(resolution IN ({marks})), 0) "
+            "FROM calls WHERE kind='call'", sorted(PRECISE_STAGES),
+        ).fetchone()
+        return int(row[0]), int(row[1])
 
     def stats(self) -> Dict[str, int]:
         def count(table: str) -> int:

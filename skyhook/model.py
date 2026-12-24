@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List
 
-from .analysis import project_symbol
 from .scanner import RepoScan, is_test_path
 from .schema import empty_map
 
@@ -138,6 +137,8 @@ def _static_architecture(scan: RepoScan) -> List[Dict[str, Any]]:
 
 
 def _static_symbols(scan: RepoScan) -> List[Dict[str, str]]:
+    from .analysis import project_symbol
+
     symbols: List[Dict[str, str]] = []
     for area in _static_code_areas(scan):
         area_paths = area.get("paths", []) or []

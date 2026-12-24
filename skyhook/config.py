@@ -66,6 +66,13 @@ class ScanConfig:
     max_files: int = 20000
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_doc_bytes: int = 12000
+    # The most processes a full scan parses files in, never more than the machine's CPUs.
+    # 1 parses them all in Skyhook's own process. SKYHOOK_SCAN_WORKERS overrides it.
+    workers: int = 8
+    # Where parsed files are kept between scans (skyhook.parsecache): from `init --parse-cache`,
+    # never from a config file, whose author would choose where this user's Skyhook writes and
+    # what it reads back as code. Empty: SKYHOOK_PARSE_CACHE, else none.
+    parse_cache: str = ""
 
 
 @dataclass
@@ -149,6 +156,7 @@ def load_config(repo_root: Path, config_path: Optional[str] = None) -> SkyhookCo
             scan.get("maxFileBytes", scan.get("max_file_bytes", cfg.scan.max_file_bytes))
         )
         cfg.scan.max_doc_bytes = int(scan.get("maxDocBytes", scan.get("max_doc_bytes", cfg.scan.max_doc_bytes)))
+        cfg.scan.workers = int(scan.get("workers", cfg.scan.workers))
     graph = data.get("graph", {})
     if isinstance(graph, dict):
         cfg.graph.export_json = bool(graph.get("exportJson", graph.get("export_json", cfg.graph.export_json)))
