@@ -1251,6 +1251,24 @@ class Projects(Case):
         self.assertEqual(project.build(None, ["m/src/commonMain/kotlin/A.kt"], []), [["gradle", *both, "--continue"]], "old isn't in the build")
         self.assertEqual(project.build({"m"}, ["m/src/iosMain/kotlin/B.kt"], []), [["gradle", *both, ":m:compileKotlinIosSimulatorArm64", "--continue"]])
 
+    def test_a_module_of_device_tests_compiles_its_own_code(self):
+        # `com.android.test` has no unit tests, so none of their tasks: Gradle refused the whole build over one.
+        applied = 'plugins { %s }\n'
+        for script, task in (
+            (applied % "alias(libs.plugins.android.test)", "compileDebugSources"),
+            (applied % 'id("com.android.test")', "compileDebugSources"),
+            ("apply plugin: 'com.android.test'\n", "compileDebugSources"),
+            (applied % "alias(libs.plugins.acme.androidTest)", "compileDebugSources"),
+            (applied % "alias(libs.plugins.android.test)" + 'android {\n    buildTypes {\n        create("benchmark") { isDebuggable = true }\n        create("profile") { }\n    }\n}\n', "compileBenchmarkSources"),
+            (applied % "id 'com.android.test'" + "android {\n    buildTypes {\n        debug { }\n        release { }\n        benchmark {\n            debuggable true\n        }\n    }\n}\n", "compileBenchmarkSources"),
+            (applied % "alias(libs.plugins.android.test)" + 'android {\n    flavorDimensions += "server"\n    productFlavors { create("live") { dimension = "server" } }\n    buildTypes { create("benchmark") { } }\n}\n', "compileLiveBenchmarkSources"),
+            (applied % "alias(libs.plugins.android.library)" + "dependencies { androidTestImplementation(libs.android.test.core) }\n", "compileDebugUnitTestSources"),
+            (applied % "alias(libs.plugins.android.library)" + "// not libs.plugins.android.test\n", "compileDebugUnitTestSources"),
+        ):
+            files = {"settings.gradle.kts": 'include(":m")', "m/build.gradle.kts": script, "m/src/main/kotlin/StartupBenchmark.kt": ""}
+            [project] = find_projects(self.repo(files), files)
+            self.assertEqual(project.build(None, [], []), [["gradle", f":m:{task}", "--continue"]], script)
+
     def test_common_tests_run_on_a_target_the_module_has(self):
         text = "package a\n\nclass ATest {\n    @Test\n    fun x() {}\n}\n"
         for script, task in (("kotlin { androidTarget(); iosArm64() }", "testDebugUnitTest"), ("kotlin { jvm() }", "jvmTest"),
