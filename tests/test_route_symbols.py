@@ -66,6 +66,23 @@ TASK = (
 )
 
 
+class NormalizeTests(unittest.TestCase):
+    def test_normalize_keeps_each_letter_and_digit_lowercased(self):
+        from skyhook.route import _normalize
+
+        cases = {
+            "Fix the InvoiceService_total (v2)!": "fixtheinvoiceservicetotalv2",
+            "src/features/billing/ui/SubscribeView.tsx": "srcfeaturesbillinguisubscribeviewtsx",
+            "snake_case__name-9": "snakecasename9",
+            "": "",
+            "___": "",
+            "ÄÖÜ façade naïve": "äöüfaçadenaïve",
+            "ΣΑΣ": "σασ",  # each letter lowercased on its own: no final-sigma form
+            "数据 Ⅻ ²": "数据ⅻ²",
+        }
+        self.assertEqual({text: _normalize(text) for text in cases}, cases)
+
+
 @unittest.skipUnless(_has_python(), "python grammar not installed")
 class SymbolRouteTests(unittest.TestCase):
     def setUp(self):

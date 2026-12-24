@@ -131,10 +131,67 @@ class ReadIndexTests(unittest.TestCase):
         _root, documents = scip.read_index(one + two)
         self.assertEqual([path for path, _d, _r in documents], ["a.py", "b.py"])
 
+    def test_long_values_and_fields_it_does_not_know_are_read_past(self):
+        long_name = _sym("a/" + "averyverylongname" * 12 + "().")  # a length over 127: a two-byte varint
+        fixed64, fixed32 = _varint(6 << 3 | 1) + bytes(8), _varint(7 << 3 | 5) + bytes(4)
+        unknown = _int(21, 300) + _len(22, b"\x00" * 200)  # field numbers over 15: two-byte keys
+        occurrence = fixed64 + _occurrence(long_name, 3000, shape="single") + fixed32 + unknown
+        relation = _len(4, _len(1, _sym("a/Base#").encode()) + _int(3, 1) + fixed32 + _int(9, 1))
+        info = _len(1, _sym("a/Impl#").encode()) + _len(3, b"docs " * 40) + fixed64 + relation
+        document = (_len(1, b"a.py") + fixed32 + _len(2, occurrence) + unknown + _len(3, info)
+                    + _len(2, _occurrence("local 7", 9)) + _len(2, _occurrence(_sym("a/g()."), -1 & 0xFFFFFFFFFFFFFFFF)))
+        data = unknown + _len(1, fixed64 + _len(3, b"file:///ci/a") + unknown) + fixed32 + _len(2, document)
+        relationships = []
+        root, [(path, defs, refs)] = scip.read_index(data, relationships)
+        self.assertEqual((root, path, defs, refs), ("file:///ci/a", "a.py", [], [(long_name, 3000)]))
+        self.assertEqual(relationships, [(_sym("a/Impl#"), _sym("a/Base#"), False, "a.py")])
+
     def test_a_truncated_index_is_an_error(self):
         data = (FIXTURE / "index.scip").read_bytes()
-        with self.assertRaises((ValueError, IndexError)):
-            scip.read_index(data[: len(data) // 2])
+        for cut in (len(data) // 2, len(data) - 1):
+            with self.subTest(cut=cut), self.assertRaises(ValueError):
+                scip.read_index(data[:cut])
+        with self.assertRaises(ValueError):
+            scip.read_index(_index("", [_document("a.py", [])]) + b"\x80")  # ends inside a varint
+
+    def test_a_field_longer_than_the_message_it_is_in_is_an_error(self):
+        # Each message's own length is right, and the bytes its field claims are there, in what
+        # follows it: read as its own, they would bind a call to whatever they hold.
+        def over(number, payload, claimed):
+            return _varint(number << 3 | 2) + _varint(claimed) + payload
+
+        good = _occurrence(_sym("a/f()."), 4, definition=True)
+        follows = _len(2, good) * 8  # in the document, after the message that is wrong
+        documents = _len(2, _document("b.py", [good])) * 4  # in the index, after the document
+        cases = {
+            "an occurrence's symbol": _len(2, _document("a.py", [over(2, b"scip-python", 60)]) + follows),
+            "an occurrence's number": _len(2, _document("a.py", [_len(2, _sym("a/f().").encode()) + _varint(3 << 3)
+                                                                 + b"\x81"]) + follows),
+            "a range's field": _len(2, _document("a.py", [_len(8, over(1, b"x", 40)) + _len(2, _sym("a/f().").encode())])
+                                    + follows),
+            "a symbol's field": _len(2, _len(1, b"a.py") + _len(3, over(1, _sym("a/Impl#").encode(), 120)) + follows),
+            "a relationship's field": _len(2, _len(1, b"a.py") + _len(3, _len(1, _sym("a/Impl#").encode())
+                                                                      + _len(4, over(1, b"Base", 60) + _int(3, 1)))
+                                           + follows),
+            "a document's field": _len(2, _len(1, b"a.py") + over(2, good, 90)) + documents,
+            "the metadata's field": _len(1, over(3, b"file", 70)) + documents,
+            # What follows reads as more of the message that is wrong, and nothing else fails.
+            "a range's number": _len(2, _document("a.py", [_len(8, _varint(1 << 3) + b"\x81")
+                                                           + _len(2, _sym("a/f().").encode())]) + follows),
+            "an occurrence's fixed number": _len(2, _document("a.py", [_len(2, _sym("a/f().").encode())
+                                                                       + _varint(6 << 3 | 1) + bytes(3)]) + follows),
+            "a symbol's fixed number": _len(2, _len(1, b"a.py") + _len(3, _len(1, _sym("a/Impl#").encode())
+                                                                       + _varint(6 << 3 | 1) + bytes(3)) + follows),
+            "a document's fixed number": _len(2, _len(1, b"a.py") + _len(2, good) + _varint(7 << 3 | 5) + bytes(2))
+                                         + documents,
+            "a document's occurrence, over the next document": _len(2, _len(1, b"a.py")
+                                                                    + over(2, good, len(good) + len(documents) // 4))
+                                                               + documents,
+            "the index's fixed number": _index("", [_document("a.py", [good])]) + _varint(5 << 3 | 1) + bytes(3),
+        }
+        for name, data in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                scip.read_index(data, [])
 
 
 def _git_init(root: Path) -> None:

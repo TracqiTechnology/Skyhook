@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from functools import lru_cache
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
@@ -93,12 +94,16 @@ def _terms_of_word(word: str) -> Iterable[str]:
 def tokens(text: str) -> List[str]:
     """Normalized terms of ``text``, repeats kept (for term frequency)."""
     out: List[str] = []
-    for match in _WORD.finditer(text):
-        for term in _terms_of_word(match.group(0)):
-            if len(term) < 3 or term in STOP or term.isdigit():
-                continue
-            out.append(stem(term))
+    for word in _WORD.findall(text):
+        out.extend(_word_tokens(word))
     return out
+
+
+@lru_cache(maxsize=1 << 17)
+def _word_tokens(word: str) -> Tuple[str, ...]:
+    """The stemmed terms :func:`tokens` keeps for one word. Cached: a scan splits every word
+    of every file, and a repository repeats a few thousand words a million times."""
+    return tuple(stem(term) for term in _terms_of_word(word) if len(term) >= 3 and term not in STOP and not term.isdigit())
 
 
 def query_terms(task: str) -> List[str]:

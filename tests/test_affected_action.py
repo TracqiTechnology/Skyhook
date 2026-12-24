@@ -42,7 +42,7 @@ class Inputs(unittest.TestCase):
                 self.assertNotIn("${{", said[1], path)
 
     def test_every_build_tool_is_named(self):
-        from skyhook.runners import TOOLS
+        from skyhook.buildtools import TOOLS
 
         described = re.sub(r"\s+", " ", (ROOT / "affected" / "action.yml").read_text(encoding="utf-8"))
         self.assertIn(", ".join(TOOLS), described)

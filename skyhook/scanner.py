@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pickle
 import re
 import stat
 import subprocess
@@ -10,9 +11,8 @@ import sys
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from . import astextract
 from .config import DEFAULT_MAX_FILE_BYTES, SkyhookConfig
 from .schema import digest_records
 
@@ -145,8 +145,7 @@ def scan_repo(repo_root: Path, config: SkyhookConfig) -> RepoScan:
     language_counts: Dict[str, int] = {}
     top_dirs: Dict[str, int] = {}
 
-    for rel in paths:
-        record = scan_file(root, rel, config)
+    for rel, record in zip(paths, _scan_files(root, paths, config)):
         if record is None:
             continue
         if record.kind == "source" and record.language:
@@ -172,6 +171,221 @@ def scan_repo(repo_root: Path, config: SkyhookConfig) -> RepoScan:
     scan.digest = digest_records(r.digest_view() for r in records)
     scan.topics_key = topics_key(config)
     return scan
+
+
+#: Files each worker must have before a scan shares them out: starting a worker (a new
+#: interpreter that loads the grammars) costs about what parsing this many files does.
+_FILES_PER_WORKER = 150
+
+
+def scan_workers(config: SkyhookConfig) -> int:
+    """How many processes a full scan may parse files in: ``SKYHOOK_SCAN_WORKERS`` when it
+    is a positive count, else ``scan.workers``, and never more than the machine's CPUs."""
+    wanted = config.scan.workers
+    given = os.environ.get("SKYHOOK_SCAN_WORKERS", "").strip()
+    if given.isdigit() and int(given) > 0:
+        wanted = int(given)
+    return max(1, min(wanted, os.cpu_count() or 1))
+
+
+def _scan_files(root: Path, paths: List[str], config: SkyhookConfig) -> List[Optional[FileRecord]]:
+    """:func:`scan_file` for each path, in order. A source file whose record the parse cache
+    holds (:mod:`skyhook.parsecache`) is not parsed again."""
+    from . import parsecache
+
+    cache = parsecache.open_cache(config)
+    if cache is None:
+        return _parse_files(root, paths, config)
+    try:
+        keys = _cache_keys(root, paths, config)
+        try:
+            held = cache.get(key for key, _hash in keys.values())
+        except parsecache.CacheUnusable as error:
+            parsecache.report(error, "parsing every file")
+            held = {}
+        found = {key: record for key, record in held.items() if isinstance(record, FileRecord)}
+        todo = [i for i in range(len(paths)) if i not in keys or keys[i][0] not in found]
+        records: List[Optional[FileRecord]] = [None] * len(paths)
+        for i, (key, _hash) in keys.items():
+            records[i] = found.get(key)
+        fresh: Dict[str, FileRecord] = {}
+        for i, record in zip(todo, _parse_files(root, [paths[i] for i in todo], config)):
+            records[i] = record
+            # Kept only as the bytes its key hashed: not a file that changed while it was parsed.
+            if i in keys and record is not None and record.content_hash == keys[i][1]:
+                fresh[keys[i][0]] = record
+        if fresh:
+            try:
+                cache.put(fresh)
+            except parsecache.CacheUnusable as error:
+                parsecache.report(error, "this scan's records are not kept")
+        return records
+    finally:
+        cache.close()
+
+
+def _cache_keys(root: Path, paths: List[str], config: SkyhookConfig) -> Dict[int, Tuple[str, str]]:
+    """``{index: (key, content hash)}`` of each of ``paths`` that :func:`scan_file` parses: its
+    parse cache key, from what the record depends on, and the hash of the bytes it reads."""
+    from .parsecache import record_key
+
+    settings = f"{topics_key(config)}\0{config.scan.max_file_bytes}"
+    top = str(root)
+    keys: Dict[int, Tuple[str, str]] = {}
+    for i, rel in enumerate(paths):
+        if classify_path(rel) != "source":
+            continue
+        ext = Path(rel).suffix.lower()
+        language = SOURCE_EXTENSIONS.get(ext, "")
+        if not language:
+            continue
+        full = os.path.join(top, rel)
+        try:
+            info = os.stat(full)
+            if not stat.S_ISREG(info.st_mode):
+                continue  # scan_file says what it makes of it
+            with open(full, "rb") as handle:
+                raw = handle.read(config.scan.max_file_bytes)
+        except OSError:
+            continue
+        size = info.st_size
+        content_hash = hashlib.sha1(raw).hexdigest()
+        keys[i] = (record_key(rel, size, content_hash, language, ext, settings), content_hash)
+    return keys
+
+
+def _parse_files(root: Path, paths: List[str], config: SkyhookConfig) -> List[Optional[FileRecord]]:
+    """:func:`scan_file` for each path, in order. Parsed in worker processes when there are
+    enough files; where they cannot start, here."""
+    workers = min(scan_workers(config), len(paths) // _FILES_PER_WORKER)
+    if workers >= 2 and sys.executable:
+        # Each worker takes every n-th path, so the big files and the small spread evenly.
+        shares = [paths[i::workers] for i in range(workers)]
+        _load_grammars(paths)
+        parsed = _parse_in_workers(root, shares, config)
+        if parsed is not None:
+            records: List[Optional[FileRecord]] = [None] * len(paths)
+            for i, share in enumerate(parsed):
+                records[i::workers] = share
+            return records
+    return [scan_file(root, rel, config) for rel in paths]
+
+
+#: A worker: a fresh interpreter that takes this one's import path (first, so that it imports
+#: this Skyhook), then parses its share of the files and writes back their records. Not
+#: multiprocessing, which imports the caller's main module again in each worker: a script
+#: that scans without a ``__main__`` guard would run again.
+_WORKER_MAIN = (
+    "import pickle, sys; sys.path[:] = pickle.load(sys.stdin.buffer); "
+    "from skyhook.scanner import _work; _work(pickle.load(sys.stdin.buffer))"
+)
+
+
+def _start_worker() -> "subprocess.Popen[bytes]":
+    return subprocess.Popen([sys.executable, "-I", "-c", _WORKER_MAIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def _parse_in_workers(root: Path, shares: List[List[str]], config: SkyhookConfig) -> Optional[List[List[Optional[FileRecord]]]]:
+    """Each share's records, parsed in a worker of its own; None when the workers cannot start.
+    A share whose worker fails is parsed here."""
+    from . import grammars
+
+    procs: List["subprocess.Popen[bytes]"] = []
+    try:
+        try:
+            for _share in shares:
+                procs.append(_start_worker())
+        except OSError:
+            return None
+        for proc, share in zip(procs, shares):
+            job = {"root": str(root), "config": config, "paths": share, "warned": sorted(grammars._WARNED)}
+            if proc.stdin is not None:
+                try:
+                    pickle.dump(list(sys.path), proc.stdin, protocol=pickle.HIGHEST_PROTOCOL)
+                    pickle.dump(job, proc.stdin, protocol=pickle.HIGHEST_PROTOCOL)
+                except OSError:  # it has already exited: its share is parsed below
+                    pass
+                _close_pipe(proc.stdin)
+        parsed: List[List[Optional[FileRecord]]] = []
+        for proc, share in zip(procs, shares):
+            data = proc.stdout.read() if proc.stdout is not None else b""
+            records: Optional[List[Optional[FileRecord]]] = None
+            code = proc.wait()
+            if code == 0:
+                try:
+                    records = pickle.loads(data)
+                except Exception:
+                    records = None
+            if not isinstance(records, list) or len(records) != len(share):
+                print(f"skyhook: a scan worker failed (exit {code}); parsing its {len(share)} files here",
+                      file=sys.stderr)
+                records = [scan_file(root, rel, config) for rel in share]
+            parsed.append(records)
+        return parsed
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    _close_pipe(stream)
+
+
+def _end_with_parent() -> None:
+    """End this worker when the process that started it is gone, killed by a timeout, say:
+    nothing else would tell it, as it has read its whole job. (Where a process left by its
+    parent keeps the parent's id, as on Windows, it parses its share and ends.)"""
+    import threading
+    import time
+
+    parent = os.getppid()
+
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(0.25)
+        os._exit(1)
+
+    threading.Thread(target=watch, name="skyhook-parent-watch", daemon=True).start()
+
+
+def _close_pipe(stream: Any) -> None:
+    """Close a pipe to or from a worker. One to a worker that has exited holds bytes it can no
+    longer take, and flushing them fails: that worker's share is parsed here, and said so."""
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+def _load_grammars(paths: Sequence[str]) -> None:
+    """Load the grammars ``paths`` need here, so that a missing one is reported once, by this
+    process, and not by every worker (each is told what this process has reported)."""
+    from . import grammars
+
+    wanted = set()
+    for rel in paths:
+        ext = Path(rel).suffix.lower()
+        if ext in SOURCE_EXTENSIONS and classify_path(rel) == "source":
+            wanted.add((SOURCE_EXTENSIONS[ext], ext))
+    for language, ext in sorted(wanted):
+        grammars.get_language(language, ext)
+
+
+def _work(job: Dict[str, Any]) -> None:
+    """A worker's part: parse ``job["paths"]`` and write their records to standard output, which
+    nothing else in this process may write to (whatever prints goes to standard error)."""
+    from . import grammars
+
+    _end_with_parent()
+    grammars._WARNED.update(job["warned"])  # reported by the process that started this one
+    results = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    root, config = Path(job["root"]), job["config"]
+    records = [scan_file(root, rel, config) for rel in job["paths"]]
+    with results:
+        pickle.dump(records, results, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def scan_file(root: Path, rel: str, config: SkyhookConfig) -> Optional[FileRecord]:
@@ -202,11 +416,12 @@ def source_file_stats(root: Path, config: SkyhookConfig) -> Dict[str, Tuple[int,
     fraction of a second, against several seconds for a scan.
     """
     stats: Dict[str, Tuple[int, int]] = {}
+    top = str(root)
     for rel in _scan_paths(root, config)[0]:
         if classify_path(rel) != "source":
             continue
         try:
-            info = (root / rel).stat()
+            info = os.stat(os.path.join(top, rel))
         except OSError:
             continue
         if stat.S_ISREG(info.st_mode):
@@ -224,8 +439,11 @@ def source_hash(abs_path: Path, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str:
 
 
 def classify_path(path: str) -> str:
-    name = Path(path).name
-    ext = Path(path).suffix.lower()
+    # The name and suffix as pathlib reads them, without making a path: a freshness check
+    # classifies every file in the repository.
+    name = path.rstrip("/").rpartition("/")[2]
+    dot = name.rfind(".")
+    ext = name[dot:].lower() if 0 < dot < len(name) - 1 else ""
     if ext in DOC_EXTENSIONS:
         return "doc"
     if name in MANIFEST_NAMES or path.endswith(".xcodeproj/project.pbxproj"):
@@ -535,6 +753,8 @@ def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_
         raw = abs_path.read_bytes()[:max_bytes]
     except OSError:
         raw = b""
+    from . import astextract
+
     record.content_hash = hashlib.sha1(raw).hexdigest()
     if _is_generated(raw, record.size, max_bytes):
         # Indexed as a file, with no symbols: a bundle is not something to route to.
@@ -571,6 +791,8 @@ def _enrich_source(abs_path: Path, record: FileRecord, max_bytes: int = DEFAULT_
 
 def extract_symbols(path: str, language: str, text: str) -> List[Dict[str, str]]:
     """Backward-compatible shim: AST-derived ``[{name, kind}]`` for a source string."""
+    from . import astextract
+
     file_ast = astextract.extract_file(path, language, text.encode("utf-8", "replace"), fields=False)
     out: List[Dict[str, str]] = []
     for d in file_ast.defs[:50]:
@@ -580,6 +802,8 @@ def extract_symbols(path: str, language: str, text: str) -> List[Dict[str, str]]
 
 def extract_imports(language: str, text: str) -> List[str]:
     """Backward-compatible shim: AST-derived import targets for a source string."""
+    from . import astextract
+
     synthetic = "_source" + _CANONICAL_EXT.get(language, "")
     file_ast = astextract.extract_file(synthetic, language, text.encode("utf-8", "replace"))
     seen: set = set()

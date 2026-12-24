@@ -78,13 +78,13 @@ def load_map(repo_root: Path, out_dir: Path) -> Optional[Dict[str, Any]]:
     data = load_existing_map(out_dir)
     if data is None:
         return None
-    root = Path(repo_root)
+    root = str(repo_root)
     known: Dict[str, bool] = {}
 
     def exists(path: Any) -> bool:
         key = str(path).strip("/")
         if key not in known:
-            known[key] = bool(key) and (root / key).exists()
+            known[key] = bool(key) and os.path.exists(os.path.join(root, key))
         return known[key]
 
     def kept(paths: Any) -> list:
@@ -134,11 +134,14 @@ def graph_is_current(db_path: Path, cfg: SkyhookConfig, older: bool = False) -> 
             and graph_db_meta(db_path, "topicsConfig") in (None, topics_key(cfg)))
 
 
-def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path, no_rebuild: bool = False) -> Tuple[Path, bool]:
+def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path, no_rebuild: bool = False,
+                 no_refresh: bool = False) -> Tuple[Path, bool]:
     """Return ``(graph.db path, whether its content changed)``.
 
     ``no_rebuild`` (``--no-rebuild``) never builds one: a graph of an older schema this
     Skyhook reads is refreshed as it is, and anything else raises ``ValueError``.
+    ``no_refresh`` (``--no-refresh``) uses a current graph as it stands, without looking at
+    the files: for a checkout nothing edits. Listing the files is most of a query's time.
 
     A missing or outdated-schema database, or one built under another
     ``wire.topics`` or ``graph.fields``, is built from a full scan. This is
@@ -148,6 +151,8 @@ def ensure_graph(repo_root: Path, cfg: SkyhookConfig, out_dir: Path, no_rebuild:
     """
     db_path = out_dir / "graph.db"
     if graph_is_current(db_path, cfg, older=no_rebuild):
+        if no_refresh:
+            return db_path, False
         return db_path, refresh_graph(repo_root, cfg, db_path, older=no_rebuild)
     if no_rebuild:
         version = graph_db_version(db_path) if db_path.exists() else None

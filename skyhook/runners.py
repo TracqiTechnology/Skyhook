@@ -1046,8 +1046,6 @@ class Go(Project):
 
 #: Code some project may own.
 CODE = re.compile("|".join(kind.sources.pattern for kind in (Gradle, Node, Mix, Python, Swift, Go)))
-#: The names of the build tools. `playwright:live.config.ts` is Playwright with that configuration.
-TOOLS = ("gradle", "android", "node", "playwright", "mix", "python", "swift", "go")
 
 
 def find_projects(top: Path, files: Iterable[str], device: bool = False, browser: Iterable[str] = ()) -> List[Project]:
