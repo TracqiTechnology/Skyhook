@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Pattern, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, Iterator, List, Optional, Pattern, Sequence, Set, Tuple
 
 from . import edits
 
@@ -33,6 +33,18 @@ def _block(text: str, start: int) -> str:
         if not depth:
             return text[start : brace.start()]
     return text[start:]
+
+
+def _entries(block: str) -> Iterator[Tuple[str, str]]:
+    """What a block of a Gradle script names, such as each product flavour, with its body."""
+    at = 0
+    while True:
+        each = re.compile(r"(?:\b(?:create|register|maybeCreate|getByName|named)\(\s*[\"'](\w+)[\"']\s*\)|\b(\w+))\s*\{").search(block, at)
+        if not each:
+            return
+        body = _block(block, each.end())
+        at = each.end() + len(body)
+        yield each.group(1) or each.group(2), body
 
 
 def _capital(name: str) -> str:
@@ -369,22 +381,26 @@ class Gradle(Project):
             return []
         dimensions = re.findall(r"[\"'](\w+)[\"']", "".join(re.findall(r"\bflavorDimensions?\b([^\n]*)", script)))
         found: Dict[str, List[Tuple[bool, str]]] = {d: [] for d in dimensions}
-        text = _block(script, start.end())
-        at = 0
-        while True:
-            each = re.compile(r"(?:\b(?:create|register|maybeCreate|getByName|named)\(\s*[\"'](\w+)[\"']\s*\)|\b(\w+))\s*\{").search(text, at)
-            if not each:
-                break
-            body = _block(text, each.end())
-            at = each.end() + len(body)
+        for name, body in _entries(_block(script, start.end())):
             given = re.search(r"\bdimension\b\W*?[\"'](\w+)[\"']", body)
             dimension = given.group(1) if given else dimensions[0] if dimensions else ""
-            found.setdefault(dimension, []).append((not re.search(r"\bisDefault\b[\s=]*true", body), each.group(1) or each.group(2)))
+            found.setdefault(dimension, []).append((not re.search(r"\bisDefault\b[\s=]*true", body), name))
         return [[name for _, name in sorted(names)] for names in found.values() if names]
 
-    def _variant(self, module: str, source_set: str = "") -> str:
+    def _variant(self, module: str, source_set: str = "", build_type: str = "Debug") -> str:
         """The debug variant, as the names of its tasks have it. For a source set of one flavour, that one's."""
-        return "".join(_capital(next((n for n in names if _capital(n) in source_set), names[0])) for names in self._flavours(module)) + "Debug"
+        return "".join(_capital(next((n for n in names if _capital(n) in source_set), names[0])) for names in self._flavours(module)) + build_type
+
+    def _only_device_tests(self, module: str) -> bool:
+        """A `com.android.test` module, such as one of benchmarks: its own code is the tests, and it has no unit tests."""
+        return bool(re.search(r"[\"']com\.android\.test[\"']|\bplugins\.(?:\w+\.)*android\.?[tT]est\b(?!\.)", re.sub(r"//.*", "", self._scripts.get(module, ""))))
+
+    def _build_type(self, module: str) -> str:
+        """One that the module adds, since it can leave out the debug one then."""
+        script = re.sub(r"(?m)^[ \t]*//.*", "", self._scripts.get(module, ""))
+        start = re.search(r"\bbuildTypes\s*\{", script)
+        added = [name for name, _ in _entries(_block(script, start.end())) if name not in ("debug", "release")] if start else []
+        return _capital(added[0]) if added else "Debug"
 
     def _task(self, module: str, source_set: str) -> str:
         script = self._scripts.get(module, "")
@@ -426,7 +442,9 @@ class Gradle(Project):
         shared = any(re.fullmatch(r"(?!main)\w+Main", s) for s in sets)  # multiplatform
         if shared and self._jvm(module):
             out.append(f"{self._jvm(module)}TestClasses")
-        if self._android(module):
+        if self._only_device_tests(module):
+            out.append(f"compile{self._variant(module, build_type=self._build_type(module))}Sources")
+        elif self._android(module):
             out.append(f"compile{self._variant(module)}UnitTestSources")
             if sets & {"androidTest", "androidInstrumentedTest"}:
                 out.append(f"compile{self._variant(module)}AndroidTestSources")
