@@ -340,6 +340,7 @@ class WireImpactTests(unittest.TestCase):
                          [("GET /bills/{}", ["fetchBill"], "get")])
 
     def test_a_new_call_outside_any_function_names_the_route_that_answers(self):
+        self.addCleanup(self._impact, self.client)  # the map without that call again: a peer's is read as it is
         path = self.client / "src/features/bills/api/billApi.ts"
         path.write_text(path.read_text(encoding="utf-8") + "\nvoid getJson(\"/bills/prioritized\");\n", encoding="utf-8")
         entries = self._impact(self.client, "--peer", f"api={self.server}")["wire"]

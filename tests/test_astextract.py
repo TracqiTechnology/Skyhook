@@ -86,6 +86,62 @@ class KotlinTheGrammarRejectsTests(unittest.TestCase):
     def test_the_accessors_of_a_property_are_left_as_they_are(self):
         self.defs("    var a: Int = 1\n        get() = field + 1\n        set(value) { field = value }\n    var b = 2\n        private set\n    fun two() { open.close() }")
 
+    def called(self, body):
+        return [(c.callee_name, c.qualifier, c.enclosing, c.line - 3) for c in self.defs(body).calls if c.kind == "call"]
+
+    def test_a_modifier_that_ends_its_line(self):
+        self.assertIn(("next", None, "one", 6), self.called(
+            "    fun one(kind: String): String? {\n        val text = when (kind) {\n            \"inline\" -> inline\n"
+            "            else -> value\n        }\n        next(text)\n    }"))
+
+    def test_a_suspending_lambda(self):
+        calls = self.called("    fun one(): suspend () -> Unit {\n        val seed = first()\n        return if (seed) suspend {\n            restore(seed)\n        } else suspend { skip() }\n    }")
+        self.assertLessEqual({("first", None, "one", 2), ("suspend", None, "one", 3), ("restore", None, "one", 4), ("skip", None, "one", 5)}, set(calls))
+
+    def test_where_as_a_name(self):
+        found = self.defs("    fun one() {\n        val where = parts()\n        where += \"EXISTS (SELECT 1)\"\n        where.add(last())\n        join(where)\n    }\n"
+                          "    fun <T> two(item: T) where T : Page, T : Cloneable { page(item) }")
+        self.assertEqual([(c.callee_name, c.qualifier, c.enclosing) for c in found.calls if c.kind == "call"],
+                         [("parts", None, "one"), ("add", "where", "one"), ("last", None, "one"), ("join", None, "one"), ("page", None, "two")])
+
+    def test_a_second_catch_on_its_own_line(self):
+        for name, catch in (("below", "\n        catch (e: Late) { retry() } // once\n        catch (e: Lost) { drop() }\n        finally { close() }"),
+                            ("after the brace", " catch (e: Late) { retry() }\n        /* or else */\n        catch(e: Lost) { drop() }\n        finally { close() }")):
+            with self.subTest(name):
+                calls = self.called("    fun one() {\n        try { load() }" + catch + "\n        next()\n    }")
+                self.assertEqual([c[0] for c in calls], ["load", "retry", "drop", "close", "next"])
+                self.assertEqual({c[2] for c in calls}, {"one"})
+                self.assertEqual([c[3] for c in calls], [2, 3, 4, 5, 6] if name == "below" else [2, 2, 4, 5, 6])
+
+    def test_a_second_catch_at_the_start_of_its_line(self):
+        source = b"fun load() = try { fetch() }\ncatch (e: Late) { retry() }\ncatch (e: Lost) { drop() }\n\nfun next() = pull()\n"
+        found = extract_file("Load.kt", "Kotlin", source)
+        self.assertEqual([(d.name, d.start_line) for d in found.defs], [("load", 1), ("next", 5)])
+        self.assertEqual([(c.callee_name, c.line, c.enclosing) for c in found.calls if c.kind == "call"],
+                         [("fetch", 1, "load"), ("retry", 2, "load"), ("drop", 3, "load"), ("pull", 5, "next")])
+
+    def test_an_accessor_after_a_semicolon(self):
+        found = self.defs("    var peak = level(); private set\n    var next: Int = 1; get() = field + step(); set(v) { field = v }\n    fun one() { val a = 1; set(a) }")
+        self.assertEqual([d.name for d in found.defs if d.structural_kind == "field"], ["open", "peak", "next"])
+        self.assertLessEqual({"level", "step", "set"}, {c.callee_name for c in found.calls if c.kind == "call"})
+
+    def test_a_loop_that_is_all_an_if_does(self):
+        for loop in ("for (car in cars) car.go(lap, 1)", "for ((id, car) in cars) car.go(id, 1)", "for(car: Car in cars) car.go(lap, 1)", "while (more(lap)) car.go(lap, 1)"):
+            for before in ("if (ready(a) < 1) ", "if(ready(a))", "if (ready(a)) stop() else "):
+                with self.subTest(before + loop):
+                    calls = self.called("    fun one(a: Int) {\n        " + before + loop + "\n        next()\n    }")
+                    self.assertIn(("go", "car", "one", 2), calls)
+                    self.assertIn(("ready", None, "one", 2), calls)
+                    self.assertIn(("next", None, "one", 3), calls)
+
+    def test_a_guard_on_a_when_branch(self):
+        calls = self.called("    fun one(o: Outcome) {\n        when (o) {\n            is Outcome.Failed if o.retried(1) -> warn(o)\n            is Outcome.Late -> wait(o)\n            else if ready() -> go(o)\n            else -> stop(o)\n        }\n    }")
+        self.assertEqual([(c[0], c[3]) for c in calls], [("retried", 3), ("warn", 3), ("wait", 4), ("ready", 5), ("go", 5), ("stop", 6)])
+
+    def test_a_class_body_on_one_line_below_its_constructor(self):
+        found = self.defs("    data class Slot(\n        val at: Int? = first(1),\n        val by: Int? = null,\n    ) { val mine: Boolean get() = at != null && by != null && at == by }")
+        self.assertEqual([(d.name, d.scope) for d in found.defs if d.scope == "Slot"], [("at", "Slot"), ("by", "Slot"), ("mine", "Slot")])
+
     def test_strings_and_comments_are_no_code(self):
         found = self.defs("    // open.close()\n    fun one() { fetch(\"open.close()\"); open.close(\"class A { b }\") }")
         self.assertEqual([c.callee_name for c in found.calls if c.callee_name in ("close", "fetch")], ["fetch", "close"])
@@ -112,7 +168,9 @@ class KotlinTheGrammarRejectsTests(unittest.TestCase):
 
     def test_a_large_file_takes_no_longer_than_its_size(self):
         began = time.monotonic()
-        for source in (b"class " * 20000, b"class A {\n" * 4400, b"class A { " * 2000 + b"}" * 2000):
+        for source in (b"class " * 20000, b"class A {\n" * 4400, b"class A { " * 2000 + b"}" * 2000, b"class A(" * 9000,
+                       b"if (a) for (b in c) d(b)\n" * 4000, b"for (a " * 9000, b"a if " * 20000, b"} " * 20000 + b"\n" * 20000,
+                       b"where a " * 9000, b"; private " * 9000):
             kotlin.repaired(source)
         self.assertLess(time.monotonic() - began, 3)
 
@@ -310,6 +368,36 @@ class AstExtractKotlinEnrichmentTests(unittest.TestCase):
         src = b"fun start(): Boolean {\n    if (!initializeProtocol()) return false\n    return true\n}\nfun initializeProtocol(): Boolean = true\n"
         fa = extract_file("C.kt", "Kotlin", src)
         self.assertIn("initializeProtocol", {c.callee_name for c in fa.calls})
+
+    def test_a_call_with_one_type_argument(self):
+        # The grammar reads `make<Repo> { }` as `(make < Repo) > { }`.
+        for written, name, qualifier, types in (
+                ("make<Repo> { name -> read(name) }", "make", None, {"Repo"}),
+                ("make<Repo>(read(1))", "make", None, {"Repo"}),
+                ("make<shop.Repo>(seed)", "make", None, {"Repo"}),
+                ("json.decode<Repo>(seed)", "decode", "json", {"Repo"}),
+                ("json.decode<shop.Repo>(read(1)).open()", "decode", "json", {"Repo"}),
+                ("!has<Repo>(read(1)) && ready", "has", None, {"Repo"}),
+                ("seed + make<Repo> { it }", "make", None, {"Repo"}),
+                ("seed + make<Repo>(seed)", "make", None, {"Repo"}),
+                ("seed ?: json.decode<Repo>(seed)", "decode", "json", {"Repo"}),
+                ("seed in json.decode<Repo>(seed)", "decode", "json", {"Repo"}),
+                ("seed in json.decode<Repo, Page>(seed)", "decode", "json", {"Repo", "Page"}),
+                ("seed to make<Repo>(seed)", "make", None, {"Repo"}),
+                ("seed to make<Repo> { it }", "make", None, {"Repo"}),
+                ("seed..json.decode<Repo>(seed)", "decode", "json", {"Repo"}),
+                ("make<List<Repo>>(read(1))", "make", None, {"List", "Repo"}),
+                ("make<Repo, Page>(read(1))", "make", None, {"Repo", "Page"}),
+                ("make<Repo>()", "make", None, {"Repo"})):
+            with self.subTest(written):
+                found = extract_file("Shop.kt", "Kotlin", f"fun one(seed: Int) {{\n    val made = {written}\n}}\n".encode())
+                self.assertEqual([(c.callee_name, c.qualifier, c.enclosing, c.line) for c in found.calls if c.kind == "call" and c.callee_name == name],
+                                 [(name, qualifier, "one", 2)])
+                self.assertLessEqual(types, {c.callee_name for c in found.calls if c.kind == "ref"})
+
+    def test_two_comparisons_are_no_call(self):
+        found = extract_file("Shop.kt", "Kotlin", b"fun one(low: Int, high: Int) = low < high && high > (low + 1) || (low < 1) == (high > 2)\n")
+        self.assertEqual([c.callee_name for c in found.calls if c.kind == "call"], [])
 
     def test_a_lambda_chain_is_a_receiver_without_a_name(self):
         fa = extract_file("Car.kt", "Kotlin", self.SRC)
