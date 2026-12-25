@@ -367,7 +367,7 @@ when done.
 
 ```sh
 $ skyhook --version
-skyhook 0.16.2 (graph schema 13) (reads graph schema 12 and later)
+skyhook 0.17.0 (graph schema 13) (reads graph schema 12 and later)
 ```
 
 The graph schema is the format of `graph.db`. Skyhook rebuilds a graph written
@@ -991,18 +991,43 @@ nothing feeds. It says so when no peer's map could be read.
 
 ### `skyhook hook`
 
-The entry points `skyhook wire` installs for Claude Code. Each reads the hook
-payload on stdin, prints its decision, and never fails the session:
+The entry points for an agent's hooks. `skyhook wire` installs `prompt` and `stop`;
+`search` is yours to add. Each reads the hook payload on stdin, prints its decision,
+and never fails the session:
 
 - `skyhook hook prompt`: adds the route to a coding prompt's context.
+- `skyhook hook search`: after a search of the code for a name (`grep -r`, `rg`,
+  `git grep`, or the Grep tool), adds where the map has the name defined and the
+  files sure to use it.
 - `skyhook hook stop`: blocks the stop once when the change reaches tests and no
   test runner has come back since the newest changed file was written, or when
   the runs since then left out a listed test that mentions what changed (a run
   of the whole suite, the file or a folder holding it counts). Reading a test
   file is not running it.
 
-Neither builds a graph from scratch inside the hook. In a fresh worktree the
+None builds a graph from scratch inside the hook. In a fresh worktree the
 prompt hook starts a background build and adds nothing until it is ready.
+
+The search hook answers an agent that greps whatever it was told to ask first:
+
+```text
+Skyhook's map on names this search looked for (it may lag behind this checkout):
+- AppBranding: defined at Core/AppBranding.swift:4-110; used in Core/FeatureFlag.swift:157, Onboarding/PaywallView.swift:9 and 12 more files (`skyhook graph query callers AppBranding`)
+```
+
+It leaves out the files the search showed, checks each line it names against the
+checkout, and says nothing of a plain word (`report`), a name with more than three
+definitions, a search of one file or of another repository, or a name it has already
+answered in that conversation. It reads the graph as it was last built, and adds
+nothing without one. To use it in Claude Code, add it to `.claude/settings.json`:
+
+```json
+{"hooks": {"PostToolUse": [{"matcher": "Bash|Grep", "hooks": [{"type": "command", "command": "skyhook hook search"}]}]}}
+```
+
+A harness that keeps its maps elsewhere passes `--output-dir DIR` (the map to answer
+from), `--told DIR` (where to remember the names a conversation was told of; the git
+directory otherwise) and `--ask COMMAND` (what an answer names for the rest of a long list).
 
 ### `skyhook bench`
 

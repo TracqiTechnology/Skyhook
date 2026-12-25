@@ -189,10 +189,17 @@ def build_parser() -> argparse.ArgumentParser:
     hook = sub.add_parser("hook", help="agent hooks (reads the hook payload on stdin)")
     hook.add_argument(
         "event",
-        choices=["prompt", "stop"],
+        choices=["prompt", "search", "stop"],
         help="prompt: add the route for a coding request to its context; "
+        "search: add where the names a code search looked for are defined and used; "
         "stop: block once when a change reaches tests and none ran after the last edit",
     )
+    hook.add_argument("--output-dir", default=None,
+                      help="search: the directory of the map to answer from (default: this repository's own)")
+    hook.add_argument("--told", default=None, metavar="DIR",
+                      help="search: where to remember the names a conversation was told of (default: in the git directory)")
+    hook.add_argument("--ask", default="skyhook graph query callers", metavar="COMMAND",
+                      help="search: the command an answer names for the rest of a long list")
 
     wire = sub.add_parser("wire", help="register Skyhook with your coding agent(s) and add the query-first protocol")
     add_common_args(wire, provider=False)
@@ -770,6 +777,11 @@ def cmd_hook(args: argparse.Namespace) -> int:
             from .impact import stop_hook
 
             decision = stop_hook(payload, _hook_store)
+        elif args.event == "search":
+            from .hooks import search_hook
+
+            told = Path(args.told) if args.told else None
+            decision = search_hook(payload, lambda root: _hook_built(root, args.output_dir), told, args.ask)
         else:
             from .hooks import prompt_hook
 
@@ -794,6 +806,19 @@ def _hook_store(root: Path):
     if not graph_is_current(db_path, cfg):
         return None
     refresh_graph(root, cfg, db_path)
+    return GraphStore(str(db_path), read_only=True)
+
+
+def _hook_built(root: Path, out_dir: Optional[str]):
+    """The graph in ``out_dir``, or the repo's own, as it was built, or None when there is
+    none this Skyhook wrote. Every search waits for this, so it is never refreshed here."""
+    from .graphstore import SCHEMA_VERSION, GraphStore
+    from .workspace import graph_db_version
+
+    where = Path(out_dir) if out_dir else output_dir(root, load_config(root, None).output_dir, None)
+    db_path = where / "graph.db"
+    if not db_path.exists() or graph_db_version(db_path) != str(SCHEMA_VERSION):
+        return None
     return GraphStore(str(db_path), read_only=True)
 
 

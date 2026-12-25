@@ -572,6 +572,11 @@ class GraphStore:
             is not None
         )
 
+    def file_source(self, path: str) -> Tuple[str, str]:
+        """The language of an indexed file and the ``content_hash`` it was read at."""
+        row = self.conn.execute("SELECT language, content_hash FROM files WHERE path=?", (path,)).fetchone()
+        return (row["language"] or "", row["content_hash"] or "") if row else ("", "")
+
     def symbols_in_file(self, path: str) -> List[Dict]:
         rows = self.conn.execute(
             "SELECT s.* FROM symbols s JOIN files f ON s.file_id=f.id "
