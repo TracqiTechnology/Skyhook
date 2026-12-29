@@ -109,7 +109,9 @@ runs:
         THROUGH: ${{ inputs.through }}
         SKYHOOK: ${{ inputs.skyhook }}
       run: |
-        : "${SKYHOOK:=uvx --from $(cd "$GITHUB_ACTION_PATH/.." && pwd) python -m skyhook}"
+        # A cache of the job's own: a runner downloads this action again for each job, uv takes that for a new
+        # package, and in the machine's cache every job would leave another 20 MB behind.
+        : "${SKYHOOK:=uvx --cache-dir $RUNNER_TEMP/skyhook-uv --from $(cd "$GITHUB_ACTION_PATH/.." && pwd) python -m skyhook}"
         if [ -n "$RECORD" ]; then
           folder=$(mktemp -d "$RUNNER_TEMP/affected.XXXXXX")
           if [ "$RUN" = true ]; then export NOT_PASSED=$folder/not-passed; else export EXPECT=$folder/expected.json; fi
