@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -31,6 +32,22 @@ class Scripts(unittest.TestCase):
 
     def test_what_a_failed_job_still_passed(self):
         self.script("test_not_passed.sh")
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class Install(unittest.TestCase):
+    def test_the_job_takes_what_uv_installs_with_it(self):
+        """A runner downloads the action again for every job. uv takes that for a new package and installs it anew:
+        in the cache of the machine, 20 MB stayed behind after each job."""
+        text = (ROOT / "affected" / "action.yml").read_text(encoding="utf-8")
+        given = re.search(r'^ *(: "\$\{SKYHOOK:=.*\}")$', text, re.M)
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"PATH": os.environ["PATH"], "GITHUB_ACTION_PATH": str(ROOT / "affected"), "RUNNER_TEMP": folder}
+            done = subprocess.run(["bash", "-c", given[1] + '; echo "$SKYHOOK"'], capture_output=True, text=True, env=env)
+            command = done.stdout.split()
+            self.assertEqual(command[0], "uvx", done.stderr)
+            self.assertIn("--cache-dir", command)
+            self.assertEqual(Path(command[command.index("--cache-dir") + 1]).parent, Path(folder))
 
 
 class Inputs(unittest.TestCase):
